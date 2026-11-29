@@ -6,7 +6,7 @@ pi.lot (npm package name `pilot`) is a local Pi extension for **Linux x86-64**, 
 
 ## Requirements
 
-This checkout targets Pi `1.6.0` and requires:
+This checkout targets Pi `1.7.0` and requires:
 
 - Node.js **22.19 or newer** and npm (Pi's Node requirement);
 - system libfuse 3.17.3 or newer, including `/dev/fuse` and `/usr/bin/fusermount3`;
@@ -74,7 +74,7 @@ test -r /dev/fuse && test -w /dev/fuse
 Install the compatible Pi release:
 
 ```bash
-npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.6.0
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
 ```
 
 Start Pi and use `/login` to authenticate a subscription or API-key provider:

@@ -171,10 +171,7 @@ test("the production extension installs built-in overrides immediately but defer
     const purposeParameter = bashTool.parameters.properties.purpose;
     assert.equal(commandParameter?.description, "Shell command to execute");
     assert.ok(purposeParameter);
-    assert.equal(purposeParameter.description, "A short, one-line explanation of what the command will achieve");
-    assert.equal(purposeParameter.minLength, 1);
-    assert.equal(purposeParameter.maxLength, 160);
-    assert.equal(Object.hasOwn(purposeParameter, "pattern"), false);
+    assert.equal(purposeParameter.type, "string");
     assert.equal(bashTool.parameters.required?.includes("purpose"), true);
     await assert.rejects(
         bashTool.execute(

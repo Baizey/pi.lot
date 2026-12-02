@@ -1,5 +1,6 @@
-import type {BashOperations, ExtensionAPI, ToolDefinition} from "@earendil-works/pi-coding-agent";
+import type {BashOperations, BashToolDetails, ExtensionAPI, ToolDefinition} from "@earendil-works/pi-coding-agent";
 import {createBashToolDefinition} from "@earendil-works/pi-coding-agent";
+import {Type, type Static} from "typebox";
 import type {ToolCallPathPolicyEvaluator} from "../../policy/PolicyRuntime";
 import type {ToolPresentationSpec} from "../../tui/tool/ToolPresentation";
 import {ToolArgumentLayout, ToolArgumentPlacement, ToolTextDirection} from "../../tui/tool/ToolPresentation";
@@ -16,13 +17,14 @@ import {withNativeFuseFilesystem} from "../../policy/path/native/native-fuse-run
 import type {NativeFuseSessionBroker} from "../../policy/path/native/NativeFuseSessionBroker.js";
 
 const MAX_PURPOSE_LENGTH = 160;
-const PURPOSE_DESCRIPTION = "A short, one-line explanation of what the command will achieve";
+const PURPOSE_LENGTH = `1–${MAX_PURPOSE_LENGTH} characters`;
+const BASH_PARAMETERS = Type.Object({
+    command: Type.String({description: "Shell command to execute"}),
+    timeout: Type.Optional(Type.Number({description: "Timeout in seconds (optional, no default timeout)"})),
+    purpose: Type.String({description: `A short, one-line explanation of what the command will achieve (${PURPOSE_LENGTH})`}),
+});
 
-type BashToolInput = {
-    command: string;
-    purpose: string;
-    timeout?: number;
-};
+type BashToolInput = Static<typeof BASH_PARAMETERS>;
 
 const BASH_PRESENTATION = {
     toolName: "bash",
@@ -71,50 +73,26 @@ export class BashTool {
     toolDefinition(): ToolDefinition<any, any> {
         if (this.definition) return this.definition;
         const bashDefinition = createBashToolDefinition(process.cwd());
-        type PurposeParameter = (typeof bashDefinition.parameters.properties)["command"] & {
-            description: string;
-            minLength: number;
-            maxLength: number;
-        };
-        type Required = [...(typeof bashDefinition.parameters.required), "purpose"];
-        type Properties = typeof bashDefinition.parameters.properties & {
-            purpose: PurposeParameter;
-        };
-
-        // TypeBox's TString type omits schema options retained by the runtime object.
-        // State the metadata contract explicitly so both the string type and its constraints are checked.
-        const purposeParameter = {
-            ...bashDefinition.parameters.properties.command,
-            description: PURPOSE_DESCRIPTION,
-            minLength: 1,
-            maxLength: MAX_PURPOSE_LENGTH,
-        } satisfies PurposeParameter;
-
-        const parameters = {
-            ...bashDefinition.parameters,
-            properties: {
-                ...bashDefinition.parameters.properties,
-                purpose: purposeParameter,
-            } satisfies Properties,
-            required: [...bashDefinition.parameters.required, "purpose"] satisfies Required,
-        };
-
-        const renderers = this.displayRows.bind(BASH_PRESENTATION);
-        const definition = {
+        this.definition = {
             ...bashDefinition,
             description: `${bashDefinition.description} Include a concise, one-line purpose for the command.`,
-            parameters,
+            parameters: BASH_PARAMETERS,
+            // Avoid adding Bash to Anthropic's strict tool schema complexity budget.
+            constrainedSampling: false,
             prepareArguments: undefined,
-            ...renderers,
+            ...this.displayRows.bind(BASH_PRESENTATION),
             execute: async (id, params, signal, onUpdate, ctx) => {
+                const {command, purpose} = params;
+                if (!purpose || purpose.length > MAX_PURPOSE_LENGTH * 2 || [...purpose].length > MAX_PURPOSE_LENGTH) {
+                    throw new Error(`Invalid bash purpose: expected ${PURPOSE_LENGTH}.`);
+                }
                 const runtime = this.runtimeProvider();
-                const input = params as BashToolInput;
                 const agentIdentifier = ctx.sessionManager.getSessionId();
                 const toolCall = {
                     toolCallId: id,
                     toolName: "bash",
-                    command: input.command,
-                    purpose: input.purpose,
+                    command,
+                    purpose,
                 };
                 const nativePolicyView = runtime.policyRuntime.beginNativeFilesystemToolCall(
                     agentIdentifier,
@@ -138,12 +116,8 @@ export class BashTool {
                     nativePolicyView.close();
                 }
             },
-        } as const satisfies ToolDefinition<typeof parameters, any>;
-
-        const untyped = definition as any as ToolDefinition<typeof parameters, any>;
-
-        this.definition = untyped;
-        return untyped;
+        } satisfies ToolDefinition<typeof BASH_PARAMETERS, BashToolDetails | undefined>;
+        return this.definition;
     }
 
     private createOperations(

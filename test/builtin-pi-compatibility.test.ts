@@ -3,7 +3,8 @@ import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node
 import os from "node:os";
 import path from "node:path";
 import test, {type TestContext} from "node:test";
-import {validateToolArguments, type JsonObject} from "@earendil-works/pi-ai";
+import {createModels, hasApi, validateToolArguments, type JsonObject} from "@earendil-works/pi-ai";
+import {githubCopilotProvider} from "@earendil-works/pi-ai/providers/github-copilot";
 import {
     createBashToolDefinition,
     createEditToolDefinition,
@@ -40,7 +41,7 @@ test("builtin overrides retain upstream descriptions, schemas, prompt metadata a
         [fixture.bash.toolDefinition(), createBashToolDefinition(fixture.cwd)],
     ] as const;
     for (const [pilot, upstream] of pairs) {
-        for (const key of ["name", "label", "promptSnippet", "promptGuidelines", "outputSchema", "constrainedSampling", "prepareArguments"] as const) {
+        for (const key of ["name", "label", "promptSnippet", "promptGuidelines", "outputSchema", "prepareArguments"] as const) {
             assert.deepEqual(pilot[key], upstream[key], `${upstream.name}.${key}`);
         }
         assert.equal(pilot.renderShell, "self");
@@ -49,32 +50,76 @@ test("builtin overrides retain upstream descriptions, schemas, prompt metadata a
         if (upstream.name === "bash") {
             assert.equal(pilot.description, `${upstream.description} Include a concise, one-line purpose for the command.`);
             const {purpose, ...properties} = pilot.parameters.properties;
+            assert.equal(purpose.type, "string");
             assert.deepEqual(properties, upstream.parameters.properties);
             assert.deepEqual(pilot.parameters.required, [...upstream.parameters.required, "purpose"]);
-            assert.equal(purpose.minLength, 1);
-            assert.equal(purpose.maxLength, 160);
-            assert.equal(Object.hasOwn(purpose, "pattern"), false);
+            assert.equal(pilot.constrainedSampling, false);
         } else {
             assert.equal(pilot.description, upstream.description);
+            assert.deepEqual(pilot.constrainedSampling, upstream.constrainedSampling);
             assert.deepEqual(pilot.parameters, upstream.parameters);
         }
     }
     assert.ok(fixture.read.outputSchema, "Pi read must advertise its structured output");
 });
 
-test("Bash purpose remains required and bounded without a pattern constraint", (t) => {
-    const definition = new BuiltinFixture(t).bash.toolDefinition();
+test("Copilot Claude receives a flat Bash input schema without strict sampling", async (t) => {
+    const models = createModels();
+    models.setProvider(githubCopilotProvider());
+    const model = models.getModel("github-copilot", "claude-sonnet-4.6");
+    assert.ok(model && hasApi(model, "anthropic-messages"));
+    assert.equal(model.compat?.supportsStrictTools, true);
+
+    const requests: unknown[] = [];
+    await models.complete(model, {
+        messages: [{role: "user", content: "Check status", timestamp: 0}],
+        tools: [new BuiltinFixture(t).bash.toolDefinition()],
+    }, {
+        apiKey: "fixture-copilot-token",
+        fetch: async (_url, init) => {
+            const body = init?.body;
+            assert.ok(typeof body === "string");
+            requests.push(JSON.parse(body));
+            return Response.json({type: "error", error: {type: "invalid_request_error", message: "Captured test request"}}, {status: 400});
+        },
+    });
+    assert.equal(requests.length, 1);
+    const {tools} = structuredObject(requests[0]);
+    assert.ok(Array.isArray(tools) && tools.length === 1);
+    const bash = structuredObject(tools[0]);
+    assert.equal(bash.name, "bash");
+    assert.equal(Object.hasOwn(bash, "strict"), false);
+    assert.deepEqual(bash.input_schema, {
+        type: "object",
+        properties: {
+            command: {type: "string", description: "Shell command to execute"},
+            timeout: {type: "number", description: "Timeout in seconds (optional, no default timeout)"},
+            purpose: {type: "string", description: "A short, one-line explanation of what the command will achieve (1–160 characters)"},
+        },
+        required: ["command", "purpose"],
+    });
+});
+
+test("Bash requires a purpose and enforces its existing length limits before sandbox setup", async (t) => {
+    const fixture = new BuiltinFixture(t);
+    const definition = fixture.bash.toolDefinition();
+    fixture.mockBashOperations(t, {async exec() {return {exitCode: 0};}});
     const validate = (args: JsonObject) => validateToolArguments(definition, {
         type: "toolCall", id: "purpose-call", name: "bash", arguments: args,
     });
     assert.deepEqual(validate({command: "true", purpose: "Check status", timeout: 2}), {
         command: "true", purpose: "Check status", timeout: 2,
     });
-    for (const purpose of ["first\nsecond", "first\rsecond"]) {
-        assert.deepEqual(validate({command: "true", purpose}), {command: "true", purpose});
+    assert.throws(() => validate({command: "true"}), /purpose/);
+    for (const purpose of ["", "x".repeat(161), "🚀".repeat(161)]) {
+        const args = validate({command: "true", purpose});
+        await assert.rejects(definition.execute("purpose-call", args, undefined, undefined, fixture.context()), /purpose.*1–160 characters/);
     }
-    for (const purpose of [undefined, "", "x".repeat(161)]) {
-        assert.throws(() => validate({command: "true", ...(purpose === undefined ? {} : {purpose})}));
+    assert.equal(fixture.nativeCalls.length, 0);
+    for (const purpose of ["x", "x".repeat(160), "🚀".repeat(160), "first\nsecond", "first\rsecond"]) {
+        const args = validate({command: "true", purpose});
+        await definition.execute("purpose-call", args, undefined, undefined, fixture.context());
+        assert.equal(fixture.nativeCalls.at(-1)?.purpose, purpose);
     }
 });
 

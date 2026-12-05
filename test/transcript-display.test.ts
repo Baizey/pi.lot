@@ -1215,43 +1215,102 @@ test("hidden never exposes finished output from foreign, incomplete, or unavaila
     }
 });
 
-test("hidden suppresses completed native images and partial image output without changing conversation images or tool results", (t) => {
+for (const protocol of ["kitty", "iterm2"] as const) {
+    test(`tool attachments keep their full ${protocol} footprint in every view, even after their header expires`, (t) => {
+        t.mock.timers.enable({apis: ["setInterval"]});
+        const capabilities = getCapabilities();
+        setCapabilities({...capabilities, images: protocol});
+        t.after(() => setCapabilities(capabilities));
+        const harness = createHarness();
+        t.after(() => harness.close());
+        const image = {type: "image", data: png, mimeType: "image/png"};
+        const result = {content: [{type: "text", text: "image tool body"}, image, image], isError: false};
+        const original = structuredClone(result);
+        const restored = harness.read("restored-image");
+        restored.updateResult(result);
+        harness.root.addChild(restored);
+        const active = harness.read("active-image");
+        const nativeRender = active.render.bind(active);
+        active.render = (width) => Object.freeze(nativeRender(width));
+        harness.root.addChild(active);
+        harness.root.render(80);
+        active.updateResult(result, true);
+
+        const verifyImageRows = (row: ToolExecutionComponent, width: number) => {
+            const attachments = row.children.filter((child) => child instanceof Image);
+            assert.equal(attachments.length, 2);
+            const imageRows = attachments.flatMap((attachment) => ["", ...attachment.render(width)]);
+            const prefix = protocol === "kitty" ? "\x1b_G" : "\x1b]1337;File=";
+            assert.equal(imageRows.filter((line) => line.includes(prefix)).length, 2);
+            assert.ok(imageRows.length > 4, "each image reserves multiple terminal rows");
+            assert.deepEqual(row.render(width).slice(-imageRows.length), imageRows);
+            return imageRows;
+        };
+        for (const mode of [ToolDisplayMode.HIDDEN, ToolDisplayMode.MINIMAL, ToolDisplayMode.TRUNCATED, ToolDisplayMode.FULL]) {
+            harness.rows.modes.setViews(mode, mode);
+            harness.root.render(80);
+            for (const width of [80, 18]) {
+                verifyImageRows(restored, width);
+                verifyImageRows(active, width);
+            }
+        }
+        harness.rows.modes.setViews(ToolDisplayMode.HIDDEN, ToolDisplayMode.HIDDEN);
+        active.updateResult(result);
+        for (let index = 0; index < 6; index++) {
+            const newer = harness.read(`newer-${index}`);
+            harness.endTool(`newer-${index}`);
+            newer.updateResult({content: [], isError: false});
+            harness.root.addChild(newer);
+        }
+        const conversationImage = new Image(png, "image/png", {fallbackColor: (text) => text});
+        harness.root.addChild(conversationImage);
+        const transcript = harness.root.render(80);
+        assert.doesNotMatch(plain(transcript), /restored-image|active-image|image tool body/);
+        assert.equal(transcript.filter((line) => line.includes(protocol === "kitty" ? "\x1b_G" : "\x1b]1337;File=")).length, 5);
+        for (const row of [restored, active]) assert.deepEqual(row.render(80), verifyImageRows(row, 80));
+        assert.deepEqual(result, original);
+    });
+}
+
+test("unsupported and disabled image attachments retain a visible fallback independent of tool text", (t) => {
     t.mock.timers.enable({apis: ["setInterval"]});
     const capabilities = getCapabilities();
-    setCapabilities({...capabilities, images: "kitty"});
     t.after(() => setCapabilities(capabilities));
-    const harness = createHarness();
-    t.after(() => harness.close());
-    const result = {content: [{type: "image", data: png, mimeType: "image/png"}], isError: false};
-    const original = structuredClone(result);
-    const completed = harness.read("completed-image");
-    completed.updateResult(result);
-    harness.root.addChild(completed);
-    assert.equal(plain(harness.root.render(80)).trim(), "read | completed-image",
-        "historical image rows retain only their compact header");
-    harness.rows.modes.setViews(ToolDisplayMode.MINIMAL, ToolDisplayMode.FULL);
-    assert.ok(completed.render(80).some((line) => line.includes("\x1b_G")), "leaving hidden restores the native image");
-    harness.rows.modes.setViews(ToolDisplayMode.HIDDEN, ToolDisplayMode.FULL);
-    const active = harness.read("active-image");
-    const nativeRender = active.render.bind(active);
-    let nativeLines: readonly string[] = [];
-    active.render = (width) => nativeLines = Object.freeze(nativeRender(width));
-    active.updateResult(result, true);
-    harness.root.addChild(active);
-    assert.match(plain(harness.root.render(80)), /read \| active-image/);
-    assert.equal(harness.root.render(80).some((line) => line.includes("\x1b_G")), false);
-    assert.equal(active.render(80).length, 2, "partial image spacers leave only the normal leading gap and active header");
-    assert.equal(nativeLines.at(-1), "", "the projection leaves the native render buffer untouched");
-    active.updateResult(result);
-    assert.equal(harness.root.render(80).some((line) => line.includes("\x1b_G")), false);
-    assert.match(plain(harness.root.render(80)), /read \| active-image/);
-    const conversationImage = new Image(png, "image/png", {fallbackColor: (text) => text});
-    harness.root.addChild(conversationImage);
-    assert.ok(harness.root.render(80).some((line) => line.includes("\x1b_G")), "images outside tool rows stay visible");
-    assert.deepEqual(result, original);
+    const image = {type: "image", data: png, mimeType: "image/png"};
+    for (const protocol of [null, "kitty"] as const) {
+        setCapabilities({...capabilities, images: protocol});
+        const harness = createHarness();
+        try {
+            const row = harness.read("image-fallback");
+            if (protocol) row.setShowImages(false);
+            row.updateResult({content: [{type: "text", text: "tool body"}, image, image], isError: false});
+            harness.root.addChild(row);
+            for (const mode of [ToolDisplayMode.HIDDEN, ToolDisplayMode.MINIMAL, ToolDisplayMode.TRUNCATED, ToolDisplayMode.FULL]) {
+                harness.rows.modes.setViews(mode, mode);
+                assert.match(plain(harness.root.render(80)), /2 image attachments not displayed/);
+                assert.ok(harness.root.render(80).every((line) => !line.includes("\x1b_G")));
+            }
+            harness.rows.modes.setViews(ToolDisplayMode.HIDDEN, ToolDisplayMode.HIDDEN);
+            for (let i = 0; i < 6; i++) {
+                const newer = harness.read(`newer-${i}`);
+                newer.updateResult({content: [], isError: false});
+                harness.root.addChild(newer);
+            }
+            const fallback = plain(harness.root.render(80));
+            assert.doesNotMatch(fallback, /image-fallback|tool body/);
+            assert.match(fallback, /2 image attachments not displayed/);
+            if (protocol) {
+                row.setShowImages(true);
+                assert.doesNotMatch(plain(harness.root.render(80)), /image attachments not displayed/);
+                assert.equal(harness.root.render(80).filter((line) => line.includes("\x1b_G")).length, 2);
+            }
+        } finally {
+            harness.close();
+        }
+    }
 });
 
-test("Conversation tool text and images follow native per-row mouse toggles on either global side", (t) => {
+test("Conversation mouse toggles project tool text but keep images on either global side", (t) => {
     t.mock.timers.enable({apis: ["setInterval"]});
     const capabilities = getCapabilities();
     setCapabilities({...capabilities, images: "kitty"});
@@ -1275,22 +1334,20 @@ test("Conversation tool text and images follow native per-row mouse toggles on e
                 row.updateResult(result, true);
                 harness.root.addChild(row);
                 const before = harness.root.render(80);
-                assert.equal(before.some((line) => line.includes("\x1b_G")), !globallyHidden);
+                assert.ok(before.some((line) => line.includes("\x1b_G")));
                 clickToolHeader(row);
                 const toggled = harness.root.render(80);
                 assert.equal(harness.expanded, globalExpanded, "a row click must not change the global slot");
                 assert.match(plain(before), /row-local output/, "hidden active rows retain truncated partial text");
                 assert.match(plain(toggled), /row-local output/);
-                assert.equal(toggled.some((line) => line.includes("\x1b_G")), globallyHidden,
-                    "tool images remain suppressed in the hidden slot, including during execution");
+                assert.ok(toggled.some((line) => line.includes("\x1b_G")), "the active image stays visible");
                 row.updateResult(result);
                 const completed = harness.root.render(80);
+                assert.ok(completed.some((line) => line.includes("\x1b_G")), "the completed image stays visible");
                 if (globallyHidden) {
                     assert.match(plain(completed), /row-local output/);
-                    assert.ok(completed.some((line) => line.includes("\x1b_G")));
                 } else {
-                    assert.equal(plain(completed).trim(), "read | mouse-toggle");
-                    assert.equal(completed.some((line) => line.includes("\x1b_G")), false);
+                    assert.equal(plain(completed.filter((line) => !line.includes("_G"))).trim(), "read | mouse-toggle");
                     clickToolHeader(row);
                     assert.match(plain(harness.root.render(80)), /row-local output/,
                         "retained compact headers preserve native mouse expansion");
@@ -1321,6 +1378,43 @@ test("view hot-swaps retain existing row-local slots and restore native expansio
     harness.runtime.stopSession();
     assert.equal(row.setExpanded, originalExpand);
 });
+
+for (const protocol of ["kitty", "iterm2"] as const) {
+    test(`fullscreen keeps an evicted tool attachment with ${protocol} selected`, (t) => {
+        t.mock.timers.enable({apis: ["setInterval", "setTimeout"]});
+        const capabilities = getCapabilities();
+        setCapabilities({...capabilities, images: protocol});
+        const writes: string[] = [];
+        const terminal = {...new TestTui().terminal, write(data: string) { writes.push(data); }};
+        const root = new TuiAltScreen(terminal, false, undefined, {mouse: false});
+        const harness = createHarness(root);
+        root.start();
+        t.after(() => {
+            root.stop({preserveScreen: true});
+            harness.close();
+            setCapabilities(capabilities);
+        });
+        const row = harness.read("old-screenshot");
+        row.setImageWidthCells(12);
+        row.updateResult({content: [{type: "image", data: png, mimeType: "image/png"}], isError: false});
+        harness.root.addChild(row);
+        for (let i = 0; i < 5; i++) {
+            const newer = harness.read(`newer-${i}`);
+            newer.updateResult({content: [], isError: false});
+            harness.root.addChild(newer);
+        }
+        root.requestRender();
+        root.renderNow();
+        const screen = plain(root.getScreenLines());
+        assert.doesNotMatch(screen, /old-screenshot/);
+        assert.match(screen, /newer-4/);
+        if (protocol === "kitty") {
+            assert.ok(writes.some((data) => data.includes(`;${png}`)), "fullscreen transmits the native Kitty image");
+        } else {
+            assert.match(screen, /Image attachment not displayed/, "Pi 1.8 disables iTerm2 graphics in fullscreen");
+        }
+    });
+}
 
 test("fullscreen discovers new rows before drawing layout frames that bypass the public root render method", (t) => {
     t.mock.timers.enable({apis: ["setInterval", "setTimeout"]});

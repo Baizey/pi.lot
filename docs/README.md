@@ -98,7 +98,7 @@ Children retain native codemode input: raw JavaScript where supported, otherwise
 
 `Ctrl+O` switches Normal/Alternate views, initially **Compact/Preview**. Available modes are Conversation, Compact, Preview and Full. Changing a slot redraws existing rows without switching the active side; per-tool mouse toggles select independently. The picker saves the pair, not the active toggle position.
 
-Conversation retains compact headers for the five most recently finished tool/thinking items; active items do not consume that window. Finished bodies, images and internal summaries are hidden. Preview/Conversation show the last 12 rendered rows of active thinking. Preview retains trailing command/script/file lines, while ranked search/archive previews retain leading results. Full still has display safety limits. **Display changes never truncate stored history or limit complete archival uploads.**
+Conversation retains compact headers for the five most recently finished tool/thinking items; active items do not consume that window. Finished tool text and internal summaries are hidden. Image attachments stay in the transcript in every view, even after their tool header drops out. Pi sizes images to fit the terminal; when the current terminal mode does not support inline graphics or images are disabled, Pilot keeps an attachment notice visible. Preview/Conversation show the last 12 rendered rows of active thinking. Preview retains trailing command/script/file lines, while ranked search/archive previews retain leading results. Full still has display safety limits for tool text. **Display changes never truncate stored history or limit complete archival uploads.**
 
 ## Archive and configuration
 

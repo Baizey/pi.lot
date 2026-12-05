@@ -8,7 +8,7 @@ import {
     type MessageUpdateEvent,
     type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
-import {Image, MouseRegion, type Component, type TUI} from "@earendil-works/pi-tui";
+import {Image, MouseRegion, truncateToWidth, type Component, type TUI} from "@earendil-works/pi-tui";
 import {AssistantThinkingRows, type ThinkingRun} from "./AssistantThinkingRows.js";
 import {ThemeColor} from "./Color.js";
 import {renderLineFactory} from "./terminalText.js";
@@ -25,13 +25,12 @@ type AssistantMessage = Parameters<AssistantMessageComponent["updateContent"]>[0
 type Decoration = {
     refresh(hidden: boolean): void;
     restore(): void;
-    toolHidden?(): boolean;
     contentActive?(): boolean;
     toolStatus?: ToolProbe;
     thinkingRuns?(): readonly ThinkingRun[];
     project?(): void;
 };
-type ToolProbe = {partial?: boolean; expanded?: boolean; toolCallId?: string; compact?: boolean};
+type ToolProbe = {partial?: boolean; expanded?: boolean; toolCallId?: string; compact?: boolean; imageCount?: number};
 type CompletionKey = string | ThinkingRun;
 type Completion = {sequence: number; live: boolean};
 type ThinkingMessage = {
@@ -130,6 +129,7 @@ export class TranscriptDisplayRuntime {
             if (result) observed.renderResult = (value, options, theme, context) => {
                 if (this.probe) Object.assign(this.probe, {
                     partial: context.isPartial, expanded: context.expanded, toolCallId: context.toolCallId, compact: !!call,
+                    imageCount: countImageAttachments(value.content),
                 });
                 if (!options.isPartial && this.modes.resolve(options.expanded) === ToolDisplayMode.HIDDEN) {
                     try {
@@ -404,7 +404,7 @@ export class TranscriptDisplayRuntime {
             this.transcriptOrder.clear();
             this.reconcileThinkingEntries();
             const seen = new Set<Component>();
-            const visit = (component: Component, toolHidden?: () => boolean, source = false, assistantContent = false): void => {
+            const visit = (component: Component, source = false, assistantContent = false): void => {
                 if (seen.has(component)) return;
                 seen.add(component);
                 const kind = nativeComponentKind(component);
@@ -434,12 +434,6 @@ export class TranscriptDisplayRuntime {
                         component.constructor.name === MouseRegion.name
                         && "handleMouse" in component && typeof component.handleMouse === "function"
                     ))) decoration = this.decorateThinking(component);
-                    // Native result images are drawn independently of tool renderers. Hide
-                    // those too, without hiding conversation images or changing image settings.
-                    if (!decoration && toolHidden && (component instanceof Image || (
-                        component.constructor.name === Image.name
-                        && "getImageId" in component && typeof component.getImageId === "function"
-                    ))) decoration = this.decorateSummary(component, toolHidden);
                     if (decoration) this.decorations.set(component, decoration);
                 }
                 decoration?.refresh(hidden);
@@ -450,11 +444,11 @@ export class TranscriptDisplayRuntime {
                 const children = (component as Component & {children?: Component[]}).children;
                 if (Array.isArray(children)) {
                     for (const child of children) {
-                        visit(child, decoration?.toolHidden ?? toolHidden, false, assistantContent || kind === "assistant");
+                        visit(child, false, assistantContent || kind === "assistant");
                     }
                 }
             };
-            for (const child of this.tui?.children ?? []) visit(child, undefined, true);
+            for (const child of this.tui?.children ?? []) visit(child, true);
             for (const [component, decoration] of this.decorations) {
                 if (seen.has(component)) continue;
                 decoration.restore();
@@ -593,27 +587,39 @@ export class TranscriptDisplayRuntime {
         const update = component.updateResult;
         const expand = component.setExpanded;
         const status: ToolProbe = {};
-        // Pi permits mouse overrides per tool. Text, images, and completion must
-        // resolve the same row-local slot, not the global default for other rows.
+        // Pi permits mouse overrides per tool. Text and completion use that row’s slot;
+        // native image attachments belong to the conversation in every slot.
         const toolHidden = () => this.modes.resolve(
             status.expanded ?? this.context?.ui.getToolsExpanded() ?? false,
         ) === ToolDisplayMode.HIDDEN;
         let active = true;
         let hidden = toolHidden();
         const decoratedRender: ToolExecutionComponent["render"] = (width) => {
-            const hidden = active && toolHidden();
-            if (hidden && status.partial === false && (!status.compact || status.toolCallId === undefined
-                || !this.recentFinished.has(status.toolCallId))) return [];
-            const lines = render.call(component, width);
-            if (!hidden) return lines;
-            // Trim partial-image spacers without changing Pi’s cached render output.
-            let end = lines.length;
-            while (end > 0 && lines[end - 1] === "") end--;
-            return end === lines.length ? lines : lines.slice(0, end);
+            if (!active) return render.call(component, width);
+            const omitToolText = toolHidden() && status.partial === false && (!status.compact || status.toolCallId === undefined
+                || !this.recentFinished.has(status.toolCallId));
+            const lines = omitToolText ? [] : render.call(component, width);
+            if (!omitToolText && !status.imageCount) return lines;
+            const attachments = component.children.filter(isNativeImage);
+            const missing = (status.imageCount ?? 0) - attachments.length;
+            if (!omitToolText && missing <= 0) return lines;
+
+            const visible = [...lines];
+            if (omitToolText) {
+                // Pi mounts attachments directly under the tool row, outside the tool renderers.
+                // Keep each native image’s full footprint, including empty rows used for placement.
+                for (const attachment of attachments) visible.push("", ...attachment.render(width));
+            }
+            if (missing > 0) {
+                const label = missing === 1 ? "Image attachment not displayed" : `${missing} image attachments not displayed`;
+                visible.push("", truncateToWidth(this.context!.ui.theme.fg(ThemeColor.muted, `[${label}]`), width));
+            }
+            return visible;
         };
         const decoratedUpdate: ToolExecutionComponent["updateResult"] = (result, partial = false) => {
             const wasFinished = status.partial === false;
             status.partial = partial;
+            status.imageCount = countImageAttachments(result.content);
             const previousProbe = this.probe;
             this.probe = status;
             try {
@@ -642,7 +648,6 @@ export class TranscriptDisplayRuntime {
         }
         if (status.partial === false && status.toolCallId !== undefined) this.finishCompletion(status.toolCallId, false);
         return {
-            toolHidden,
             toolStatus: status,
             // Streamed argument headers take over even before execution starts.
             contentActive: () => status.partial === true,
@@ -661,11 +666,11 @@ export class TranscriptDisplayRuntime {
         };
     }
 
-    private decorateSummary(component: Component, isHidden = () => this.isHidden()): Decoration {
+    private decorateSummary(component: Component): Decoration {
         const render = component.render;
         let active = true;
         const decorated: Component["render"] = (width) =>
-            active && isHidden() ? [] : render.call(component, width);
+            active && this.isHidden() ? [] : render.call(component, width);
         component.render = decorated;
         return {
             refresh: () => {},
@@ -688,6 +693,15 @@ export class TranscriptDisplayRuntime {
             "warning",
         );
     }
+}
+
+function countImageAttachments(content: readonly {type: string}[]): number {
+    return content.reduce((count, part) => count + (part.type === "image" ? 1 : 0), 0);
+}
+
+function isNativeImage(component: Component): component is Image {
+    return component instanceof Image || (component.constructor.name === Image.name
+        && "getImageId" in component && typeof component.getImageId === "function");
 }
 
 /** Native compatibility boundary: also accept Pi's separate jiti-loaded class copies. */

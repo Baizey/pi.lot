@@ -5,6 +5,7 @@ import type {
     SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import type {Component} from "@earendil-works/pi-tui";
+import {SUBAGENT_USAGE_KIND, usageForEntry} from "../sessions/SessionUsage.js";
 import {ThemeColor} from "./Color.js";
 import {formatThinkingIndicator} from "./ThinkingIndicator.js";
 import {
@@ -19,14 +20,13 @@ const OWNED_STATUS_KEYS = new Set([THINKING_STATUS_KEY, SUBAGENT_STATUS_KEY]);
 const FIELD_SEPARATOR = " · ";
 const MIN_GROUP_GAP = 2;
 
-type AccountedUsage = NonNullable<Extract<SessionEntry, {type: "compaction"}>["usage"]>;
-
 type UsageTotals = {
     input: number;
     output: number;
     cacheRead: number;
     cacheWrite: number;
     cost: number;
+    subagentCost: number;
     latestCacheHitRate: number | undefined;
 };
 
@@ -105,15 +105,18 @@ export class PilotFooter implements Component {
         const tokenFields = this.formatTokenFields(totals, true);
         const tokenFieldsWithoutCache = this.formatTokenFields(totals, false);
         const costField = this.formatCostField(totals.cost);
-        const fullFields = [contextField, ...tokenFields, costField].filter(Boolean);
+        const fullCost = this.formatCostField(totals.cost, totals.subagentCost);
+        const fullFields = [contextField, ...tokenFields, fullCost].filter(Boolean);
+        const noBreakdownFields = [contextField, ...tokenFields, costField].filter(Boolean);
         const compactFields = [contextField, ...tokenFieldsWithoutCache, costField].filter(Boolean);
         const noCostFields = [contextField, ...tokenFieldsWithoutCache].filter(Boolean);
         const contextAndCost = [contextField, costField].filter(Boolean);
         const leftVariants = unique([
             joinFields(fullFields, theme),
+            joinFields(noBreakdownFields, theme),
             joinFields(compactFields, theme),
-            joinFields(noCostFields, theme),
             joinFields(contextAndCost, theme),
+            joinFields(noCostFields, theme),
             contextField,
             theme.fg(contextColor, compactContextValue),
             theme.fg(contextColor, percentLabel),
@@ -168,7 +171,7 @@ export class PilotFooter implements Component {
             .map((group) => theme.fg("dim", group.join(" ")));
     }
 
-    private formatCostField(cost: number): string {
+    private formatCostField(cost: number, subagentCost = 0): string {
         const model = this.ctx.model;
         const subscription = model !== undefined && (
             model.provider === "kimi-coding"
@@ -178,7 +181,8 @@ export class PilotFooter implements Component {
             )
         );
         if (!cost && !subscription) return "";
-        return this.ctx.ui.theme.fg("dim", `$${cost.toFixed(3)}${subscription ? " (sub)" : ""}`);
+        const breakdown = subagentCost ? ` ($${subagentCost.toFixed(3)} subagents)` : "";
+        return this.ctx.ui.theme.fg("dim", `$${cost.toFixed(3)}${breakdown}${subscription ? " (sub)" : ""}`);
     }
 }
 
@@ -200,39 +204,26 @@ function collectUsage(entries: readonly SessionEntry[]): UsageTotals {
         cacheRead: 0,
         cacheWrite: 0,
         cost: 0,
+        subagentCost: 0,
         latestCacheHitRate: undefined,
     };
     for (const entry of entries) {
+        const usage = usageForEntry(entry);
+        if (!usage) continue;
+        totals.input += usage.input;
+        totals.output += usage.output;
+        totals.cacheRead += usage.cacheRead;
+        totals.cacheWrite += usage.cacheWrite;
+        totals.cost += usage.cost.total;
+        if (entry.type === "usage" && entry.kind === SUBAGENT_USAGE_KIND) {
+            totals.subagentCost += usage.cost.total;
+        }
         if (entry.type === "message" && entry.message.role === "assistant") {
-            addUsage(totals, entry.message.usage);
-            const promptTokens = entry.message.usage.input
-                + entry.message.usage.cacheRead
-                + entry.message.usage.cacheWrite;
-            totals.latestCacheHitRate = promptTokens > 0
-                ? entry.message.usage.cacheRead / promptTokens * 100
-                : undefined;
-        } else if (
-            entry.type === "message"
-            && entry.message.role === "toolResult"
-            && entry.message.usage
-        ) {
-            addUsage(totals, entry.message.usage);
-        } else if (
-            (entry.type === "compaction" || entry.type === "branch_summary")
-            && entry.usage
-        ) {
-            addUsage(totals, entry.usage);
+            const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+            totals.latestCacheHitRate = promptTokens > 0 ? usage.cacheRead / promptTokens * 100 : undefined;
         }
     }
     return totals;
-}
-
-function addUsage(totals: UsageTotals, usage: AccountedUsage): void {
-    totals.input += usage.input;
-    totals.output += usage.output;
-    totals.cacheRead += usage.cacheRead;
-    totals.cacheWrite += usage.cacheWrite;
-    totals.cost += usage.cost.total;
 }
 
 function renderResponsiveRow(width: number, candidates: readonly RowCandidate[]): string {

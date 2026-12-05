@@ -21,7 +21,7 @@ Returned child answer text is capped at about 50,000 characters per job; status 
 
 ## Session history
 
-With a persistent root, children save ordinary Pi JSONL sessions in the root's resolved session directory, including custom session-directory settings. Sessions are named `Subagent: <role>`, retain the child's working directory, and link to their immediate parent. Inspect them with Pi's normal session tools.
+With a persistent root, subagents and policy reviewers save ordinary Pi JSONL transcripts in `.pilot-subagents/` beside the root transcript. They retain the child's working directory and immediate parent link. They stay out of `pi --resume`, `/resume`, and `--continue`, but remain available to Pilot's archive tools. To inspect a known local transcript, use `pi --session <path>`.
 
 Files retain full conversation/tool history, including instructions and delivered steering—not just status previews. They survive child stops and root shutdown and can contain sensitive data. File creation starts with the first user or assistant message; storage failures fail the child rather than silently switching to memory-only history.
 
@@ -29,9 +29,24 @@ An ephemeral root (`--no-session`) keeps child histories in memory. In either mo
 
 Saved server configuration enables current-family background archival on graceful root-session shutdown. After local teardown—even if teardown reports failure—the root queues its cached source descriptor; an independent worker later captures discoverable descendants and persistent policy reviewers. `/server upload current` and explicit `all` use the same queue and report queued, not uploaded. Complete JSONL is sent outside agent policy approval, potentially after Pi exits; `/server logout` pauses retained work. The descriptor is not an exact departure image, and uncaptured files can still be lost. See [Server archive](server.md) for lifetime limits, classification, variants, and recovery.
 
+### Session costs
+
+The footer shows the whole session's reported cost, including nested subagents and policy reviewers, e.g. `$0.219 ($0.135 subagents)`. The amount in parentheses is part of the total and is omitted when space is tight. Pi's `/session` stats include the same recorded usage. Child tokens do not consume the root's context window. Usage is not backfilled for older runs; subscription estimates need not equal provider charges.
+
+### Migrate older child transcripts
+
+Existing child files remain visible in Pi until moved. After closing Pi sessions using the directories and letting pending archive captures finish, preview the move from the Pilot checkout. Pass the directories that directly contain your JSONL files (one or more default project folders or custom session directories):
+
+```bash
+npm run migrate:child-sessions -- /path/to/session-dir
+npm run migrate:child-sessions -- --apply /path/to/session-dir
+```
+
+The first command makes no changes. The second moves recognized child files into `.pilot-subagents/` without rewriting their contents or IDs. It leaves ambiguous transcripts and destination collisions alone. Update any explicit paths you saved. No migration runs on startup.
+
 ## Compaction snapshots (root sessions)
 
-Pilot's root extension wraps Pi 1.5's exported stock compaction helper. After all summary generation succeeds, it samples the current subagent tree once and appends a deterministic `## Subagents` section to the **same compaction entry's summary**. There are no separate snapshot messages, request-context hooks, additional session entries, or snapshot-generation model calls/turns. Child SDK sessions do not install this override.
+Pilot's root extension wraps Pi's stock compaction helper. After all summary generation succeeds, it samples the current subagent tree once and appends a deterministic `## Subagents` section to the **same compaction entry's summary**. There are no separate snapshot messages, request-context hooks, additional session entries, or snapshot-generation model calls/turns. Child SDK sessions do not install this override.
 
 The timestamped section is **not live status**: call `subagent_status` before acting. It includes queued/running jobs, idle retained conversations available for follow-up, full job/parent IDs, role/task/cwd, bounded activity, and a recent terminal-job/failure preview—not full output/history. Quoted fields are data, not instructions. The snapshot is limited to 24 jobs and 12,000 characters, with explicit omissions and a full-query pointer. Empty snapshots explicitly report no live retained conversations; jobs mentioned in older summaries are not evidence of live jobs. Resuming history does not restore those jobs.
 
@@ -76,7 +91,7 @@ A child cannot request these mechanisms later, and cannot grant a nested child a
 
 Indirect MCP tools are discoverable through codemode/tool search; use `describeNamespace()` for server instructions. Child codemode retains Pi's native input convention: raw JavaScript when supported by the model transport, or `{code}` for function-tool fallback. Unlike the root wrapper, it does not require `purpose`. It exposes no model globals. In scripts, probe unknown tool availability with `'name' in tools`, not `typeof tools.name`.
 
-Root and child codemode share Pi 1.5's process-wide worker pool: two live workers by default, configurable with `PI_CODEMODE_MAX_WORKERS`. Further scripts queue in arrival order for up to 60 seconds; queue time consumes any finite execution budget. Cancellation removes a queued request without running it, but a running worker keeps its slot until it exits. A parent script waiting for a child still occupies a slot, so queuing does not eliminate stalls when its child also needs a worker. This is not a two-subagent limit. See [codemode budgets and worker limits](policy.md#finite-codemode-timeouts).
+Root and child codemode share Pi's process-wide worker pool: two live workers by default, configurable with `PI_CODEMODE_MAX_WORKERS`. Further scripts queue in arrival order for up to 60 seconds; queue time consumes any finite execution budget. Cancellation removes a queued request without running it, but a running worker keeps its slot until it exits. A parent script waiting for a child still occupies a slot, so queuing does not eliminate stalls when its child also needs a worker. This is not a two-subagent limit. See [codemode budgets and worker limits](policy.md#finite-codemode-timeouts).
 
 MCP effects are opaque and **outside filesystem/network mediation**; policy-area grants do not restrict them. See [MCP security boundary](security.md#mcp).
 

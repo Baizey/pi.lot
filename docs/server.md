@@ -157,7 +157,7 @@ Unresolved operations serialize by **complete binding and native session ID**, i
 ```
 
 - Plain `upload` means `current`: queue the active root/main session and discoverable descendants, including nested subagents and persistent policy reviewers.
-- `all` explicitly queues discovery of Pi's default session collections and, when the active session is persisted, its session directory, including a custom directory. It cannot discover arbitrary historical custom directories. This is not a cwd/project content search.
+- `all` explicitly queues discovery of Pi's default session collections and, when the active session is persisted, its session directory and the directory holding its file. It cannot discover arbitrary historical custom directories. This is not a cwd/project content search. Both scopes include reserved `.pilot-subagents/` directories alongside the older flat child files.
 - `--no-session` has no active file to capture; explicit `all` can still queue other persisted history.
 
 These commands use the **same queue**, not a foreground uploader. They report **queued**, never a count of successfully uploaded files. Superseding a command can suppress its late notification but cannot revoke its committed queue item.

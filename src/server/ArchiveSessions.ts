@@ -6,6 +6,7 @@ import {
     captureArchiveSourceIdentity, decodeArchiveSourceIdentity, decodeArchiveSourceScope,
     type ArchiveSourceIdentity, type ArchiveSourceScope,
 } from "./ArchiveSourceScope.js";
+import {CHILD_SESSION_DIRECTORY, sessionFamilyDirectory} from "../sessions/ChildSessionStorage.js";
 import {isNativeSessionId, SessionIdentity, SessionKind} from "../sessions/SessionIdentity.js";
 import {ArchiveDiscovery, type ArchiveDiscoveryPage} from "./ArchiveDiscovery.js";
 import {ArchiveSourceError, checkArchiveSourceAbort as checkAbort} from "./ArchiveSourceError.js";
@@ -123,18 +124,26 @@ export class ArchiveSessions {
             }
             const parentId = identity.parentAgentIdentifier;
             const parentPath: string | undefined = cursor.parentSession
-                ? path.resolve(path.dirname(cursor.file), cursor.parentSession) : undefined;
+                ? path.resolve(sessionFamilyDirectory(cursor.file), cursor.parentSession) : undefined;
             if (parentPath && this.discovery.ownsFile(parentPath)) {
                 dependencies.files.add(parentPath);
-                const pathParent = byPath.get(parentPath);
+                let pathParent = byPath.get(parentPath);
                 // Only the recorded active path has independent cached root evidence
                 // when absent. An observed parent always takes precedence over it.
                 if (!pathParent && parentPath === this.source.sessionFile
                     && (!parentId || parentId === this.source.activeSession.sessionId) && activeRoot) {
                     return {kind, rootSessionId: activeRoot};
                 }
-                // Other owned paths must await their own observation, never a sole
-                // same-ID substitute or an arbitrary header-supplied file open.
+                // An offline move preserves the original header verbatim. Check only the exact
+                // reserved relocation path, never a sole same-ID substitute or an arbitrary file.
+                if (!pathParent && path.dirname(parentPath) === sessionFamilyDirectory(parentPath)) {
+                    const relocated = path.join(path.dirname(parentPath), CHILD_SESSION_DIRECTORY, path.basename(parentPath));
+                    if (this.discovery.ownsFile(relocated)) {
+                        dependencies.files.add(relocated);
+                        const candidate = byPath.get(relocated);
+                        if (candidate?.session.childKind) pathParent = candidate;
+                    }
+                }
                 if (!pathParent || (parentId && pathParent.session.sessionId !== parentId)) return undefined;
                 cursor = pathParent;
                 continue;
@@ -170,10 +179,18 @@ export class ArchiveSessions {
             let changed = false;
             let observed = false;
             try {
+                const directory = path.dirname(file);
+                if (path.basename(directory) === CHILD_SESSION_DIRECTORY && !(await lstat(directory)).isDirectory()) {
+                    throw new ArchiveSourceError("invalid", "Archive child storage must be a regular, non-symlink directory.");
+                }
                 const original = await lstat(file, {bigint: true});
                 observed = true;
                 if (!original.isFile()) throw new ArchiveSourceError("invalid", "Archive source must be a regular, non-symlink file.");
                 const canonical = await realpath(file);
+                if (path.basename(directory) === CHILD_SESSION_DIRECTORY
+                    && path.dirname(canonical) !== path.join(await realpath(path.dirname(directory)), CHILD_SESSION_DIRECTORY)) {
+                    throw new ArchiveSourceError("invalid", "Archive child storage resolved outside its session directory.");
+                }
                 const handle = await open(canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
                 try {
                     const before = await handle.stat({bigint: true});

@@ -72,6 +72,32 @@ test("Pilot hosts native MCP core, quietly connects, and leaves explicit native 
     }
 });
 
+for (const forceProtocol of [false, true]) {
+    test(`Pilot hosts MCP 2026-07-28 (forced=${forceProtocol})`, async () => {
+        const fixture = new NativeMcpFixture();
+        fixture.rejectInitialize = true;
+        const server = config().servers[0]!;
+        if (forceProtocol) server.config.protocol = "2026-07-28";
+        const extension = createExtension(fixture, {errors: [], servers: [server]});
+        extension.register();
+        try {
+            await extension.startSession(fixture.ctx);
+            await fixture.emit("before_agent_start");
+            const entries = extension.toolDefinitions();
+            assert.deepEqual(entries.map(({name}) => name), ["mcp__demo__echo"]);
+            assert.equal(entries[0]?.namespace?.instructions, "Fixture stateless instructions");
+            const result = await entries[0]!.execute("call", {}, undefined, undefined, fixture.ctx as ExtensionToolContext);
+            assert.deepEqual(result.content, [{type: "text", text: "fixture result"}]);
+            assert.deepEqual(fixture.calls.map(({method}) => method), [
+                ...(forceProtocol ? [] : ["initialize"]), "server/discover", "tools/list", "tools/call",
+            ]);
+        } finally {
+            await extension.stopSession();
+            await fixture.close();
+        }
+    });
+}
+
 test("native MCP keeps config errors visible without reporting optional connection failures", async () => {
     const fixture = new NativeMcpFixture();
     const extension = createExtension(fixture, {...config(), errors: ["bad server allowlist"]});

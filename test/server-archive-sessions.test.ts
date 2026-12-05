@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test, {type TestContext} from "node:test";
 import {SessionManager} from "@earendil-works/pi-coding-agent";
+import {CHILD_SESSION_DIRECTORY} from "../src/sessions/ChildSessionStorage.js";
 import {ArchiveSessions, ArchiveSourceError, type ArchiveSourceEvidence} from "../src/server/ArchiveSessions.js";
 import {decodeArchiveSourceScope} from "../src/server/ArchiveSourceScope.js";
 import {captureArchiveSourceScope} from "../src/server/ArchiveSourceScopeCapture.js";
@@ -610,7 +611,8 @@ test("incremental ancestry waits for an exact owned parent path instead of subst
     const waiting = await sessions.captureSource(child, [wrongEvidence]);
     assert.equal(waiting.membership, "unresolved");
     assert.equal(waiting.metadata.root_session_id, undefined);
-    assert.deepEqual(waiting.ancestryDependencies.files, [child, later].sort());
+    const relocated = path.join(f.sessionDir, CHILD_SESSION_DIRECTORY, path.basename(later));
+    assert.deepEqual(waiting.ancestryDependencies.files, [child, later, relocated].sort());
     assert.deepEqual(waiting.ancestryDependencies.sessionIds, []);
     writeFileSync(later, [header(parentId), boundChild(parentId, ROOT, ROOT)].map((row) => JSON.stringify(row)).join("\n") + "\n");
     const laterEvidence = (await sessions.captureSource(later, [])).evidence;

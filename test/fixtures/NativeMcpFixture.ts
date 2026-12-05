@@ -27,6 +27,7 @@ export class NativeMcpFixture {
     startWait: Promise<void> | undefined;
     readonly serverStartWaits = new Map<string, Promise<void>>();
     toolNames: string[] | undefined;
+    rejectInitialize = false;
     callResult: unknown = {content: [{type: "text", text: "fixture result"}], structuredContent: {ok: true}};
     private transports: Transport[] = [];
     private toolList = [
@@ -96,10 +97,19 @@ export class NativeMcpFixture {
                 let result: unknown;
                 switch (message.method) {
                     case "initialize":
+                        if (this.rejectInitialize) {
+                            queueMicrotask(() => deliver({jsonrpc: "2.0", id: message.id,
+                                error: {code: -32601, message: "Method not found"}}));
+                            return;
+                        }
                         result = {
                             protocolVersion: "2025-11-25", capabilities: {tools: {}, resources: {}},
                             serverInfo: {name: "fixture", version: "1"}, instructions: "Fixture namespace instructions",
                         };
+                        break;
+                    case "server/discover":
+                        result = {supportedVersions: ["2026-07-28"], capabilities: {tools: {}},
+                            instructions: "Fixture stateless instructions"};
                         break;
                     case "tools/list":
                         result = {tools: this.toolNames

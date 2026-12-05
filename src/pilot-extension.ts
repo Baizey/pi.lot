@@ -125,6 +125,7 @@ export class PilotExtension {
         this.subagentRuntime = new SubagentRuntime(toolProviders, {
             modelRanker: options.subagentModelRanker,
             defaultsStore: options.subagentDefaultsStore,
+            appendUsage: (record) => this.pi.appendUsage(record),
         });
         this.subagentUiRuntime = new SubagentUiRuntime();
     }

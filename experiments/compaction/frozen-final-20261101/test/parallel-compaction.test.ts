@@ -1,15 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {compact, ModelRuntime} from "@earendil-works/pi-coding-agent";
-import {createAssistantMessageEventStream, type AssistantMessage, type RetryCallbacks} from "@earendil-works/pi-ai";
-import {getModel, registerApiProvider, unregisterApiProviders} from "@earendil-works/pi-ai/compat";
+import {createAssistantMessageEventStream, type AssistantMessage, type Model, type RetryCallbacks} from "@earendil-works/pi-ai";
+import {registerApiProvider, unregisterApiProviders} from "@earendil-works/pi-ai/compat";
 import {ParallelCompaction} from "../src/compaction/ParallelCompaction.js";
 
 type Input = Parameters<typeof compact>;
 type Preparation = Input[0];
 type Stream = NonNullable<Input[7]>;
 type Request = Parameters<Stream>;
-const model = getModel("anthropic", "claude-sonnet-4-5");
+// Preserve the frozen experiment's offline input after the live catalog removed this alias.
+const model: Model<"anthropic-messages"> = {
+    id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5 (latest)", api: "anthropic-messages",
+    provider: "anthropic", baseUrl: "https://api.anthropic.com", reasoning: true, input: ["text", "image"],
+    cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}, contextWindow: 200_000, maxTokens: 64_000,
+    compat: {supportsStrictTools: true}, promptCache: {short: 300, long: 3600},
+    inputLimits: {maxRequestBytes: 33_554_432, images: {maxPerRequest: 100,
+        resize: {maxWidth: 2000, maxHeight: 2000, maxBytes: 4_718_592, jpegQuality: 80}}}, type: "chat",
+};
 const parallel = new ParallelCompaction();
 const cost = {input: 0.1, output: 0.2, cacheRead: 0.3, cacheWrite: 0.4, total: 1};
 

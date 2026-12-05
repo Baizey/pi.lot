@@ -11,6 +11,7 @@ import {
     type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {createAssistantMessageEventStream, type AssistantMessage, type Message} from "@earendil-works/pi-ai";
+import {CHILD_SESSION_DIRECTORY} from "../src/sessions/ChildSessionStorage.js";
 import {SdkSubagentSessionFactory} from "../src/subagents/SdkSubagentSession.js";
 import {getSessionRootId, SessionIdentity, SessionKind} from "../src/sessions/SessionIdentity.js";
 import {SubagentReasoningAmount, SubagentReasoningSkill} from "../src/subagents/SubagentReasoning.js";
@@ -20,7 +21,7 @@ const provider = "pilot-persistence-test";
 const modelId = "offline";
 const toolOutput = `tool-start:${"x".repeat(55_000)}:tool-end`;
 const answer = `answer-start:${"y".repeat(55_000)}:answer-end`;
-const cost = {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0};
+const cost = {input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03};
 
 test("SDK subagents save complete ordinary Pi sessions across follow-ups and disposal", async (t) => {
     const fixture = await persistenceFixture(t);
@@ -35,16 +36,19 @@ test("SDK subagents save complete ordinary Pi sessions across follow-ups and dis
         },
     };
     const child = await fixture.create(request, [probe]);
-    assert.ok(!readdirSync(fixture.sessionDir).some((file) => file.includes(request.agentIdentifier)),
+    assert.deepEqual(await SessionManager.list(fixture.cwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY)), [],
         "setup alone follows Pi's lazy session-file creation");
 
     assert.equal(await child.prompt("use probe", new AbortController().signal), answer);
     assert.equal(await child.prompt("follow-up question", new AbortController().signal), "reply:follow-up question");
     child.dispose();
 
-    const info = (await SessionManager.list(fixture.cwd, fixture.sessionDir))
+    const info = (await SessionManager.list(fixture.cwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY)))
         .find((session) => session.id === request.agentIdentifier);
-    assert.ok(info, "child is discoverable through normal Pi session listing");
+    assert.ok(info, "the transcript is still readable as a native Pi session");
+    assert.deepEqual((await SessionManager.list(fixture.cwd, fixture.sessionDir)).map(({id}) => id), [fixture.parent.getSessionId()]);
+    assert.deepEqual((await SessionManager.listAll(fixture.sessionDir)).map(({id}) => id), [fixture.parent.getSessionId()]);
+    assert.equal(SessionManager.continueRecent(fixture.cwd, fixture.sessionDir).getSessionId(), fixture.parent.getSessionId());
     assert.equal(info.name, "Subagent: persistence tester");
     assert.equal(info.parentSessionPath, fixture.parent.getSessionFile());
     assert.equal(info.firstMessage, "use probe");
@@ -88,6 +92,18 @@ test("SDK subagents save complete ordinary Pi sessions across follow-ups and dis
     assert.equal(response.usage.totalTokens, 30);
     assert.deepEqual(stored.buildSessionContext().messages, messages,
         "the native manager reconstructs the complete stored conversation");
+    const usage = fixture.usage();
+    assert.equal(usage.length, 3, "every model request counts once, including the tool call and follow-up");
+    for (const entry of usage) {
+        assert.equal(entry.kind, "subagent");
+        assert.equal(entry.provider, provider);
+        assert.equal(entry.model, modelId);
+        assert.equal(entry.usage.cost.total, 0.03);
+    }
+    assert.deepEqual(SessionManager.open(fixture.parent.getSessionFile()!).getEntries()
+        .filter((entry) => entry.type === "usage"), usage, "cost survives reopening the root");
+    assert.ok(fixture.parent.buildSessionContext().messages.every((message) => message.role !== "assistant"),
+        "child usage does not enter the root conversation");
 });
 
 test("delivered mid-run steering is stored in the child's normal conversation", async (t) => {
@@ -105,7 +121,7 @@ test("delivered mid-run steering is stored in the child's normal conversation", 
     child = await fixture.create(request, [probe]);
     assert.equal(await child.prompt("use probe", new AbortController().signal), "reply:steering task");
     child.dispose();
-    const info = (await SessionManager.list(fixture.cwd, fixture.sessionDir))
+    const info = (await SessionManager.list(fixture.cwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY)))
         .find((session) => session.id === request.agentIdentifier);
     assert.ok(info);
     const messages = sessionMessages(SessionManager.open(info.path));
@@ -122,7 +138,7 @@ test("a persistent root's allocated filename enables storage even before its fir
     const child = await fixture.create(request);
     await child.prompt("child task", new AbortController().signal);
     child.dispose();
-    const info = (await SessionManager.list(fixture.cwd, fixture.sessionDir))
+    const info = (await SessionManager.list(fixture.cwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY)))
         .find((session) => session.id === request.agentIdentifier);
     assert.ok(info);
     assert.equal(info.parentSessionPath, parentFile);
@@ -145,14 +161,15 @@ test("nested subagent sessions link to their immediate parent and keep the actua
     first.dispose();
     nested.dispose();
 
-    const firstInfo = (await SessionManager.list(fixture.cwd, fixture.sessionDir))
+    const firstInfo = (await SessionManager.list(fixture.cwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY)))
         .find((session) => session.id === firstRequest.agentIdentifier);
-    const nestedInfo = (await SessionManager.list(otherCwd, fixture.sessionDir))
+    const nestedInfo = (await SessionManager.list(otherCwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY)))
         .find((session) => session.id === nestedRequest.agentIdentifier);
     assert.ok(firstInfo);
     assert.ok(nestedInfo);
-    assert.equal(path.dirname(nestedInfo.path), fixture.sessionDir,
-        "the root's configured session directory is inherited across workspaces");
+    assert.equal(path.dirname(nestedInfo.path), path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY),
+        "nested transcripts share the root's child storage across workspaces");
+    assert.equal(fixture.usage().length, 2, "nested work is counted once in the root");
     const stored = SessionManager.open(nestedInfo.path);
     assert.equal(stored.getHeader()?.parentSession, firstInfo.path);
     assert.equal(stored.getCwd(), otherCwd);
@@ -175,7 +192,7 @@ test("new child kind comes from creation intent, not its identifier prefix", asy
         const child = await fixture.create(fixture.request(id, {archiveKind}));
         await child.prompt("child task", new AbortController().signal);
         child.dispose();
-        const info = (await SessionManager.list(fixture.cwd, fixture.sessionDir)).find((session) => session.id === id);
+        const info = (await SessionManager.list(fixture.cwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY))).find((session) => session.id === id);
         assert.ok(info);
         const stored = SessionManager.open(info.path);
         assert.equal(SessionIdentity.fromManager(stored).childKind, expected);
@@ -196,7 +213,7 @@ test("a resumed bound child preserves the original archive family for new descen
     const first = await fixture.create(fixture.request(firstId));
     await first.prompt("first task", new AbortController().signal);
     first.dispose();
-    const info = (await SessionManager.list(fixture.cwd, fixture.sessionDir)).find((session) => session.id === firstId);
+    const info = (await SessionManager.list(fixture.cwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY))).find((session) => session.id === firstId);
     assert.ok(info);
     const resumed = SessionManager.open(info.path);
     const factory = new SdkSubagentSessionFactory({sessionManager: resumed} as unknown as ExtensionContext);
@@ -207,7 +224,7 @@ test("a resumed bound child preserves the original archive family for new descen
     } finally {
         nested.dispose();
     }
-    const nestedInfo = (await SessionManager.list(fixture.cwd, fixture.sessionDir)).find((session) => session.id === nestedId);
+    const nestedInfo = (await SessionManager.list(fixture.cwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY))).find((session) => session.id === nestedId);
     assert.ok(nestedInfo);
     const metadata = SessionManager.open(nestedInfo.path).getEntries().find((entry) => entry.type === "custom"
         && entry.customType === "pilot.subagent");
@@ -230,7 +247,7 @@ for (const ephemeral of [false, true]) {
             assert.equal(await child.prompt("child task", new AbortController().signal), "reply:child task");
             child.dispose();
             if (ephemeral) continue;
-            const info = (await SessionManager.list(fixture.cwd, fixture.sessionDir)).find((session) => session.id === id);
+            const info = (await SessionManager.list(fixture.cwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY))).find((session) => session.id === id);
             assert.ok(info);
             const stored = SessionManager.open(info.path);
             assert.equal(SessionIdentity.fromManager(stored).childKind, archiveKind);
@@ -282,7 +299,7 @@ test("failed and interrupted first turns retain their prompts and terminal assis
     const failed = await fixture.create(failedRequest);
     await assert.rejects(failed.prompt("fail", new AbortController().signal), /intentional provider failure/);
     failed.dispose();
-    const failedInfo = (await SessionManager.list(fixture.cwd, fixture.sessionDir))
+    const failedInfo = (await SessionManager.list(fixture.cwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY)))
         .find((session) => session.id === failedRequest.agentIdentifier);
     assert.ok(failedInfo);
     const failedMessages = sessionMessages(SessionManager.open(failedInfo.path));
@@ -294,7 +311,7 @@ test("failed and interrupted first turns retain their prompts and terminal assis
     const controller = new AbortController();
     const prompting = interrupted.prompt("wait for abort", controller.signal);
     await fixture.waiting;
-    const interruptedInfo = (await SessionManager.list(fixture.cwd, fixture.sessionDir))
+    const interruptedInfo = (await SessionManager.list(fixture.cwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY)))
         .find((session) => session.id === interruptedRequest.agentIdentifier);
     assert.ok(interruptedInfo, "the initial prompt is on disk before the model completes");
     assert.ok(sessionMessages(SessionManager.open(interruptedInfo.path))
@@ -305,14 +322,15 @@ test("failed and interrupted first turns retain their prompts and terminal assis
     const interruptedMessages = sessionMessages(SessionManager.open(interruptedInfo.path));
     assert.ok(interruptedMessages.some((message) => message.role === "assistant" && message.stopReason === "aborted"));
     assert.ok(!interruptedMessages.some((message) => message.role === "assistant" && message.stopReason === "pending"));
+    assert.equal(fixture.usage().length, 2, "reported usage from failed and aborted requests is not discarded");
 });
 
 test("child session storage failures do not silently fall back to ephemeral history", async (t) => {
     const fixture = await persistenceFixture(t);
-    const blocked = path.join(fixture.directory, "not-a-directory");
+    const blocked = path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY);
     writeFileSync(blocked, "blocked");
-    t.mock.method(fixture.parent, "getSessionDir", () => path.join(blocked, "sessions"));
-    await assert.rejects(fixture.create(fixture.request("subagent-storage-failed")), /ENOTDIR/);
+    const child = await fixture.create(fixture.request("subagent-storage-failed"));
+    await assert.rejects(child.prompt("child task", new AbortController().signal), /ENOTDIR|EEXIST/);
 });
 
 test("first-message storage failures reject before any model or tool execution", async (t) => {
@@ -327,12 +345,12 @@ test("first-message storage failures reject before any model or tool execution",
 test("relative custom session directories produce absolute parent links", async (t) => {
     const fixture = await persistenceFixture(t, {relativeSessionDir: true});
     const parentFile = fixture.parent.getSessionFile();
-    assert.ok(parentFile && !path.isAbsolute(parentFile));
+    assert.ok(parentFile);
     const request = fixture.request("subagent-relative-storage");
     const child = await fixture.create(request);
     await child.prompt("child task", new AbortController().signal);
     child.dispose();
-    const info = (await SessionManager.list(fixture.cwd, fixture.sessionDir))
+    const info = (await SessionManager.list(fixture.cwd, path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY)))
         .find((session) => session.id === request.agentIdentifier);
     assert.ok(info);
     assert.equal(info.parentSessionPath, path.resolve(parentFile));
@@ -417,9 +435,11 @@ async function persistenceFixture(t: TestContext, options: {ephemeral?: boolean;
         },
     });
     t.mock.method(ModelRuntime, "create", async () => runtime);
-    const factory = new SdkSubagentSessionFactory({sessionManager: parent} as unknown as ExtensionContext);
+    const factory = new SdkSubagentSessionFactory({sessionManager: parent} as unknown as ExtensionContext, undefined,
+        ({kind, provider, model, usage, note}) => parent.appendUsage(kind, provider, model, usage, note));
     return {
         directory, cwd, sessionDir, parent, waiting, modelRequests: () => modelRequests,
+        usage: () => parent.getEntries().filter((entry) => entry.type === "usage"),
         request(agentIdentifier: string, overrides: Partial<SubagentSessionRequest> = {}): SubagentSessionRequest {
             return {
                 parentAgentIdentifier: parent.getSessionId(), agentIdentifier, cwd,

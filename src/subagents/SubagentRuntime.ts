@@ -1,4 +1,4 @@
-import type {ExtensionContext} from "@earendil-works/pi-coding-agent";
+import type {ExtensionContext, UsageRecord} from "@earendil-works/pi-coding-agent";
 import type {PolicyRuntime} from "../policy/PolicyRuntime.js";
 import {SdkSubagentSessionFactory} from "./SdkSubagentSession.js";
 import {SubagentCoordinator, type SubagentCoordinatorOptions} from "./SubagentCoordinator.js";
@@ -20,6 +20,7 @@ export type SubagentRuntimeOptions = {
     coordinator?: SubagentCoordinatorOptions;
     modelRanker?: SubagentModelPerformanceRanker;
     defaultsStore?: SubagentDefaultsStore;
+    appendUsage?: (record: UsageRecord) => void;
 };
 
 type ActiveSubagentSession = {
@@ -39,6 +40,7 @@ export class SubagentRuntime {
     private readonly coordinatorOptions: SubagentCoordinatorOptions;
     private readonly modelRanker: SubagentModelPerformanceRanker | undefined;
     private readonly defaultsStore: SubagentDefaultsStore;
+    private readonly appendUsage: SubagentRuntimeOptions["appendUsage"];
 
     constructor(
         providers: SubagentToolProviders,
@@ -48,12 +50,13 @@ export class SubagentRuntime {
         this.coordinatorOptions = options.coordinator ?? {};
         this.modelRanker = options.modelRanker;
         this.defaultsStore = options.defaultsStore ?? new SubagentDefaultsJsonStore();
+        this.appendUsage = options.appendUsage;
     }
 
     async startSession(ctx: ExtensionContext, policyRuntime: PolicyRuntime): Promise<void> {
         if (this.activeSession) throw new Error("Subagent session is already started");
         const defaults = new SubagentDefaultsRuntime(this.defaultsStore);
-        const sessionFactory = new SdkSubagentSessionFactory(ctx, this.modelRanker);
+        const sessionFactory = new SdkSubagentSessionFactory(ctx, this.modelRanker, this.appendUsage);
         const coordinator = new SubagentCoordinator(
             sessionFactory,
             this.tools,

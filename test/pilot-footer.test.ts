@@ -45,6 +45,24 @@ test("footer accounts for all session usage, including tools and both summary ty
     harness.footer.dispose();
 });
 
+test("footer counts all extra usage and shows an included subagent subtotal only when it fits", () => {
+    const harness = new FooterHarness();
+    const base = {parentId: null, timestamp: new Date(0).toISOString(), provider: "example", model: "test-model"};
+    harness.entries.push(
+        {...base, id: "child", type: "usage", kind: "subagent", usage: usage(1000, 100, 0, 0, 0.135)},
+        {...base, id: "cache", type: "usage", kind: "cache_warm", usage: usage(0, 0, 1000, 0, 0.084)},
+    );
+    const row = harness.plain(200)[USAGE_ROW]!;
+    assert.match(row, /Context 74\.4%/);
+    assert.match(row, /↑5\.0k ↓900/);
+    assert.match(row, /R17k CH80\.0%/);
+    assert.ok(row.includes("$6.219 ($0.135 subagents)"));
+    const narrow = harness.plain(70)[USAGE_ROW]!;
+    assert.ok(narrow.includes("$6.219"));
+    assert.doesNotMatch(narrow, /subagents/);
+    harness.footer.dispose();
+});
+
 test("cache writes and latest assistant hit rate are distinct from cumulative usage", () => {
     const harness = new FooterHarness();
     harness.entries.push(assistantEntry(usage(1_000, 100, 2_000, 1_000, 0)));

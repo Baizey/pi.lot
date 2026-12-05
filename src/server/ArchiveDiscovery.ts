@@ -2,6 +2,7 @@ import {createHash} from "node:crypto";
 import type {Dir} from "node:fs";
 import fs, {opendir} from "node:fs/promises";
 import path from "node:path";
+import {CHILD_SESSION_DIRECTORY, sessionFamilyDirectory} from "../sessions/ChildSessionStorage.js";
 import type {ArchiveSourceScope} from "./ArchiveSourceScope.js";
 import {ArchiveSourceError, checkArchiveSourceAbort, type ArchiveSourceFailure} from "./ArchiveSourceError.js";
 
@@ -21,7 +22,7 @@ export type ArchiveDiscoveryPage = {
 
 type Frame = {
     directory: string;
-    kind: "collection" | "files";
+    kind: "collection" | "files" | "children";
     position: number;
     stamp: string | null;
     prefix: string;
@@ -40,7 +41,7 @@ const ENTRY_BUDGET = 256;
 const PAGE_CAPACITY = 256;
 
 /**
- * Owns at most two directory readers and no transcript bodies. A cursor records a
+ * Owns at most three directory readers and no transcript bodies. A cursor records a
  * verified directory prefix, not an OS handle. Each call replays that prefix
  * with bounded memory, then processes at most ENTRY_BUDGET new entries. Node has
  * no seekable directory API: replay is O(position), not a fixed I/O time bound.
@@ -52,13 +53,20 @@ export class ArchiveDiscovery {
     private readonly scopeKey: string;
 
     constructor(private readonly source: ArchiveSourceScope) {
-        this.seeds = [
+        const originalSeeds = [
             ...(source.sessionFile ? [{directory: source.sessionDirectory, kind: "files" as const}] : []),
             ...(source.scope === "all" ? source.defaultSessionRoots.map((directory) => ({directory, kind: "collection" as const})) : []),
         ];
+        // Preserve the key and indices of durable cursors from before Pi 1.8. A file opened
+        // by path may have a different directory from the one used for future root sessions.
         this.scopeKey = createHash("sha256").update(JSON.stringify({
-            scope: source.scope, file: source.sessionFile, seeds: this.seeds,
+            scope: source.scope, file: source.sessionFile, seeds: originalSeeds,
         })).digest("hex");
+        this.seeds = originalSeeds;
+        if (source.sessionFile) {
+            const directory = sessionFamilyDirectory(source.sessionFile);
+            if (directory !== source.sessionDirectory) this.seeds.push({directory, kind: "files"});
+        }
     }
 
     async discoverPage(cursor: string | null, capacity: number, signal?: AbortSignal): Promise<ArchiveDiscoveryPage> {
@@ -135,6 +143,8 @@ export class ArchiveDiscovery {
                     const candidate = path.join(frame.directory, entry.name);
                     if (frame.kind === "collection") {
                         if (entry.isDirectory()) state.frames.push(this.frame(candidate, "files"));
+                    } else if (frame.kind === "files" && entry.name === CHILD_SESSION_DIRECTORY && entry.isDirectory()) {
+                        state.frames.push(this.frame(candidate, "children"));
                     } else if (entry.name.endsWith(".jsonl")) {
                         // Unsafe file types still become obligations, so capture records
                         // an explicit invalid result rather than a successful omission.
@@ -166,13 +176,15 @@ export class ArchiveDiscovery {
         if (!isAbsolutePath(file)) return false;
         if (file === this.source.sessionFile) return true;
         if (!file.endsWith(".jsonl")) return false;
-        return this.ownsDirectory(path.dirname(file), "files");
+        const directory = path.dirname(file);
+        return this.ownsDirectory(directory, path.basename(directory) === CHILD_SESSION_DIRECTORY ? "children" : "files");
     }
 
     private ownsDirectory(directory: string, kind: Frame["kind"]): boolean {
-        if (kind === "collection") return this.source.scope === "all" && this.source.defaultSessionRoots.includes(directory);
-        if (this.source.sessionFile && directory === this.source.sessionDirectory) return true;
-        return this.source.scope === "all" && this.source.defaultSessionRoots.includes(path.dirname(directory));
+        if (kind === "children") return path.basename(directory) === CHILD_SESSION_DIRECTORY
+            && this.ownsDirectory(path.dirname(directory), "files");
+        if (this.seeds.some((seed) => seed.directory === directory && seed.kind === kind)) return true;
+        return kind === "files" && this.source.scope === "all" && this.source.defaultSessionRoots.includes(path.dirname(directory));
     }
 
     private decodeCursor(encoded: string | null): Cursor {
@@ -187,13 +199,13 @@ export class ArchiveDiscovery {
         if (!isRecord(value) || value.version !== 1 || value.scopeKey !== this.scopeKey
             || !isPosition(value.seed) || value.seed > this.seeds.length
             || typeof value.activeEmitted !== "boolean" || typeof value.retry !== "boolean"
-            || !Array.isArray(value.frames) || value.frames.length > 2) {
+            || !Array.isArray(value.frames) || value.frames.length > 3) {
             throw new ArchiveSourceError("invalid", "Invalid archive discovery cursor.");
         }
         const frames: Frame[] = [];
         for (const item of value.frames) {
             if (!isRecord(item) || !isAbsolutePath(item.directory)
-                || (item.kind !== "collection" && item.kind !== "files")
+                || (item.kind !== "collection" && item.kind !== "files" && item.kind !== "children")
                 || !this.ownsDirectory(item.directory, item.kind) || !isPosition(item.position)
                 || (item.stamp !== null && (typeof item.stamp !== "string" || !/^\d+:\d+:\d+:\d+$/u.test(item.stamp)))
                 || typeof item.prefix !== "string" || (item.prefix !== "" && !/^[a-f0-9]{64}$/u.test(item.prefix))) {
@@ -201,9 +213,13 @@ export class ArchiveDiscovery {
             }
             frames.push({directory: item.directory, kind: item.kind, position: item.position, stamp: item.stamp, prefix: item.prefix});
         }
-        if (frames.length === 2 && (frames[0]!.kind !== "collection" || frames[1]!.kind !== "files"
-            || path.dirname(frames[1]!.directory) !== frames[0]!.directory)) {
-            throw new ArchiveSourceError("invalid", "Invalid archive discovery cursor.");
+        for (let index = 1; index < frames.length; index++) {
+            const parent = frames[index - 1]!;
+            const child = frames[index]!;
+            const expected = parent.kind === "collection" ? "files" : parent.kind === "files" ? "children" : undefined;
+            if (child.kind !== expected || path.dirname(child.directory) !== parent.directory) {
+                throw new ArchiveSourceError("invalid", "Invalid archive discovery cursor.");
+            }
         }
         return {version: 1, scopeKey: this.scopeKey, seed: value.seed, activeEmitted: value.activeEmitted, retry: value.retry, frames};
     }

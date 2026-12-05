@@ -6,7 +6,7 @@ pi.lot (npm package name `pilot`) is a local Pi extension for **Linux x86-64**, 
 
 ## Requirements
 
-This checkout targets Pi `1.7.0` and requires:
+This checkout targets Pi `1.8.0` and requires:
 
 - Node.js **22.19 or newer** and npm (Pi's Node requirement);
 - system libfuse 3.17.3 or newer, including `/dev/fuse` and `/usr/bin/fusermount3`;
@@ -74,7 +74,7 @@ test -r /dev/fuse && test -w /dev/fuse
 Install the compatible Pi release:
 
 ```bash
-npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.8.0
 ```
 
 Start Pi and use `/login` to authenticate a subscription or API-key provider:
@@ -188,6 +188,12 @@ npm install
 ```
 
 Install any newly required host SDKs before updating. `npm install` rebuilds helpers; use `npm run typecheck` for an optional TypeScript check, or `npm run build` when rebuilding without dependency installation. Stop active work and restart Pi after rebuilding; an existing broker can still hold the old executable/library mappings. Local path packages are updated with Git/npm here, not copied into a separate Pi deployment.
+
+### Pi 1.8 upgrade notes
+
+- Pilot uses Pi's MCP implementation, including stateless MCP. For a server that speaks both revisions, set `"protocol": "2026-07-28"` in its entry to opt in. You can add `"$schema": "https://pi.dev/schemas/mcp.schema.json"` to `mcp.json` for editor validation.
+- If a custom `models.json` entry uses `openrouter-images` for a chat-completions image model, change its API to `openrouter-chat-images`. The old name now refers to OpenRouter's `POST /images` endpoint.
+- New child transcripts no longer appear in Pi's resume pickers. To hide existing children too, use the [offline migration](subagents.md#migrate-older-child-transcripts).
 
 ## Development and tests
 

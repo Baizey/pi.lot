@@ -1,5 +1,7 @@
 import path from "node:path";
 import {PilotDocumentation} from "../runtime/PilotDocumentation.js";
+import {ChildSessionUsage} from "../sessions/SessionUsage.js";
+import {CHILD_SESSION_DIRECTORY, sessionFamilyDirectory} from "../sessions/ChildSessionStorage.js";
 import {getSessionRootId, recordChildSessionIdentity} from "../sessions/SessionIdentity.js";
 import {
     createAgentSession,
@@ -14,6 +16,7 @@ import {
     type ExtensionContext,
     type InlineExtension,
     type ToolDefinition,
+    type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import {withApprovalAwareCodemodeTimeout, type NativeCodemodeDefinition} from "../tools/codemode/CodemodeExecutionTimeout.js";
 import type {
@@ -48,6 +51,7 @@ export class SdkSubagentSessionFactory implements SubagentChildSessionFactory {
         private readonly modelRanker: SubagentModelPerformanceRanker = (
             new CatalogueSubagentModelPerformanceRanker()
         ),
+        private readonly appendUsage?: (record: UsageRecord) => void,
     ) {
     }
 
@@ -102,11 +106,20 @@ export class SdkSubagentSessionFactory implements SubagentChildSessionFactory {
         }
         const sessionFile = sessionManager.getSessionFile();
         if (sessionFile) this.sessionFiles.set(request.agentIdentifier, sessionFile);
+        const usage = this.appendUsage && new ChildSessionUsage(
+            () => sessionManager.getEntries(),
+            () => {
+                const model = session.model ?? resolved.model;
+                return {provider: model.provider, model: model.id};
+            },
+            request.role,
+            this.appendUsage,
+        );
         return new SdkSubagentSession(session, {
             model: `${resolved.model.provider}/${resolved.model.id}`,
             thinkingLevel: resolved.thinkingLevel,
             source: resolved.performanceSource,
-        });
+        }, usage);
     }
 
     async resolveModel(
@@ -139,8 +152,9 @@ export class SdkSubagentSessionFactory implements SubagentChildSessionFactory {
             if (!parentSession) {
                 throw new Error(`Parent subagent session is unavailable: ${request.parentAgentIdentifier}`);
             }
-            // Use the root's resolved directory, including --session-dir or custom storage.
-            sessionManager = SessionManager.create(request.cwd, path.resolve(root.getSessionDir()), {
+            // Use the active file's directory: Pi 1.8's getSessionDir() is where the next root would be created.
+            const directory = path.join(sessionFamilyDirectory(rootFile), CHILD_SESSION_DIRECTORY);
+            sessionManager = SessionManager.create(request.cwd, directory, {
                 id: request.agentIdentifier,
                 parentSession,
             });
@@ -226,6 +240,7 @@ export class SdkSubagentSession implements SubagentChildSession {
     constructor(
         private readonly session: AgentSession,
         readonly modelSelection: NonNullable<SubagentChildSession["modelSelection"]>,
+        private readonly usage?: ChildSessionUsage,
     ) {
     }
 
@@ -242,6 +257,10 @@ export class SdkSubagentSession implements SubagentChildSession {
         const unsubscribe = this.session.subscribe((event) => {
             if (event.type === "agent_start") {
                 this.promptStarting = false;
+                return;
+            }
+            if (event.type === "turn_end" || event.type === "agent_end") {
+                this.usage?.report();
                 return;
             }
             if (event.type === "tool_execution_start") {
@@ -277,6 +296,8 @@ export class SdkSubagentSession implements SubagentChildSession {
             this.promptStarting = false;
             signal.removeEventListener("abort", abort);
             unsubscribe();
+            // Include usage persisted during final settling, including aborted and failed requests.
+            this.usage?.report();
         }
     }
 

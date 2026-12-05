@@ -21,6 +21,7 @@
     "test:native:integration": "node ./scripts/test-native.mjs",
     "test:native:integration:host": "node ./scripts/test-native.mjs --host",
     "typecheck": "tsc --noEmit",
+    "migrate:child-sessions": "node --import jiti/register ./scripts/migrate-child-sessions.ts",
     "eval:compaction": "node --import jiti/register scripts/evaluate-compaction.ts",
     "bench:compaction": "node --import jiti/register scripts/benchmark-compaction.ts",
     "build": "npm run build:native && npm run typecheck",
@@ -35,14 +36,14 @@
   "private": true,
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-coding-agent": "^1.8.0",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-coding-agent": "1.7.0",
-    "@earendil-works/pi-tui": "1.7.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-tui": "1.8.0",
     "@types/better-sqlite3": "9.6.0",
     "@types/node": "26.6.6",
     "@types/node-forge": "1.3.14",
@@ -50,7 +51,7 @@
     "typescript": "7.0.2"
   },
   "dependencies": {
-    "@earendil-works/pi-codemode": "1.7.0",
+    "@earendil-works/pi-codemode": "1.8.0",
     "better-sqlite3": "13.2.0",
     "jiti": "2.7.0",
     "node-forge": "1.4.3"

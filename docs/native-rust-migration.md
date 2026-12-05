@@ -25,7 +25,7 @@ The receipt is an artifact-consistency check, not a signed attestation or protec
 
 ## Regression entry points
 
-`scripts/test-native.mjs` and `scripts/TestRunner.mjs` own suite selection. Use [development and tests](installation.md#development-and-tests) for commands and prerequisites.
+`scripts/test-native-integration.mjs` runs the profiles in `scripts/TestRunner.mjs`, with the contract lists in `scripts/native-contract-tests.mjs`. `scripts/test-native.mjs` remains an alias. Use [development and tests](installation.md#development-and-tests) for commands and prerequisites.
 
 | Contract | Main tests |
 | --- | --- |
@@ -40,6 +40,17 @@ The receipt is an artifact-consistency check, not a signed attestation or protec
 | Real mounted cache/mmap behavior, isolated calls, cleanup and network gate | `native-fuse-mmap.test.ts`, `native-fuse.test.ts`, `native-fuse-session-broker.test.ts`, `bash-sandbox.test.ts`, `network.test.ts`. |
 
 Mount-free callback/INIT probes do not replace kernel-mounted tests. Optional libfuse custom-I/O support affects INIT-probe skips, not production mounts. Source-package tests build through the actual install hook with cached Cargo dependencies; they do not test offline npm dependency installation. Run host integration outside pi.lot or other restrictive sandboxes.
+
+## Standalone FUSE benchmark
+
+`native/pi-fuse-benchmark.c` is a read-only libfuse3 benchmark. It counts opens, reads, and directory reads while scanning a configurable list of synthetic rules. It is not a production helper or a sandbox, and is not built by npm install.
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra $(pkg-config --cflags fuse3) \
+  native/pi-fuse-benchmark.c $(pkg-config --libs fuse3) -o pi-fuse-benchmark-native
+```
+
+Arguments: `MOUNTPOINT HIDDEN_PATH POLICY_COUNT STATS_PATH READY_FD`. Use a disposable mountpoint, pass its absolute path as `HIDDEN_PATH` to avoid recursing into the mount, and use `-1` if no readiness descriptor is needed. The process runs in the foreground and writes JSON counters at teardown. Run mounted benchmarks only on a prepared host; the benchmark exposes a read-only view of host paths to the mounting user.
 
 ## Writable-mmap completion
 

@@ -11,6 +11,11 @@ import {
     createAssistantMessageEventStream, type AssistantMessage, type Context,
 } from "@earendil-works/pi-ai";
 import {SubagentCompaction} from "../src/subagents/SubagentCompaction.js";
+import {setDelegationGuidance, SUBAGENT_SPAWN_TOOL} from "../src/subagents/DelegationGuidance.js";
+import {AgentMechanismCapability} from "../src/subagents/AgentCapability.js";
+import {AUTO_SUBAGENT_MODEL} from "../src/subagents/SubagentDefaults.js";
+import {ChildSessionUsage} from "../src/sessions/SessionUsage.js";
+import {createSubagentResourceLoader, SdkSubagentSession} from "../src/subagents/SdkSubagentSession.js";
 import {renderSubagentSnapshot} from "../src/subagents/SubagentSnapshotText.js";
 import {SubagentCoordinator} from "../src/subagents/SubagentCoordinator.js";
 import {SubagentToolCatalog} from "../src/subagents/SubagentToolCatalog.js";
@@ -104,6 +109,44 @@ test("manual SDK compaction saves ONE entry with the deterministic section and n
     assert.equal(fixture.errors.length, 0);
 });
 
+for (const delegation of ["root", "child", "leaf"] as const) {
+    test(`SDK ${delegation}: delegation guidance follows spawn access and does not accumulate`, async (t) => {
+        const fixture = await sdkFixture(t, {delegation});
+        const canSpawn = delegation !== "leaf";
+        const heading = "\n\n## Delegation guidance\n\n";
+        const instruction = "Choose the lowest suitable reasoning_skill";
+        assert.equal(fixture.session.getActiveToolNames().includes(SUBAGENT_SPAWN_TOOL), canSpawn);
+        await fixture.session.prompt("history ".repeat(1000));
+        const initial = fixture.requests[0]!.messages[0];
+        assert.equal(initial?.role === "system" && initial.sections?.pilot_delegation?.includes(instruction) === true, canSpawn);
+        await fixture.session.compact();
+        const first = checkpoints(fixture.manager)[0]!;
+        assert.equal(first.summary.includes(heading), canSpawn);
+        assert.equal(first.summary.includes(section), delegation === "root");
+
+        await fixture.session.prompt("more history ".repeat(1000));
+        assert.equal(texts(fixture.requests[1]!).slice(1).some((text) => text.includes(heading)), canSpawn);
+        const summaryRequests = fixture.summaries.length;
+        await fixture.session.compact();
+        const second = checkpoints(fixture.manager)[1]!;
+        assert.equal(second.summary.split(heading).length - 1, canSpawn ? 1 : 0);
+        assert.ok(fixture.summaries.slice(summaryRequests).every((request) => texts(request).every((text) => !text.includes(heading))),
+            "the previous reminder is removed before the next summarizer request");
+        assert.deepEqual(checkpoints(fixture.manager)[0], first, "stored history is unchanged");
+        assert.equal(fixture.manager.getEntries().some((entry) => entry.type === "custom_message"), false);
+
+        if (canSpawn) {
+            fixture.session.setActiveToolsByName(["probe"]);
+            await fixture.session.prompt("history without delegation ".repeat(500));
+            const lastGuidance = fixture.requests[2]!.messages.filter((message) => message.role === "system"
+                && Object.hasOwn(message.sections ?? {}, "pilot_delegation")).at(-1);
+            assert.equal(lastGuidance?.role === "system" ? lastGuidance.sections?.pilot_delegation : undefined, null);
+            await fixture.session.compact();
+            assert.doesNotMatch(checkpoints(fixture.manager)[2]!.summary, /## Delegation guidance/);
+        }
+    });
+}
+
 for (const mode of ["between-turn", "queued-steering", "overflow", "virtual"] as const) {
     test(`SDK ${mode}: next provider request uses the SAME compaction entry with no extra turn`, async (t) => {
         const fixture = await sdkFixture(t, {mode});
@@ -136,6 +179,33 @@ for (const mode of ["between-turn", "queued-steering", "overflow", "virtual"] as
         assert.equal(fixture.manager.getEntries().some((item) => item.type === "custom_message"), false);
     });
 }
+
+test("delegating child forwards billed compaction to the root once, before continuing", async (t) => {
+    const fixture = await sdkFixture(t, {mode: "between-turn", delegation: "child"});
+    const root = SessionManager.inMemory();
+    const model = {provider: "compaction-test", model: "offline"};
+    const usage = new ChildSessionUsage(() => fixture.manager.getEntries(), () => model, "delegate", (record) => {
+        root.appendUsage(record.kind, record.provider, record.model, record.usage, record.note);
+    });
+    const recorded = () => root.getEntries().filter((entry) => entry.type === "usage");
+    fixture.onRequest = () => {
+        if (fixture.requests.length === 2) assert.equal(recorded().length, 2,
+            "the first response and compaction are accounted for before the next provider request");
+    };
+    const child = new SdkSubagentSession(fixture.session, {
+        model: "compaction-test/offline", thinkingLevel: "high", source: "explicit",
+    }, usage);
+    assert.equal(await child.prompt("run", new AbortController().signal), "answer");
+    const entries = checkpoints(fixture.manager);
+    assert.equal(entries.length, 1);
+    assert.match(entries[0]!.summary, /## Delegation guidance/);
+    assert.doesNotMatch(entries[0]!.summary, /## Subagents/);
+    assert.equal(recorded().length, 3, "two assistant responses plus one compacted summary");
+    assert.deepEqual(recorded()[1]!.usage, entries[0]!.usage);
+    assert.equal(recorded().reduce((total, entry) => total + entry.usage.totalTokens, 0),
+        fixture.session.getSessionStats().tokens.total);
+    assert.deepEqual(root.buildSessionContext().messages, [], "billing does not add child context to the root");
+});
 
 test("physical wrapper preserves stock split generation, usage, instructions and file lists", async (t) => {
     const wrapped = await sdkFixture(t);
@@ -351,8 +421,10 @@ function fileDetails(value: unknown): {readFiles: string[]; modifiedFiles: strin
 type Mode = "between-turn" | "queued-steering" | "virtual" | "overflow";
 type Failure = "provider" | "blank" | "blank-tool-use" | "toolcall" | "length" | "abort" | "provider-abort" | "transient-once";
 
-async function sdkFixture(t: TestContext, options: {mode?: Mode; stock?: boolean; retry?: boolean} = {}) {
-    const {mode} = options;
+async function sdkFixture(t: TestContext, options: {
+    mode?: Mode; stock?: boolean; retry?: boolean; delegation?: "root" | "child" | "leaf";
+} = {}) {
+    const {mode, delegation} = options;
     const directory = mkdtempSync(path.join(os.tmpdir(), "pilot-subagent-compaction-"));
     const runtime = await ModelRuntime.create({
         credentials: {async read() { return undefined; }, async list() { return []; },
@@ -368,7 +440,7 @@ async function sdkFixture(t: TestContext, options: {mode?: Mode; stock?: boolean
     {registerPolicyPrincipal() {}, removePolicyPrincipal() {}, setPolicyApprovalWaitScope() {}});
     const fixture = {
         jobs: [job()], requests: [] as Context[], summaries: [] as Context[], summaryOptions: [] as Record<string, unknown>[],
-        onSummary: (): void | Promise<void> => {}, failure: undefined as Failure | undefined,
+        onRequest: (): void => {}, onSummary: (): void | Promise<void> => {}, failure: undefined as Failure | undefined,
         routes: [] as Array<{reason: string; messages: Context["messages"]}>,
         preparations: [] as SessionBeforeCompactEvent[], wrapperHandlers: [] as string[],
         notifications: [] as string[], errors: [] as unknown[], successReasons: [] as string[], failedCompactions: 0,
@@ -388,7 +460,10 @@ async function sdkFixture(t: TestContext, options: {mode?: Mode; stock?: boolean
             if (summary) {
                 fixture.summaries.push(structuredClone(context));
                 fixture.summaryOptions.push({...streamOptions});
-            } else fixture.requests.push(structuredClone(context));
+            } else {
+                fixture.requests.push(structuredClone(context));
+                fixture.onRequest();
+            }
             const first = !summary && fixture.requests.length === 1;
             const failure = summary ? fixture.failure : undefined;
             const error = failure === "provider" || failure === "transient-once" && fixture.summaries.length === 1
@@ -435,7 +510,17 @@ async function sdkFixture(t: TestContext, options: {mode?: Mode; stock?: boolean
             }
             return {content: [{type: "text", text: "z".repeat(60000)}], details: undefined};
         }};
-    const loader = new DefaultResourceLoader({
+    const tools = delegation === "root" || delegation === "child"
+        ? [probe, {...probe, name: SUBAGENT_SPAWN_TOOL}] : [probe];
+    const loader = delegation === "child" || delegation === "leaf"
+        ? await createSubagentResourceLoader({
+            cwd: directory, role: "Fixture child", task: "Check guidance", capabilities: delegation === "child"
+                ? [AgentMechanismCapability.delegate] : [],
+            parentAgentIdentifier: "root", agentIdentifier: "child", timeoutSeconds: 30,
+            reasoningSkill: SubagentReasoningSkill.MID, reasoningAmount: SubagentReasoningAmount.MID,
+            modelPreference: AUTO_SUBAGENT_MODEL,
+        }, directory, settings, tools)
+        : new DefaultResourceLoader({
         cwd: directory, agentDir: directory, settingsManager: settings,
         noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
         extensionFactories: [(pi: ExtensionAPI) => {
@@ -448,17 +533,21 @@ async function sdkFixture(t: TestContext, options: {mode?: Mode; stock?: boolean
                 if (fixture.cancelBeforeCompaction) return {cancel: true};
             });
             if (!options.stock) new SubagentCompaction(pi, () => coordinator).register();
+            if (delegation === "root") {
+                pi.on("before_agent_start", (event) => setDelegationGuidance(pi, event.systemPromptOptions.sections));
+            }
             pi.on("session_compact_failed", () => { fixture.failedCompactions++; });
         }],
     });
     await loader.reload();
     assert.deepEqual(loader.getExtensions().errors, []);
-    fixture.wrapperHandlers = [...loader.getExtensions().extensions[0]!.handlers.keys()].filter((event) => event !== "session_compact_failed");
+    const firstExtension = loader.getExtensions().extensions[0];
+    if (firstExtension) fixture.wrapperHandlers = [...firstExtension.handlers.keys()].filter((event) => event !== "session_compact_failed");
     const model = runtime.getModel("compaction-test", mode === "virtual" ? "router" : "offline");
     assert.ok(model);
     const create = (manager: SessionManager) => createAgentSession({cwd: directory, agentDir: directory, modelRuntime: runtime, model,
         thinkingLevel: "high", resourceLoader: loader, settingsManager: settings, sessionManager: manager,
-        noTools: "builtin", customTools: [probe]});
+        noTools: "builtin", customTools: tools});
     const {session} = await create(fixture.manager);
     fixture.session = session;
     const bind = async (session: typeof fixture.session) => {

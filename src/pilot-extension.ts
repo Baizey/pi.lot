@@ -15,6 +15,7 @@ import {recordMainSessionIdentity} from "./sessions/SessionIdentity.js";
 import {McpExtension, type McpExtensionInterface} from "./mcp/McpExtension.js";
 import {SubagentRuntime} from "./subagents/SubagentRuntime.js";
 import {SubagentCompaction} from "./subagents/SubagentCompaction.js";
+import {setDelegationGuidance} from "./subagents/DelegationGuidance.js";
 import type {SubagentToolProviders} from "./subagents/SubagentToolCatalog.js";
 import type {SubagentModelPerformanceRanker} from "./subagents/SubagentModelResolver.js";
 import type {SubagentDefaultsStore} from "./subagents/SubagentDefaults.js";
@@ -170,6 +171,7 @@ export class PilotExtension {
                 );
             }
             event.systemPromptOptions.sections.pilot_docs = this.documentation.routingPrompt();
+            setDelegationGuidance(this.pi, event.systemPromptOptions.sections);
             const role = roleCommand.promptSection(ctx);
             if (role) event.systemPromptOptions.sections.pilot_role = role;
             else delete event.systemPromptOptions.sections.pilot_role;

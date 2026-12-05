@@ -10,19 +10,21 @@ import {
 import {contentText} from "@earendil-works/pi-ai";
 import type {SubagentCoordinator} from "./SubagentCoordinator.js";
 import {renderSubagentSnapshot} from "./SubagentSnapshotText.js";
+import {activeDelegationGuidance} from "./DelegationGuidance.js";
 
-const SECTION_PREFIX = "\n\n## Subagents\n\n";
+const SNAPSHOT_PREFIX = "\n\n## Subagents\n\n";
+const GUIDANCE_PREFIX = "\n\n## Delegation guidance\n\n";
 
 type FileDetails = {readFiles: string[]; modifiedFiles: string[]};
 type OwnedDetails = FileDetails & {
     pilotSubagentSnapshot: {version: 1; summaryTextLength: number; snapshotEnd: number; suffixSha256: string};
 };
 
-/** Root-only override: Pi still prepares, projects and saves the single compaction entry. */
+/** Pi still prepares, projects and saves one entry. Only roots supply a job snapshot. */
 export class SubagentCompaction {
     constructor(
         private readonly pi: ExtensionAPI,
-        private readonly coordinator: () => SubagentCoordinator,
+        private readonly coordinator?: () => SubagentCoordinator,
     ) {}
 
     register(): void {
@@ -60,8 +62,10 @@ export class SubagentCompaction {
             if (!result.summary.endsWith(suffix)) throw new Error("Stock compaction file suffix format changed");
             const summaryTextLength = result.summary.length - suffix.length;
             if (!result.summary.slice(0, summaryTextLength).trim()) throw new Error("Stock compaction returned an empty summary");
-            const snapshot = renderSubagentSnapshot(this.coordinator().list(), Date.now());
-            const summary = result.summary + SECTION_PREFIX + snapshot;
+            const guidance = activeDelegationGuidance(this.pi);
+            const summary = result.summary
+                + (this.coordinator ? SNAPSHOT_PREFIX + renderSubagentSnapshot(this.coordinator().list(), Date.now()) : "")
+                + (guidance ? GUIDANCE_PREFIX + guidance : "");
             const details: OwnedDetails = {
                 ...files, pilotSubagentSnapshot: {
                     version: 1, summaryTextLength, snapshotEnd: summary.length,
@@ -96,7 +100,10 @@ export class SubagentCompaction {
             if (owned) {
                 const {summaryTextLength, snapshotEnd, suffixSha256} = owned.pilotSubagentSnapshot;
                 const suffix = previous.summary.slice(summaryTextLength, snapshotEnd);
-                if (snapshotEnd <= previous.summary.length && suffix.startsWith(fileSuffix(owned) + SECTION_PREFIX)
+                const files = fileSuffix(owned);
+                const sections = suffix.slice(files.length);
+                if (snapshotEnd <= previous.summary.length && suffix.startsWith(files)
+                    && (!sections || sections.startsWith(SNAPSHOT_PREFIX) || sections.startsWith(GUIDANCE_PREFIX))
                     && createHash("sha256").update(suffix).digest("hex") === suffixSha256) {
                     // Remove exactly our unchanged range, not unknown text another extension may
                     // have appended. Native extraction ignores fromHook file details: carry only ours.
@@ -133,7 +140,7 @@ function readOwnedDetails(value: unknown): OwnedDetails | undefined {
     }};
 }
 
-// Pi 1.5 compact() appends this deterministic suffix but does not export its formatter.
+// Pi compact() appends this deterministic suffix but does not export its formatter.
 // Verify it against the helper result before recording a boundary; never guess where history ends.
 function fileSuffix(files: FileDetails): string {
     const sections: string[] = [];

@@ -4,6 +4,7 @@ import {SubagentCoordinator} from "../../subagents/SubagentCoordinator";
 import {resolveRole} from "../../roles/RoleCatalog.js";
 import type {RoleLibrary} from "../../roles/RoleStore.js";
 import type {SubagentDefaultValues} from "../../subagents/SubagentDefaults.js";
+import {SUBAGENT_SPAWN_TOOL} from "../../subagents/DelegationGuidance.js";
 import {
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
     MAX_SUBAGENT_TIMEOUT_SECONDS,
@@ -53,7 +54,7 @@ type CoordinatorProvider = () => SubagentCoordinator;
 type DefaultsProvider = () => Readonly<SubagentDefaultValues>;
 
 const SPAWN_PRESENTATION = {
-    toolName: "subagent_spawn",
+    toolName: SUBAGENT_SPAWN_TOOL,
     arguments: [
         {
             key: "role",
@@ -121,7 +122,7 @@ function createDefinition(
     roles?: RoleLibrary,
 ): ToolDefinition<any, SubagentToolDetails> {
     return {
-        name: "subagent_spawn",
+        name: SUBAGENT_SPAWN_TOOL,
         label: "Spawn subagent",
         description: "Start a retained child-agent conversation with abstract reasoning capabilities and return its job ID immediately. Policy-area capabilities snapshot the parent's matching policy state; MCP and delegation are hard capabilities.",
         promptSnippet: "Delegate independent work to a retained in-process child-agent conversation with explicit reasoning and mechanism capabilities.",

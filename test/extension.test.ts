@@ -719,6 +719,9 @@ test("the production extension routes to shipped documentation without forcing o
     assert.equal(event.systemPromptOptions.forceSystemPrompt, undefined);
     assert.equal(event.systemPrompt, "BASE_SYSTEM_PROMPT");
     assert.equal(sections.mcp_servers, "NATIVE_MCP_SERVERS");
+    assert.match(sections.pilot_delegation!, /Choose the lowest suitable reasoning_skill/);
+    await harness.beforeAgentStart()(event, ctx);
+    assert.equal(sections.pilot_delegation!.match(/Choose the lowest suitable reasoning_skill/g)?.length, 1);
     const systemPrompt = sections.pilot_docs;
     assert.ok(systemPrompt);
     assert.equal(systemPrompt.match(/^pi\.lot documentation/gm)?.length, 1);
@@ -1325,6 +1328,7 @@ function extensionHarness(): ExtensionHarness {
             registeredTools.push(tool);
             registeredToolNames.push(tool.name);
         },
+        getActiveTools: () => registeredToolNames,
         registerShortcut(key: string, options: { handler: ShortcutHandler }) {
             shortcuts.set(key, options.handler);
         },

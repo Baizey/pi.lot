@@ -33,6 +33,8 @@ import {
 } from "./SubagentModelResolver.js";
 import type {SubagentModelPreference} from "./SubagentDefaults.js";
 import {AgentMechanismCapability} from "./AgentCapability.js";
+import {setDelegationGuidance, SUBAGENT_SPAWN_TOOL} from "./DelegationGuidance.js";
+import {SubagentCompaction} from "./SubagentCompaction.js";
 import type {
     SubagentReasoningAmount,
     SubagentReasoningSkill,
@@ -184,6 +186,13 @@ export async function createSubagentResourceLoader(
     tools: readonly ToolDefinition<any, any>[] = [],
 ): Promise<DefaultResourceLoader> {
     const extensionFactories: InlineExtension[] = [];
+    if (request.capabilities.includes(AgentMechanismCapability.delegate)
+        && tools.some((tool) => tool.name === SUBAGENT_SPAWN_TOOL)) {
+        extensionFactories.push((pi) => {
+            pi.on("before_agent_start", (event) => setDelegationGuidance(pi, event.systemPromptOptions.sections));
+            new SubagentCompaction(pi).register();
+        });
+    }
     if (request.capabilities.includes(AgentMechanismCapability.mcp)) {
         // Pi registers default MCP codemode tools as deferred so their declarations
         // stay out of codemode. Either helper can reach the same granted tool snapshot.
@@ -259,7 +268,7 @@ export class SdkSubagentSession implements SubagentChildSession {
                 this.promptStarting = false;
                 return;
             }
-            if (event.type === "turn_end" || event.type === "agent_end") {
+            if (event.type === "turn_end" || event.type === "agent_end" || event.type === "compaction_end") {
                 this.usage?.report();
                 return;
             }

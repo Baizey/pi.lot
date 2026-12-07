@@ -521,55 +521,85 @@ test("real main and child codemode suspend nested approval waits and keep native
     }
 });
 
-test("real policy capture pauses child codemode, job, status wait, and outer native codemode through queued approvals", {timeout: 15_000}, async (t) => {
+test("real native status wait expires on wall time while queued approvals still pause child codemode and its turn", {timeout: 15_000}, async (t) => {
     const tick = clock(t);
     const fixture = await PolicyCodemodeHierarchy.create(t, true);
     const pending = fixture.run();
     await fixture.waitForProgress(() => fixture.dialogs.length === 1 && fixture.policyCalls === 2
-        && fixture.policyScope?.waiting === true && fixture.sourceScope?.waiting === true, "both queued approvals and status bridge");
-    assert.ok(fixture.policyScope?.waiting);
-    assert.ok(fixture.sourceScope?.waiting, "status bridges the detached child's approval into its waiting native caller");
+        && fixture.policyScope?.waiting === true && fixture.statusSignal !== undefined, "both queued approvals and native status wait", pending);
+    fixture.assertChildRunning();
+    assert.equal(fixture.sourceScope?.waiting, false, "status must not hold its caller's approval scope");
     assert.match(fixture.dialogs[0]!.title, /Policy native child/);
-    // Advance only after native initialization and the status bridge. A missed pause now expires
-    // both 600ms codemode budgets, the 500ms status wait, and the 1s job budget deterministically.
-    tick(1400);
+
+    tick(499);
     await nativeTurn();
-    fixture.assertRunning();
+    assert.equal(fixture.statusSettled, false);
+    tick(1);
+    await nativeTurn();
+    assert.equal(fixture.statusSettled, true, "the 500ms wait expires without either approval being answered");
+    const result = await pending;
+    assert.equal(result.isError, undefined, resultText(result));
+    assert.match(resultText(result), /Status: running/);
+    assert.deepEqual((result.details as CodemodeToolDetails).calls.map((call) => call.status), ["ok", "ok"]);
+    assert.deepEqual(fixture.policyResults, []);
+    assert.equal(fixture.dialogs[0]!.signal?.aborted, false);
+
+    // Cross both the child's 600ms codemode budget and 1s turn budget while approval is pending.
+    tick(900);
+    await nativeTurn();
+    fixture.assertChildRunning();
     await fixture.allowCurrent("Once");
     await fixture.waitForProgress(() => fixture.dialogs.length === 4, "second queued approval");
     assert.equal(fixture.policyResults.length, 1);
-    assert.ok(fixture.policyScope?.waiting, "the queued second approval still holds the inner source");
-    assert.ok(fixture.sourceScope?.waiting);
     tick(800);
     await nativeTurn();
-    fixture.assertRunning();
+    fixture.assertChildRunning();
+    const jobId = fixture.coordinator.list()[0]!.id;
+    const idle = fixture.coordinator.status([jobId], 5);
     await fixture.allowCurrent("Once");
-    const result = await pending;
-    assert.equal(result.isError, undefined, resultText(result));
-    assert.match(resultText(result), /Status: idle/);
-    assert.match(resultText(result), /discovery ok/);
-    assert.equal(fixture.coordinator.list()[0]?.status, SubagentJobStatus.IDLE);
+    const [job] = await idle;
+    assert.equal(job?.status, SubagentJobStatus.IDLE);
+    assert.match(job?.output ?? "", /discovery ok/);
     assert.deepEqual(fixture.policyResults, [PolicyResponse.ALLOWED, PolicyResponse.ALLOWED]);
     assert.equal(fixture.persisted.length, 0, "ONCE approvals are not persisted");
     assert.equal(fixture.policyScope?.waiting, false);
     assert.equal(fixture.sourceScope?.waiting, false);
     assert.deepEqual((fixture.childResult!.details as CodemodeToolDetails).calls.map((call) => call.status), ["ok", "ok"]);
-    assert.deepEqual((result.details as CodemodeToolDetails).calls.map((call) => call.status), ["ok", "ok"]);
 });
 
-test("stopping the real source job aborts paused native codemode and a late user lifetime choice installs no grant", {timeout: 15_000}, async (t) => {
+test("real native codemode deadline leaves child approval pending; explicit stop rejects a late lifetime choice", {timeout: 15_000}, async (t) => {
     const tick = clock(t);
     const fixture = await PolicyCodemodeHierarchy.create(t, false);
-    const pending = fixture.run();
+    const pending = fixture.run(2);
     await fixture.waitForProgress(() => fixture.dialogs.length === 1
-        && fixture.policyScope?.waiting === true && fixture.sourceScope?.waiting === true, "approval and status bridge");
+        && fixture.policyScope?.waiting === true && fixture.statusSignal !== undefined, "approval and native status wait", pending);
     const lifetime = await fixture.toLifetime();
-    tick(1400);
+    const statusSignal = fixture.statusSignal!;
+    assert.equal(fixture.sourceScope?.waiting, false);
+    tick(599);
     await nativeTurn();
-    fixture.assertRunning();
-    const stopped = await fixture.coordinator.stop(fixture.coordinator.list()[0]!.id);
+    assert.equal(statusSignal.aborted, false);
+    assert.equal(fixture.statusSettled, false);
+    tick(1);
+    const timedOut = await pending;
+    assert.equal(statusSignal.aborted, true, "the 600ms outer deadline cancels the 2s status wait");
+    assert.equal(timedOut.isError, true);
+    assert.match(resultText(timedOut), /Script timed out: Execution timed out after 600 ms/);
+    assert.deepEqual((timedOut.details as CodemodeToolDetails).calls.map((call) => call.status), ["ok", "cancelled"]);
+
+    tick(800);
+    await nativeTurn();
+    fixture.assertChildRunning();
+    assert.equal(lifetime.signal?.aborted, false, "cancelling the observer must not cancel the approval");
+    assert.deepEqual(fixture.policyResults, []);
+
+    const jobId = fixture.coordinator.list()[0]!.id;
+    const watching = fixture.watch(jobId);
+    await fixture.waitForProgress(() => fixture.statusSignal !== undefined && fixture.statusSignal !== statusSignal,
+        "new native status wait", watching);
+    const stopped = await fixture.coordinator.stop(jobId);
     assert.equal(stopped.status, SubagentJobStatus.CANCELLED);
-    const result = await pending;
+    const result = await watching;
     assert.equal(result.isError, undefined, resultText(result));
     assert.match(resultText(result), /Status: cancelled/);
     assert.equal(fixture.childResult?.isError, true);
@@ -615,9 +645,11 @@ class PolicyCodemodeHierarchy {
     sourceScope?: ApprovalWaitScope;
     policySignal?: AbortSignal;
     jobSignal?: AbortSignal;
+    statusSignal?: AbortSignal;
+    statusSettled = false;
     childResult?: AgentToolResult<unknown>;
     private root!: Awaited<ReturnType<typeof sessionFixture>>;
-    private execution?: Promise<AgentToolResult<unknown>>;
+    private childExecution?: Promise<AgentToolResult<unknown>>;
     private readonly rows = new ToolDisplayRows();
     private readonly queue = new UiDecisionFlowQueue();
     // Created outside source.run(): model a shared broker callback's detached async context.
@@ -682,7 +714,8 @@ class PolicyCodemodeHierarchy {
                             + 'const description = await describeTool("mcp__policy__write"); '
                             + 'if (!ns || !found.length || !description) throw new Error("discovery failed"); text("discovery ok"); '
                             + `return await Promise.all(${JSON.stringify(paths)}.map(path => tools.mcp__policy__write({path})));`;
-                        this.childResult = await child.run(code, signal);
+                        this.childExecution = child.run(code, signal);
+                        this.childResult = await this.childExecution;
                         if (this.childResult.isError) throw new Error(resultText(this.childResult));
                         return resultText(this.childResult);
                     },
@@ -703,9 +736,15 @@ class PolicyCodemodeHierarchy {
         const status = new SubagentStatusTool(pi, () => fixture.coordinator, fixture.rows).toolDefinition();
         fixture.root = await sessionFixture(false, [
             {...spawn, exposure: "codemode"},
-            {...status, exposure: "codemode", execute: (...args) => {
+            {...status, exposure: "codemode", execute: async (...args) => {
                 fixture.sourceScope = ApprovalWaitScope.current();
-                return status.execute(...args);
+                fixture.statusSignal = args[2];
+                fixture.statusSettled = false;
+                try {
+                    return await status.execute(...args);
+                } finally {
+                    fixture.statusSettled = true;
+                }
             }},
         ], this.rootId);
         assert.equal((await fixture.root.run("return 1;")).isError, undefined);
@@ -716,18 +755,21 @@ class PolicyCodemodeHierarchy {
         return path.join(this.root.directory, "requested.txt");
     }
 
-    run(): Promise<AgentToolResult<unknown>> {
-        this.execution = this.root.run('// @options: {"timeout_ms":600}\n'
+    run(waitSeconds = 0.5): Promise<AgentToolResult<unknown>> {
+        return this.root.run('// @options: {"timeout_ms":600}\n'
             + 'const spawned = await tools.subagent_spawn({task:"Request policy",role:"Policy native child",capabilities:["mcp"],'
             + 'timeoutSeconds:1,reasoning_skill:"mid",reasoning_amount:"mid"}); '
             + 'const id = spawned.match(/\\((subagent-[^)]+)\\)/)[1]; '
-            + 'return await tools.subagent_status({jobIds:[id],waitSeconds:0.5});');
-        return this.execution;
+            + `return await tools.subagent_status({jobIds:[id],waitSeconds:${waitSeconds}});`);
     }
 
-    async waitForProgress(predicate: () => boolean, progress: string): Promise<void> {
-        assert.ok(this.execution);
-        await waitUntil(predicate, this.execution, progress, () => JSON.stringify({
+    watch(jobId: string): Promise<AgentToolResult<unknown>> {
+        return this.root.run(`return await tools.subagent_status({jobIds:[${JSON.stringify(jobId)}],waitSeconds:5});`);
+    }
+
+    async waitForProgress(predicate: () => boolean, progress: string, execution = this.childExecution): Promise<void> {
+        assert.ok(execution);
+        await waitUntil(predicate, execution, progress, () => JSON.stringify({
             jobs: this.coordinator.list(),
             childResult: this.childResult,
             policyCalls: this.policyCalls,
@@ -740,11 +782,11 @@ class PolicyCodemodeHierarchy {
         await this.queue.enqueue(async () => {});
     }
 
-    assertRunning(): void {
+    assertChildRunning(): void {
         assert.equal(this.coordinator.list()[0]?.status, SubagentJobStatus.RUNNING);
         assert.equal(this.jobSignal?.aborted, false);
         assert.equal(this.policySignal?.aborted, false);
-        assert.ok(this.policyScope?.waiting && this.sourceScope?.waiting);
+        assert.ok(this.policyScope?.waiting, "the child's own approvals still hold its native scope");
     }
 
     async allowCurrent(lifetime: string): Promise<void> {

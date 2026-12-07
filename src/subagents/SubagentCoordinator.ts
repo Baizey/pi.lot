@@ -174,49 +174,18 @@ export class SubagentCoordinator implements SubagentJobMonitor {
         if (waitSeconds <= 0 || jobs.length === 0 || waitSatisfied()) return jobs.map(snapshot);
         if (signal?.aborted) throw abortError();
 
-        const scope = new ApprovalWaitScope(ApprovalWaitScope.current());
         await new Promise<void>((resolve, reject) => {
             let settled = false;
-            let timeout: {dispose(): void} | undefined;
-            let waitingForApproval = false;
-            let releaseApprovalWait: (() => void) | undefined;
-            let updatingApprovalWait = false;
-            const updateApprovalWait = () => {
-                if (updatingApprovalWait) return;
-                updatingApprovalWait = true;
-                try {
-                    // Propagating or releasing a wait can publish another job change. Reconcile
-                    // after each transition so a reentrant approval cannot overwrite its token.
-                    while (!settled) {
-                        const waiting = jobs.some((job) => job.approvalWaitScope?.waiting);
-                        if (waiting === waitingForApproval) break;
-                        waitingForApproval = waiting;
-                        if (waiting) {
-                            const release = scope.beginWait();
-                            if (settled) release();
-                            else releaseApprovalWait = release;
-                        } else {
-                            const release = releaseApprovalWait;
-                            releaseApprovalWait = undefined;
-                            release?.();
-                        }
-                    }
-                } finally {
-                    updatingApprovalWait = false;
-                }
-            };
             const finish = (error?: Error) => {
                 if (settled) return;
                 settled = true;
-                timeout?.dispose();
+                timeout.dispose();
                 this.changes.delete(changed);
                 signal?.removeEventListener("abort", aborted);
-                scope.close();
                 error ? reject(error) : resolve();
             };
             const changed = () => {
                 if (settled) return;
-                updateApprovalWait();
                 // Latch settlement before arbitrary observers: they may synchronously
                 // restart an idle job or throw, and either must not strand this wait.
                 const satisfied = waitSatisfied();
@@ -228,10 +197,10 @@ export class SubagentCoordinator implements SubagentJobMonitor {
                 if (satisfied) finish();
             };
             const aborted = () => finish(abortError());
+            // Status observes jobs; it does not join any job's approval or execution budget.
+            const timeout = new PausableTimeout(waitSeconds * 1000, () => finish());
             this.changes.add(changed);
             signal?.addEventListener("abort", aborted, {once: true});
-            timeout = scope.setTimeout(() => finish(), waitSeconds * 1000, {unref: true});
-            updateApprovalWait();
         });
         return jobs.map(snapshot);
     }
@@ -407,7 +376,6 @@ export class SubagentCoordinator implements SubagentJobMonitor {
             this.requestAbort(job);
             this.notify(job);
         }, job.request.timeoutSeconds * 1000, {unref: true});
-        const unsubscribeWait = approvalWaitScope.subscribe(() => this.notify(job));
         this.notify(job);
 
         try {
@@ -479,7 +447,6 @@ export class SubagentCoordinator implements SubagentJobMonitor {
             job.latestLine = job.error;
         } finally {
             timeout.dispose();
-            unsubscribeWait();
             approvalWaitScope.close();
             job.approvalWaitScope = undefined;
             this.policyPrincipals.setPolicyApprovalWaitScope(job.agentIdentifier, undefined);

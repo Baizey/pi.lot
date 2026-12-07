@@ -228,7 +228,7 @@ A derived approval cannot exceed the ancestor's scope or lifetime. A broad deriv
 
 ## Approval waits and execution budgets
 
-User and model approval waits—including ancestor-authority review and `ask_llm`—pause Bash's configured timeout, subagent turn budgets, finite codemode timeouts, and `subagent_status` waits for selected jobs. Each resumes with its previous remainder after its last pending approval; approvals do not reset budgets. Ordinary policy lookups do not pause them. The separate [30-day subagent lifetime](subagents.md#turn-and-wait-budgets) is a hard wall-clock limit and does not pause.
+User and model approval waits—including ancestor-authority review and `ask_llm`—pause the requesting operation's Bash timeout, subagent turn budget, and finite codemode timeout where applicable. Each resumes with its previous remainder after its last pending approval; approvals do not reset budgets. Ordinary policy lookups do not pause them. Neither the [30-day subagent lifetime nor `subagent_status.waitSeconds`](subagents.md#turn-and-wait-budgets) pauses for approvals. A caller waiting in `subagent_status` does not inherit the selected jobs' approval pauses.
 
 Approvals have their own independent deadlines:
 

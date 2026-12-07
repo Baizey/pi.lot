@@ -679,7 +679,7 @@ test("a synchronous RUNNING observer can stop a job without failing it or leakin
         statuses.push(change.job.status);
         if (change.job.status === SubagentJobStatus.RUNNING && !stopRequested) {
             stopRequested = true;
-            // subscribe() reports the scope's initial state synchronously during turn setup.
+            // Stop on the first RUNNING notification, during turn setup.
             stopping = coordinator.stop(change.job.id).then((job) => job.status);
         }
     });
@@ -700,7 +700,7 @@ test("a synchronous RUNNING observer can stop a job without failing it or leakin
     assert.equal(statuses.length, eventCount, "the cancelled turn must leave no live watchdog notifications");
 });
 
-for (const mode of ["all", "first"] as const) test(`explicit stop and status ${mode} abort remain immediate while approval clocks are paused`, async (t) => {
+for (const mode of ["all", "first"] as const) test(`status ${mode} abort does not interrupt an approval; explicit stop does`, async (t) => {
     const clock = new VirtualClock(t);
     const fixture = new ApprovalFixture(t);
     let decision: PolicyResult | undefined;
@@ -716,13 +716,14 @@ for (const mode of ["all", "first"] as const) test(`explicit stop and status ${m
     const parentScope = new ApprovalWaitScope();
     t.after(() => parentScope.close());
     const status = parentScope.run(() => coordinator.status([job.id], 5, controller.signal, undefined, mode));
-    assert.equal(parentScope.waiting, true);
+    assert.equal(parentScope.waiting, false);
     const rejected = assert.rejects(status, {name: "AbortError"});
-    await clock.advance(100_000);
+    await clock.advance(2_000);
     controller.abort();
     await rejected;
-    assert.equal(parentScope.waiting, false, "abort must release the propagated approval wait");
     assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+    assert.equal(coordinator.list([job.id])[0]!.status, SubagentJobStatus.RUNNING);
+    assert.equal(fixture.dialogs[0]!.signal?.aborted, false);
     const stopped = observe(coordinator.stop(job.id));
     await flush();
     assert.equal(stopped.settled, true, "explicit cancellation must not wait for an approval watchdog");
@@ -997,203 +998,114 @@ for (const route of ["ask_llm", "ancestor"] as const) {
     });
 }
 
-for (const mode of ["all", "first"] as const) test(`status ${mode} waitSeconds pauses for selected approval jobs and resumes its remaining budget`, async (t) => {
+for (const mode of ["all", "first"] as const) test(`status ${mode} returns at waitSeconds while a selected job is awaiting approval`, async (t) => {
     const clock = new VirtualClock(t);
     const fixture = new ApprovalFixture(t);
     const start = deferred<void>();
     const finish = deferred<string>();
+    let decision: PolicyResult | undefined;
     const coordinator = fixture.coordinator(t, async (request, _task, signal) => {
         await abortable(start.promise, signal);
-        await fixture.runtime.beginToolCall(request.agentIdentifier)(TARGET, PolicyAccessType.FS_WRITE, signal);
+        decision = await fixture.runtime.beginToolCall(request.agentIdentifier)(TARGET, PolicyAccessType.FS_WRITE, signal);
         return abortable(finish.promise, signal);
     });
-    const {job} = await coordinator.spawn(childRequest({timeoutSeconds: 30}));
+    const {job} = await coordinator.spawn(childRequest({timeoutSeconds: 2}));
     await flush();
     const pending = observe(coordinator.status([job.id], 5, undefined, undefined, mode));
     await clock.advance(1_000);
     start.resolve();
     await flush();
-    await clock.advance(200_000);
-    assert.equal(pending.settled, false);
-    await fixture.allow();
+    const dialog = fixture.dialogs[0]!;
+    assert.match(dialog.title, /^Path policy scope/);
     await clock.advance(3_999);
     assert.equal(pending.settled, false);
     await clock.advance(1);
     assert.equal(pending.settled, true);
     assert.equal((await pending.promise)[0]!.status, SubagentJobStatus.RUNNING);
+    assert.equal(dialog.signal?.aborted, false, "status expiry must not cancel the approval");
+
+    await fixture.allow();
+    assert.equal(decision?.matchedStatus, PolicyResponse.ALLOWED);
+    finish.resolve("completed after approval");
+    await flush();
+    assert.equal(coordinator.list([job.id])[0]!.status, SubagentJobStatus.IDLE);
 });
 
-for (const mode of ["all", "first"] as const) test(`waiting on selected descendants in ${mode} mode pauses an invoking parent's source clock`, async (t) => {
+test("automated policy review does not stretch a 100-second status wait", async (t) => {
     const clock = new VirtualClock(t);
     const fixture = new ApprovalFixture(t);
-    const childFinish = deferred<string>();
-    const parentFinish = deferred<string>();
+    fixture.runtime.setDefaultResponse(PolicyArea.fs_write, PolicyFallbackResponse.ask_llm);
+    let reviewerSignal: AbortSignal | undefined;
+    const reviewFlow = new SubagentPolicyDecisionFlow({
+        async create(_request, _tools, signal) {
+            reviewerSignal = signal;
+            return new FakeSession((_task, turnSignal) => abortable(new Promise<string>(() => {}), turnSignal));
+        },
+    }, () => initialSubagentDefaults);
+    t.after(() => reviewFlow.close());
+    fixture.runtime.setAgentDecisionFlow(reviewFlow);
+    const coordinator = fixture.coordinator(t, async (request, _task, signal) => {
+        await fixture.runtime.beginToolCall(request.agentIdentifier)(TARGET, PolicyAccessType.FS_WRITE, signal);
+        return "review settled";
+    });
+    const {job} = await coordinator.spawn(childRequest({timeoutSeconds: 1}));
+    await flush();
+    assert.ok(reviewerSignal);
+    assert.equal(fixture.dialogs.length, 0);
+    const pending = observe(coordinator.status([job.id], 100));
+    await clock.advance(99_999);
+    assert.equal(pending.settled, false);
+    await clock.advance(1);
+    assert.equal(pending.settled, true);
+    assert.equal((await pending.promise)[0]!.status, SubagentJobStatus.RUNNING);
+    assert.equal(reviewerSignal.aborted, false, "status expiry must leave the reviewer running");
+    await clock.advance(USER_TIMEOUT - 100_000);
+    assert.equal(reviewerSignal.aborted, true, "the review retains its independent deadline");
+    assert.equal(coordinator.list([job.id])[0]!.status, SubagentJobStatus.IDLE);
+});
+
+for (const mode of ["all", "first"] as const) test(`waiting on a descendant in ${mode} mode does not pause the invoking parent's turn`, async (t) => {
+    const clock = new VirtualClock(t);
+    const fixture = new ApprovalFixture(t);
     let childId = "";
-    let statusReturned = false;
+    let waitingSignal: AbortSignal | undefined;
+    let statusError: unknown;
     let coordinator!: SubagentCoordinator;
     coordinator = fixture.coordinator(t, async (request, _task, signal) => {
         if (request.role === "child") {
             await fixture.runtime.beginToolCall(request.agentIdentifier)(TARGET, PolicyAccessType.FS_WRITE, signal);
-            return abortable(childFinish.promise, signal);
+            return "approval settled";
         }
         const spawned = await coordinator.spawn(childRequest({
-            parentAgentIdentifier: request.agentIdentifier, role: "child", timeoutSeconds: 30,
+            parentAgentIdentifier: request.agentIdentifier, role: "child", timeoutSeconds: 1,
         }));
         childId = spawned.job.id;
-        await coordinator.status([childId], 5, signal, undefined, mode);
-        statusReturned = true;
-        return abortable(parentFinish.promise, signal);
+        waitingSignal = signal;
+        try {
+            await coordinator.status([childId], 5, signal, undefined, mode);
+        } catch (error) {
+            statusError = error;
+            throw error;
+        }
+        return "status settled";
     });
     const {job} = await coordinator.spawn(childRequest({
-        role: "parent", timeoutSeconds: 10, capabilities: [AgentMechanismCapability.delegate],
+        role: "parent", timeoutSeconds: 3, capabilities: [AgentMechanismCapability.delegate],
     }));
     await flush();
-    await clock.advance(200_000);
-    assert.equal(statusReturned, false);
+    assert.match(fixture.dialogs[0]!.title, /^Path policy scope/);
+    await clock.advance(2_999);
+    assert.equal(waitingSignal?.aborted, false);
     assert.equal(coordinator.list([job.id])[0]!.status, SubagentJobStatus.RUNNING);
-    await fixture.allow();
-    await clock.advance(4_999);
-    assert.equal(statusReturned, false);
     await clock.advance(1);
-    assert.equal(statusReturned, true);
+    assert.equal(waitingSignal?.aborted, true);
+    assert.ok(statusError instanceof Error && statusError.name === "AbortError");
+    assert.equal(getEventListeners(waitingSignal!, "abort").length, 0);
+    assert.equal(coordinator.list([job.id])[0]!.status, SubagentJobStatus.TIMED_OUT);
     assert.equal(coordinator.list([childId])[0]!.status, SubagentJobStatus.RUNNING);
-    await clock.advance(4_999);
-    assert.equal(coordinator.list([job.id])[0]!.status, SubagentJobStatus.RUNNING);
-    await clock.advance(1);
-    assert.equal(coordinator.list([job.id])[0]!.status, SubagentJobStatus.TIMED_OUT);
-});
-
-for (const mode of ["all", "first"] as const) test(`status ${mode} reconciles a new selected-child approval started synchronously while releasing its parent wait`, async (t) => {
-    const clock = new VirtualClock(t);
-    const fixture = new ApprovalFixture(t);
-    const childFinish = deferred<string>();
-    const parentFinish = deferred<string>();
-    let parentScope: ApprovalWaitScope | undefined;
-    let childScope: ApprovalWaitScope | undefined;
-    let startSecondApproval: (() => Promise<PolicyResult>) | undefined;
-    let secondApproval: Promise<PolicyResult> | undefined;
-    let sawParentWait = false;
-    let triggered = false;
-    let statusReturned = false;
-    let coordinator!: SubagentCoordinator;
-    coordinator = fixture.coordinator(t, async (request, _task, signal) => {
-        if (request.role === "child") {
-            childScope = ApprovalWaitScope.current();
-            assert.ok(childScope);
-            const source = childScope;
-            startSecondApproval = () => source.run(() => fixture.runtime.beginToolCall(request.agentIdentifier)(
-                OTHER_TARGET, PolicyAccessType.FS_WRITE, signal,
-            ));
-            await fixture.runtime.beginToolCall(request.agentIdentifier)(TARGET, PolicyAccessType.FS_WRITE, signal);
-            return abortable(childFinish.promise, signal);
-        }
-        parentScope = ApprovalWaitScope.current();
-        assert.ok(parentScope);
-        const child = await coordinator.spawn(childRequest({
-            parentAgentIdentifier: request.agentIdentifier, role: "child", timeoutSeconds: 30,
-        }));
-        const unsubscribe = parentScope.subscribe((waiting) => {
-            if (waiting) sawParentWait = true;
-            else if (sawParentWait && !triggered) {
-                triggered = true;
-                assert.ok(startSecondApproval);
-                // Reenter status's job observer before the original release has returned.
-                secondApproval = startSecondApproval();
-            }
-        });
-        t.after(unsubscribe);
-        await coordinator.status([child.job.id], 5, signal, undefined, mode);
-        statusReturned = true;
-        return abortable(parentFinish.promise, signal);
-    });
-    const {job} = await coordinator.spawn(childRequest({
-        role: "parent", timeoutSeconds: 10, capabilities: [AgentMechanismCapability.delegate],
-    }));
-    await flush();
-    assert.ok(parentScope);
-    assert.ok(childScope);
-    assert.equal(parentScope.waiting, true);
-    await clock.advance(100_000);
+    assert.equal(fixture.dialogs[0]!.signal?.aborted, false);
     await fixture.allow();
-    assert.equal(triggered, true);
-    assert.ok(secondApproval);
-    assert.equal(parentScope.waiting, true);
-    assert.equal(childScope.waiting, true);
-    assert.match(fixture.dialogs.at(-1)!.title, /^Path policy scope/);
-    await clock.advance(100_000);
-    await fixture.allow(OTHER_TARGET);
-    assert.equal((await secondApproval).matchedStatus, PolicyResponse.ALLOWED);
-    assert.equal(childScope.waiting, false);
-    assert.equal(parentScope.waiting, false, "reentrant acquisition must not overwrite and leak a status wait token");
-    assert.equal(statusReturned, false);
-    await clock.advance(4_999);
-    assert.equal(statusReturned, false);
-    await clock.advance(1);
-    assert.equal(statusReturned, true, "the selected status wait must resume after the second approval");
-    await clock.advance(4_999);
-    assert.equal(coordinator.list([job.id])[0]!.status, SubagentJobStatus.RUNNING);
-    await clock.advance(1);
-    assert.equal(coordinator.list([job.id])[0]!.status, SubagentJobStatus.TIMED_OUT);
-});
-
-for (const mode of ["all", "first"] as const) test(`status ${mode} reconciles a selected child wait ended synchronously while acquiring its parent wait`, async (t) => {
-    const clock = new VirtualClock(t);
-    const fixture = new ApprovalFixture(t);
-    const startStatus = deferred<void>();
-    const childFinish = deferred<string>();
-    const parentFinish = deferred<string>();
-    let parentScope: ApprovalWaitScope | undefined;
-    let childScope: ApprovalWaitScope | undefined;
-    let releaseChildWait: (() => void) | undefined;
-    let triggered = false;
-    let statusReturned = false;
-    let coordinator!: SubagentCoordinator;
-    coordinator = fixture.coordinator(t, async (request, _task, signal) => {
-        if (request.role === "child") {
-            childScope = ApprovalWaitScope.current();
-            assert.ok(childScope);
-            // Hold the public approval token directly so its release can be synchronous.
-            releaseChildWait = childScope.beginWait();
-            return abortable(childFinish.promise, signal);
-        }
-        parentScope = ApprovalWaitScope.current();
-        assert.ok(parentScope);
-        const child = await coordinator.spawn(childRequest({
-            parentAgentIdentifier: request.agentIdentifier, role: "child", timeoutSeconds: 30,
-        }));
-        await abortable(startStatus.promise, signal);
-        const unsubscribe = parentScope.subscribe((waiting) => {
-            if (!waiting || triggered) return;
-            triggered = true;
-            assert.ok(releaseChildWait);
-            releaseChildWait();
-        });
-        t.after(unsubscribe);
-        await coordinator.status([child.job.id], 5, signal, undefined, mode);
-        statusReturned = true;
-        return abortable(parentFinish.promise, signal);
-    });
-    const {job} = await coordinator.spawn(childRequest({
-        role: "parent", timeoutSeconds: 10, capabilities: [AgentMechanismCapability.delegate],
-    }));
-    await flush();
-    assert.ok(parentScope);
-    assert.ok(childScope);
-    assert.equal(childScope.waiting, true);
-    assert.equal(parentScope.waiting, false);
-    startStatus.resolve();
-    await flush();
-    assert.equal(triggered, true);
-    assert.equal(childScope.waiting, false);
-    assert.equal(parentScope.waiting, false, "acquisition must reconcile a reentrant child wait ending before beginWait returns");
-    await clock.advance(4_999);
-    assert.equal(statusReturned, false);
-    await clock.advance(1);
-    assert.equal(statusReturned, true);
-    await clock.advance(4_999);
-    assert.equal(coordinator.list([job.id])[0]!.status, SubagentJobStatus.RUNNING);
-    await clock.advance(1);
-    assert.equal(coordinator.list([job.id])[0]!.status, SubagentJobStatus.TIMED_OUT);
+    assert.equal(coordinator.list([childId])[0]!.status, SubagentJobStatus.IDLE);
 });
 
 for (const mode of ["all", "first"] as const) test(`an unrelated sibling's pending approval does not pause selected ${mode} status waits`, async (t) => {
@@ -1218,59 +1130,35 @@ for (const mode of ["all", "first"] as const) test(`an unrelated sibling's pendi
     assert.equal(coordinator.list([sibling.job.id])[0]!.status, SubagentJobStatus.RUNNING);
 });
 
-test("status first releases the parent approval wait when another selected job settles and detaches its observer", async (t) => {
+test("status first returns early and detaches its observer without disturbing another selected job's approval", async (t) => {
     const clock = new VirtualClock(t);
     const fixture = new ApprovalFixture(t);
     const finish = deferred<string>();
-    let parentScope: ApprovalWaitScope | undefined;
-    let waitingChild = "";
-    let finishedChild = "";
-    let statusReturned = false;
-    let updates = 0;
-    let coordinator!: SubagentCoordinator;
-    coordinator = fixture.coordinator(t, async (request, _task, signal) => {
+    const coordinator = fixture.coordinator(t, async (request, _task, signal) => {
         if (request.role === "approval") {
             await fixture.runtime.beginToolCall(request.agentIdentifier)(TARGET, PolicyAccessType.FS_WRITE, signal);
-        } else if (request.role === "worker") {
-            return abortable(finish.promise, signal);
-        } else {
-            parentScope = ApprovalWaitScope.current();
-            const approval = await coordinator.spawn(childRequest({
-                parentAgentIdentifier: request.agentIdentifier, role: "approval",
-            }));
-            waitingChild = approval.job.id;
-            const worker = await coordinator.spawn(childRequest({
-                parentAgentIdentifier: request.agentIdentifier, role: "worker", timeoutSeconds: 300,
-            }));
-            finishedChild = worker.job.id;
-            const listenersBefore = getEventListeners(signal, "abort").length;
-            const result = await coordinator.status([waitingChild, finishedChild], 5, signal, () => updates++, "first");
-            statusReturned = true;
-            assert.deepEqual(result.map((job) => job.status), ["running", "idle"]);
-            assert.equal(getEventListeners(signal, "abort").length, listenersBefore);
+            return "approval settled";
         }
-        return abortable(new Promise<string>(() => {}), signal);
+        return abortable(finish.promise, signal);
     });
-    const parent = await coordinator.spawn(childRequest({
-        role: "parent", timeoutSeconds: 10, capabilities: [AgentMechanismCapability.delegate],
-    }));
+    const approval = await coordinator.spawn(childRequest({role: "approval", timeoutSeconds: 1}));
+    const worker = await coordinator.spawn(childRequest({role: "worker"}));
     await flush();
-    assert.equal(parentScope?.waiting, true);
-    await clock.advance(200_000);
-    assert.equal(statusReturned, false);
+    const controller = new AbortController();
+    let updates = 0;
+    const pending = observe(coordinator.status([approval.job.id, worker.job.id], 5, controller.signal, () => updates++, "first"));
+    await clock.advance(2_000);
+    assert.equal(pending.settled, false);
     finish.resolve("first selected result");
     await flush();
-    assert.equal(statusReturned, true);
-    assert.equal(parentScope?.waiting, false, "the ongoing selected approval must no longer pause the parent");
+    assert.equal(pending.settled, true);
+    assert.deepEqual((await pending.promise).map((job) => job.status), ["running", "idle"]);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+    assert.equal(fixture.dialogs[0]!.signal?.aborted, false);
     const updatesAfterReturn = updates;
-    await clock.advance(9999);
-    assert.equal(coordinator.list([parent.job.id])[0]!.status, SubagentJobStatus.RUNNING);
-    await clock.advance(1);
-    assert.equal(coordinator.list([parent.job.id])[0]!.status, SubagentJobStatus.TIMED_OUT);
-    assert.equal(coordinator.list([waitingChild])[0]!.status, SubagentJobStatus.RUNNING);
     await fixture.allow();
-    await coordinator.stop(waitingChild);
-    assert.equal(updates, updatesAfterReturn, "later approval changes must not reach the finished status call");
+    assert.equal(coordinator.list([approval.job.id])[0]!.status, SubagentJobStatus.IDLE);
+    assert.equal(updates, updatesAfterReturn, "later job changes must not reach the finished status call");
 });
 
 test("a background descendant does not automatically pause its ancestor's turn", async (t) => {

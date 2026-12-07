@@ -16,11 +16,28 @@ import {withApprovalAwareCodemodeTimeout, type NativeCodemodeDefinition} from ".
 
 const SCRIPT_HEADER = /^Script (completed|failed)\nWall time [\d.]+ seconds\nOutput:\n$/;
 
+const PURPOSE_DESCRIPTION = "A short, one-line explanation of what the script will achieve";
 const PURPOSE_GUIDELINE = "Call codemode with a JSON object containing a concise, one-line `purpose` (1-160 characters) "
     + "and JavaScript source in `code`. Native codemode documentation describes `code` and its APIs; "
     + "its raw-input convention does not apply to this tool.";
 
 type CodemodeInput = {purpose: string; code: string};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function withAnthropicCodemodeSchema(payload: unknown, inputSchema: object): unknown {
+    if (!isRecord(payload) || !Array.isArray(payload.tools)) return;
+    const tools: unknown[] = payload.tools;
+    const index = tools.findIndex((tool) => isRecord(tool) && tool.name === "codemode" && isRecord(tool.input_schema));
+    const tool = tools[index];
+    if (!isRecord(tool)) return;
+    const {strict: _strict, ...nonStrict} = tool;
+    const rewritten = [...tools];
+    rewritten[index] = {...nonStrict, input_schema: inputSchema};
+    return {...payload, tools: rewritten};
+}
 
 /** Pi owns script execution and discovery; Pilot adds purpose and presentation. */
 export class CodemodeExtension {
@@ -53,7 +70,7 @@ export class CodemodeExtension {
                 properties: {
                     purpose: {
                         ...definition.parameters.properties.code,
-                        description: "A short, one-line explanation of what the script will achieve",
+                        description: PURPOSE_DESCRIPTION,
                         minLength: 1,
                         maxLength: 160,
                         pattern: "^[^\\r\\n]+$",
@@ -64,6 +81,20 @@ export class CodemodeExtension {
                     ...typeof definition.parameters.required, "purpose",
                 ],
             };
+            // Keep codemode out of Claude's shared strict grammar budget without
+            // weakening Pi's local validation or changing other providers' sampling.
+            const anthropicInputSchema = {
+                type: "object",
+                properties: {
+                    ...parameters.properties,
+                    purpose: {type: "string", description: PURPOSE_DESCRIPTION},
+                },
+                required: parameters.required,
+            };
+            this.pi.on("before_provider_request", ({payload}, ctx) => {
+                if (ctx.model?.api !== "anthropic-messages") return;
+                return withAnthropicCodemodeSchema(payload, anthropicInputSchema);
+            });
             this.pi.registerTool<typeof parameters, CodemodeToolDetails | undefined>({
                 ...definition,
                 parameters,

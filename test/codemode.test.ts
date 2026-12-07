@@ -14,13 +14,17 @@ import {
     SettingsManager,
     ToolExecutionComponent,
     type AgentToolResult,
+    type BeforeProviderRequestEvent,
     type CodemodeToolDetails,
     type ExtensionAPI,
+    type ExtensionContext,
+    type ExtensionHandler,
     type Theme,
     type ToolDefinition,
     type ToolLoadout,
 } from "@earendil-works/pi-coding-agent";
-import {validateToolArguments, type JsonObject} from "@earendil-works/pi-ai";
+import {createModels, hasApi, validateToolArguments, type JsonObject} from "@earendil-works/pi-ai";
+import {githubCopilotProvider} from "@earendil-works/pi-ai/providers/github-copilot";
 import {getCapabilities, setCapabilities} from "@earendil-works/pi-tui";
 import {CodemodeExtension} from "../src/tools/codemode/CodemodeExtension.js";
 import {BashTool} from "../src/tools/builtin/BashTool.js";
@@ -103,6 +107,48 @@ test("codemode requires a purpose while keeping native exposure, defaults, and l
             assert.deepEqual(prepared.hiddenDeclarations, mode === "only" ? ["read"] : []);
         }
     }
+});
+
+test("Anthropic Messages sends flat non-strict codemode arguments without changing other tools", async () => {
+    const {tool, definitions, rewriteProviderPayload} = harness(new ToolDisplayRows());
+    const models = createModels();
+    models.setProvider(githubCopilotProvider());
+    const claude = models.getModel("github-copilot", "claude-sonnet-4.6");
+    assert.ok(claude && hasApi(claude, "anthropic-messages") && claude.compat?.supportsStrictTools);
+
+    const requests: {tools: {name: string; strict?: boolean; input_schema: unknown}[]}[] = [];
+    await models.complete(claude, {
+        messages: [{role: "user", content: "Check status", timestamp: 0}],
+        tools: [...definitions, tool],
+    }, {
+        apiKey: "fixture-token",
+        onPayload: rewriteProviderPayload,
+        fetch: async (_url, init) => {
+            requests.push(JSON.parse(String(init?.body)));
+            return Response.json({type: "error", error: {type: "invalid_request_error", message: "Captured test request"}}, {status: 400});
+        },
+    });
+    assert.equal(requests.length, 1);
+    const tools = requests[0].tools;
+    const codemode = tools.find(({name}) => name === "codemode");
+    assert.ok(codemode);
+    assert.equal(Object.hasOwn(codemode, "strict"), false);
+    const parameters = tool.parameters as ToolDefinition["parameters"] & {properties: {code: unknown}};
+    assert.deepEqual(codemode.input_schema, {
+        type: "object",
+        properties: {
+            code: parameters.properties.code,
+            purpose: {type: "string", description: "A short, one-line explanation of what the script will achieve"},
+        },
+        required: ["code", "purpose"],
+    });
+    assert.equal(tools.find(({name}) => name === "read")?.strict, true);
+
+    const openai = models.getModel("github-copilot", "gpt-5.3-codex");
+    assert.ok(openai && hasApi(openai, "openai-responses"));
+    const openaiPayload = {tools: [{name: "codemode", strict: true, parameters: tool.parameters}]};
+    assert.equal(await rewriteProviderPayload(openaiPayload, openai), undefined);
+    assert.deepEqual(tool.constrainedSampling, {type: "json_schema", strict: "prefer"});
 });
 
 test("codemode validates purpose before script execution", () => {
@@ -665,9 +711,14 @@ function assertPurposeDescription(description: string, native: string): void {
 
 function harness(rows: ToolDisplayRows) {
     let tool!: ToolDefinition;
+    let beforeProviderRequest: ExtensionHandler<BeforeProviderRequestEvent, unknown> | undefined;
     const settings = {codemode: {mode: "on" as "on" | "only", inlineBudget: 3000}};
     const pi = {
         registerTool: (definition: ToolDefinition) => { tool = definition; },
+        on(event: string, handler: ExtensionHandler<BeforeProviderRequestEvent, unknown>) {
+            if (event === "before_provider_request") beforeProviderRequest = handler;
+            return () => {};
+        },
         getSettings: () => settings,
         getAllTools: () => [],
         appendEntry() {},
@@ -685,7 +736,10 @@ function harness(rows: ToolDisplayRows) {
         new SubagentStopTool(pi, unavailable, rows).toolDefinition(),
     ];
     new CodemodeExtension(pi, rows).register();
-    return {pi, tool, settings, definitions};
+    const rewriteProviderPayload = (payload: unknown, model: ExtensionContext["model"]) => (
+        beforeProviderRequest?.({type: "before_provider_request", payload}, {model} as ExtensionContext)
+    );
+    return {pi, tool, settings, definitions, rewriteProviderPayload};
 }
 
 function renderContext(state: object, options: Partial<Parameters<NonNullable<ToolDefinition["renderCall"]>>[2]> = {}) {

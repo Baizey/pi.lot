@@ -46,6 +46,8 @@ export class SearXngSearchProvider implements WebSearchProvider {
                 snippet: "content",
                 publishedAt: "publishedDate",
             }),
+            ...(Array.isArray(envelope.unresponsive_engines) && envelope.unresponsive_engines.length > 0
+                ? {partialResults: true} : {}),
         };
     }
 

@@ -18,6 +18,8 @@ export class WebSearchPolicyDeniedError extends Error {
     }
 }
 
+export class WebSearchTimeoutError extends Error {}
+
 export async function requestSearchHttp(
     request: WebSearchHttpRequest,
     policy: ToolCallPathPolicyEvaluator,
@@ -95,7 +97,7 @@ async function translateTimeout<T>(
         return await operation();
     } catch (error) {
         if (!requestSignal?.aborted && timeoutSignal.aborted) {
-            throw new Error(`Web-search HTTP request timed out after ${timeoutMs}ms`, {cause: error});
+            throw new WebSearchTimeoutError(`Web-search HTTP request timed out after ${timeoutMs}ms`, {cause: error});
         }
         throw error;
     }

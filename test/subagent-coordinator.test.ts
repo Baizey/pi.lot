@@ -19,6 +19,7 @@ import {
     type SubagentChildSession,
     type SubagentChildSessionFactory,
     type SubagentRequest,
+    type SubagentSessionRequest,
     type SubagentStatusMode,
 } from "../src/subagents/types.js";
 
@@ -1123,23 +1124,35 @@ for (const seconds of [86_400, 7]) {
         const first = deferred<string>();
         let prompts = 0;
         let creations = 0;
+        let timeBudget: SubagentSessionRequest["timeBudget"];
         const session = new FakeSession((_task, signal) => {
             prompts++;
             return abortable(prompts === 1 ? first.promise : new Promise<string>(() => {}), signal);
         });
         const principals = new FakePolicyPrincipals();
         const coordinator = new SubagentCoordinator({
-            async create() { creations++; return session; },
+            async create(child) {
+                creations++;
+                timeBudget = child.timeBudget;
+                return session;
+            },
         }, tools(), principals);
         t.after(() => coordinator.close());
         const spawned = await coordinator.spawn(request({timeoutSeconds: seconds}));
         await flushBudgets();
+        assert.ok(timeBudget);
+        assert.equal(timeBudget.conversationExpiresAt, spawned.job.createdAt + LIFETIME);
+        assert.equal(timeBudget.remainingTurnMs(), seconds * 1000);
         await clock.advance(seconds * 500);
+        assert.equal(timeBudget.remainingTurnMs(), seconds * 500);
         first.resolve("first answer");
         await flushBudgets();
         assert.equal(coordinator.list()[0]?.status, SubagentJobStatus.IDLE);
+        assert.equal(timeBudget.remainingTurnMs(), undefined);
         await coordinator.message(spawned.job.id, "fresh turn");
         await flushBudgets();
+        assert.equal(timeBudget.remainingTurnMs(), seconds * 1000);
+        assert.equal(timeBudget.conversationExpiresAt, spawned.job.createdAt + LIFETIME);
         await clock.advance(seconds * 1000 - 1);
         assert.equal(coordinator.list()[0]?.status, SubagentJobStatus.RUNNING);
         await clock.advance(1);
@@ -1155,8 +1168,10 @@ for (const seconds of [86_400, 7]) {
 test("24-hour turn budget retains its remainder across approval waits", async (t) => {
     const clock = new BudgetClock(t);
     const principals = new FakePolicyPrincipals();
+    let timeBudget: SubagentSessionRequest["timeBudget"];
     const coordinator = new SubagentCoordinator({
-        async create() {
+        async create(child) {
+            timeBudget = child.timeBudget;
             return new FakeSession((_task, signal) => abortable(new Promise<string>(() => {}), signal));
         },
     }, tools(), principals);
@@ -1164,12 +1179,16 @@ test("24-hour turn budget retains its remainder across approval waits", async (t
     const spawned = await coordinator.spawn(request({timeoutSeconds: 86_400}));
     await flushBudgets();
     await clock.advance(DAY - 1000);
+    assert.ok(timeBudget);
+    assert.equal(timeBudget.remainingTurnMs(), 1000);
     const scope = principals.approvalWaitScopes.get(spawned.job.id)!;
     const release = scope.beginWait();
     await clock.advance(2000);
+    assert.equal(timeBudget.remainingTurnMs(), 1000);
     assert.equal(coordinator.list()[0]?.status, SubagentJobStatus.RUNNING);
     release();
     await clock.advance(999);
+    assert.equal(timeBudget.remainingTurnMs(), 1);
     assert.equal(coordinator.list()[0]?.status, SubagentJobStatus.RUNNING);
     await clock.advance(1);
     assert.equal(coordinator.list()[0]?.status, SubagentJobStatus.TIMED_OUT);

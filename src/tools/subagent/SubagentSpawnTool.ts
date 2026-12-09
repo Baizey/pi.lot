@@ -125,7 +125,7 @@ function createDefinition(
         name: SUBAGENT_SPAWN_TOOL,
         label: "Spawn subagent",
         description: "Start a retained child-agent conversation with abstract reasoning capabilities and return its job ID immediately. Policy-area capabilities snapshot the parent's matching policy state; MCP and delegation are hard capabilities.",
-        promptSnippet: "Delegate independent work to a retained in-process child-agent conversation with explicit reasoning and mechanism capabilities.",
+        promptSnippet: "Start a child with its own conversation and return its job ID.",
         ...displayRows.bind(SPAWN_PRESENTATION),
         parameters: objectSchema({
             task: stringSchema("Task to delegate"),
@@ -140,7 +140,7 @@ function createDefinition(
             timeoutSeconds: numberSchema("Execution timeout for each child turn, excluding policy approval waits", 1, MAX_SUBAGENT_TIMEOUT_SECONDS, DEFAULT_SUBAGENT_TIMEOUT_SECONDS),
             reasoning_skill: enumSchema(
                 Object.values(SubagentReasoningSkill),
-                "Model reasoning skill; min favors cost and max favors estimated performance",
+                "Configured model tier. With auto selection, min favors cost and max favors estimated performance.",
             ),
             reasoning_amount: enumSchema(
                 Object.values(SubagentReasoningAmount),

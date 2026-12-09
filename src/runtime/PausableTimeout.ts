@@ -36,6 +36,11 @@ export class PausableTimeout {
         return this.didExpire;
     }
 
+    get remainingMs(): number {
+        const elapsed = this.startedAt === undefined ? 0 : Math.max(0, this.now() - this.startedAt);
+        return Math.max(0, this.remaining - elapsed);
+    }
+
     /**
      * Releases are idempotent; overlapping pauses resume only after the last release.
      * If the budget is already exhausted, pause invokes the timeout synchronously.
@@ -66,7 +71,7 @@ export class PausableTimeout {
         this.disposed = true;
         this.onTimeout = undefined;
         this.cancelTimer();
-        this.startedAt = undefined;
+        this.consumeElapsed();
     }
 
     private arm(): void {
@@ -90,8 +95,7 @@ export class PausableTimeout {
     }
 
     private consumeElapsed(): void {
-        if (this.startedAt === undefined) return;
-        this.remaining = Math.max(0, this.remaining - Math.max(0, this.now() - this.startedAt));
+        this.remaining = this.remainingMs;
         this.startedAt = undefined;
     }
 

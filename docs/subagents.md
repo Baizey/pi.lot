@@ -17,7 +17,7 @@ pi.lot provides retained child-agent conversations with separate model context, 
 
 Jobs are `queued`, `running`, `idle`, `failed`, `cancelled`, or `timed_out`. Idle jobs retain their conversations; failed, cancelled, and timed-out jobs reject follow-ups. Spawn success does not guarantee model/session setup or task success. A parent's failure/timeout does not automatically stop its descendants; use `subagent_stop` to cancel the subtree.
 
-Returned child answer text is capped at about 50,000 characters per job; status is not a complete transcript.
+If the model reaches its output limit, the parent sees a truncation notice and any text from the final response. The job stays idle and accepts follow-ups through `subagent_message`. Separately, Pilot caps the displayed answer at about 50,000 characters per job.
 
 ## Session history
 
@@ -56,9 +56,9 @@ The wrapper reuses stock split-turn prompts, custom `/compact` instructions, usa
 
 ## Delegation guidance
 
-Pilot adds short, model-independent routing guidance beside role instructions when `subagent_spawn` is active. This includes SDK children granted `delegate` whose tool catalog exposes an active spawn tool. Ordinary children and policy reviewers do not receive it. The guide distinguishes `min` through `max`; it does not change the configured tier mappings or tool permissions.
+When `subagent_spawn` is active, Pilot describes when a separate conversation can help and what context a new child needs. The caller chooses which work to delegate and which model tier and thinking level to use. The same guidance reaches SDK children with an active spawn tool.
 
-When the spawn tool is active, the compaction wrapper also appends the same guidance to the saved summary without another model call. Only the root includes the job tree. Repeated compactions replace the previous owned reminder instead of accumulating it; a later compaction with spawn inactive omits it. Historical checkpoints are not rewritten.
+Pi carries active delegation guidance in the system message it saves at compaction. Only the root adds the current job tree to the summary. On subsequent compactions, Pilot recognizes and removes its older summary reminders from the summarizer input.
 
 ## Child context
 
@@ -141,6 +141,8 @@ An explicit denial is terminal. Otherwise, a covering ancestor allow can route t
 `timeoutSeconds` is an execution budget for **each turn**, defaulting to and capped at **86,400 seconds (24 hours)**. Optional smaller explicit limits are supported; follow-ups get fresh budgets. User and model policy approval waits pause it without resetting the remainder. Each approval still has an independent [300-second deadline](policy.md#approval-waits-and-execution-budgets), including queued user prompts.
 
 Separately, every retained conversation has a hard **30-day wall-clock lifetime from accepted spawn**. Initial queueing, running, approval waits, idle time, and all follow-ups count toward this fixed limit; messages and new turns do not reset it. Expiry makes running, queued, and idle jobs `timed_out`, aborts active work, and releases the retained session and policy principal (an ancestor principal remains until its retained descendants are released). Lifetime expiry does not automatically stop descendants: each has its own spawn-time lifetime. There is no configurable lifetime parameter. Explicit stop and root shutdown still cancel jobs before their deadlines.
+
+At the start of each task turn, the child sees a timestamped reading of its remaining execution time. After tool calls, a changed reading is appended to the child history. Budgets of at least two minutes are rounded to the nearest minute. When the conversation lifetime would end first, the reading also shows that shorter wall-clock limit.
 
 In either mode, `subagent_status.waitSeconds` is a wall-clock limit, including time jobs spend awaiting approval. It does not pause the caller's turn or codemode budget, and expiry does not stop jobs or cancel their approvals. Independent caller deadlines or cancellation can end the wait sooner.
 

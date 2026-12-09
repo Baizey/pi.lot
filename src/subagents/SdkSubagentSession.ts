@@ -1,4 +1,5 @@
 import path from "node:path";
+import type {AssistantMessage} from "@earendil-works/pi-ai";
 import {PilotDocumentation} from "../runtime/PilotDocumentation.js";
 import {ChildSessionUsage} from "../sessions/SessionUsage.js";
 import {CHILD_SESSION_DIRECTORY, sessionFamilyDirectory} from "../sessions/ChildSessionStorage.js";
@@ -34,6 +35,7 @@ import {
 import type {SubagentModelPreference} from "./SubagentDefaults.js";
 import {AgentMechanismCapability} from "./AgentCapability.js";
 import {setDelegationGuidance, SUBAGENT_SPAWN_TOOL} from "./DelegationGuidance.js";
+import {registerSubagentClock} from "./SubagentBudgets.js";
 import {SubagentCompaction} from "./SubagentCompaction.js";
 import type {
     SubagentReasoningAmount,
@@ -186,6 +188,8 @@ export async function createSubagentResourceLoader(
     tools: readonly ToolDefinition<any, any>[] = [],
 ): Promise<DefaultResourceLoader> {
     const extensionFactories: InlineExtension[] = [];
+    const timeBudget = request.timeBudget;
+    if (timeBudget) extensionFactories.push((pi) => registerSubagentClock(pi, timeBudget, request.timeoutSeconds));
     if (request.capabilities.includes(AgentMechanismCapability.delegate)
         && tools.some((tool) => tool.name === SUBAGENT_SPAWN_TOOL)) {
         extensionFactories.push((pi) => {
@@ -263,7 +267,13 @@ export class SdkSubagentSession implements SubagentChildSession {
         this.promptStarting = true;
         let streamedOutput = "";
         let lastOutputUpdate = 0;
+        let assistant: AssistantMessage | undefined;
         const unsubscribe = this.session.subscribe((event) => {
+            if (event.type === "message_end" && event.message.role === "assistant") {
+                // Pi can omit a length-stopped message from projected history during overflow recovery.
+                assistant = event.message;
+                return;
+            }
             if (event.type === "agent_start") {
                 this.promptStarting = false;
                 return;
@@ -292,13 +302,20 @@ export class SdkSubagentSession implements SubagentChildSession {
 
         try {
             await this.session.prompt(task);
-            const assistant = lastAssistantMessage(this.session.messages);
             if (!assistant) throw new Error("Subagent returned no assistant message");
-            const stopReason = stringProperty(assistant, "stopReason");
-            const errorMessage = stringProperty(assistant, "errorMessage");
+            const {stopReason, errorMessage} = assistant;
             if (stopReason === "error") throw new Error(errorMessage ?? "Subagent model request failed");
             if (stopReason === "aborted" || signal.aborted) throw abortError(errorMessage);
-            const output = assistantText(assistant) || streamedOutput || "(no response was returned)";
+            const text = assistantText(assistant);
+            let output: string;
+            if (stopReason === "length") {
+                // Streamed text can include earlier tool steps. Report only the final message's visible text.
+                output = text.trim()
+                    ? text + "\n\n[Subagent response truncated at the model output limit.]"
+                    : "[Subagent reached the model output limit before returning answer text.]";
+            } else {
+                output = text || streamedOutput || "(no response was returned)";
+            }
             onUpdate?.({latestLine: lastMeaningfulLine(output), output});
             return output;
         } finally {
@@ -380,19 +397,10 @@ function subagentSystemPrompt(request: SubagentSessionRequest): string {
     ].filter(Boolean).join("\n");
 }
 
-function lastAssistantMessage(messages: readonly unknown[]): Record<string, unknown> | undefined {
-    for (let index = messages.length - 1; index >= 0; index--) {
-        const message = messages[index];
-        if (isRecord(message) && message.role === "assistant") return message;
-    }
-    return undefined;
-}
-
-function assistantText(message: Record<string, unknown>): string {
-    if (!Array.isArray(message.content)) return "";
+function assistantText(message: AssistantMessage): string {
     return message.content
-        .filter((part): part is Record<string, unknown> => isRecord(part) && part.type === "text")
-        .map((part) => typeof part.text === "string" ? part.text : "")
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
         .filter(Boolean)
         .join("\n");
 }
@@ -408,15 +416,6 @@ function lastMeaningfulLine(text: string): string {
     const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     const line = lines.at(-1) ?? "Working";
     return line.length <= 300 ? line : `${line.slice(0, 299)}…`;
-}
-
-function stringProperty(record: Record<string, unknown>, key: string): string | undefined {
-    const value = record[key];
-    return typeof value === "string" ? value : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function errorMessage(error: unknown): string {

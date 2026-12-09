@@ -13,6 +13,9 @@ import {
 import {createAssistantMessageEventStream, type AssistantMessage, type Message} from "@earendil-works/pi-ai";
 import {CHILD_SESSION_DIRECTORY} from "../src/sessions/ChildSessionStorage.js";
 import {SdkSubagentSessionFactory} from "../src/subagents/SdkSubagentSession.js";
+import {SubagentCoordinator} from "../src/subagents/SubagentCoordinator.js";
+import {SubagentToolCatalog} from "../src/subagents/SubagentToolCatalog.js";
+import {renderJobs} from "../src/subagents/SubagentToolResult.js";
 import {getSessionRootId, SessionIdentity, SessionKind} from "../src/sessions/SessionIdentity.js";
 import {SubagentReasoningAmount, SubagentReasoningSkill} from "../src/subagents/SubagentReasoning.js";
 import type {SubagentChildSession, SubagentSessionRequest} from "../src/subagents/types.js";
@@ -325,6 +328,103 @@ test("failed and interrupted first turns retain their prompts and terminal assis
     assert.equal(fixture.usage().length, 2, "reported usage from failed and aborted requests is not discarded");
 });
 
+test("model output limits leave a child idle with its partial final answer and a visible status", async (t) => {
+    const probe: ToolDefinition = {
+        name: "probe", label: "Probe", description: "Read a value",
+        parameters: {type: "object", properties: {}},
+        async execute() { return {content: [{type: "text", text: "value"}], details: {}}; },
+    };
+    const fixture = await persistenceFixture(t, {ephemeral: true, replies: [
+        {stopReason: "toolUse", content: [
+            {type: "text", text: "Opening the file"},
+            {type: "toolCall", id: "read-value", name: probe.name, arguments: {}},
+        ]},
+        {stopReason: "length", content: [{type: "thinking", thinking: "hidden text"}]},
+        {stopReason: "length", content: [{type: "text", text: "The first value was"}]},
+        {stopReason: "stop", content: [{type: "text", text: "The first value was 42."}]},
+    ]});
+    const coordinator = new SubagentCoordinator(fixture.factory, new SubagentToolCatalog({
+        builtins: () => [probe], mcp: () => [], delegate: () => [],
+    }), {registerPolicyPrincipal() {}, removePolicyPrincipal() {}, setPolicyApprovalWaitScope() {}});
+    t.after(() => coordinator.close());
+    const {job} = await coordinator.spawn(fixture.request("test-child"));
+    const [empty] = await coordinator.status([job.id], 5);
+    assert.ok(empty && empty.status === "idle");
+    assert.match(empty.output!, /output limit/);
+    assert.doesNotMatch(empty.output!, /Opening the file|hidden text/);
+    assert.match(renderJobs([empty], {tree: true}), /output limit/);
+    assert.equal(fixture.modelRequests(), 2);
+
+    await coordinator.message(job.id, "Return the value");
+    const [partial] = await coordinator.status([job.id], 5);
+    assert.ok(partial && partial.status === "idle");
+    assert.match(partial.output!, /^The first value was\n\n.*output limit/);
+    assert.match(renderJobs([partial], {tree: true}), /output limit/);
+    assert.equal(fixture.modelRequests(), 3);
+
+    await coordinator.message(job.id, "Continue");
+    const [finished] = await coordinator.status([job.id], 5);
+    assert.equal(finished?.output, "The first value was 42.");
+    assert.equal(finished?.turns, 3);
+    assert.equal(fixture.modelRequests(), 4);
+});
+
+test("SDK child clock preserves provider prefixes through tool calls and follow-ups", async (t) => {
+    const start = Date.now();
+    let now = start;
+    let remainingMs = 180_000;
+    t.mock.method(Date, "now", () => now);
+    const requests: Message[][] = [];
+    const probe: ToolDefinition = {
+        name: "probe", label: "Probe", description: "Read a value",
+        parameters: {type: "object", properties: {}},
+        async execute(id) {
+            remainingMs -= 1000;
+            now = start + (id === "first" ? 1000 : 596_000);
+            return {content: [{type: "text", text: "value"}], details: {}};
+        },
+    };
+    const fixture = await persistenceFixture(t, {
+        onRequest: (messages) => requests.push(structuredClone(messages)),
+        replies: [
+            {stopReason: "toolUse", content: [{type: "toolCall", id: "first", name: probe.name, arguments: {}}]},
+            {stopReason: "toolUse", content: [
+                {type: "toolCall", id: "second", name: probe.name, arguments: {}},
+                {type: "toolCall", id: "third", name: probe.name, arguments: {}},
+            ]},
+            {stopReason: "stop", content: [{type: "text", text: "done"}]},
+            {stopReason: "stop", content: [{type: "text", text: "follow-up done"}]},
+        ],
+    });
+    const child = await fixture.create(fixture.request("subagent-clock", {
+        timeoutSeconds: 180,
+        timeBudget: {conversationExpiresAt: start + 600_000, remainingTurnMs: () => remainingMs},
+    }), [probe]);
+    const signal = new AbortController().signal;
+    assert.equal(await child.prompt("Inspect", signal), "done");
+    remainingMs = 180_000;
+    assert.equal(await child.prompt("Follow up", signal), "follow-up done");
+
+    assert.equal(requests.length, 4, "readings never trigger an extra model call");
+    for (let index = 1; index < requests.length; index++) {
+        const previous = requests[index - 1]!;
+        assert.deepEqual(requests[index]!.slice(0, previous.length), previous);
+        assert.equal(requests[index]![previous.length]?.role, "assistant");
+    }
+    const readings = requests.map((messages) => messages.filter((message) => message.role === "user")
+        .map((message) => textContent(message.content)).filter((text) => text.startsWith("pi.lot clock at ")));
+    assert.deepEqual(readings.map((turn) => turn.length), [1, 1, 2, 3]);
+    assert.match(readings[0]![0]!, /~3min execution time remaining on this 180s turn/);
+    assert.doesNotMatch(readings[0]![0]!, /Conversation expires/);
+    assert.match(readings[2]![1]!, /Conversation expires in ~4s/);
+    assert.equal(readings[3]![2], readings[2]![1], "the fresh turn gets a reading even at identical precision");
+    const batch = requests[2]!.slice(requests[1]!.length);
+    assert.deepEqual(batch.map((message) => message.role), ["assistant", "toolResult", "toolResult", "user"]);
+    for (const result of batch.filter((message) => message.role === "toolResult")) {
+        assert.deepEqual(result.content, [{type: "text", text: "value"}]);
+    }
+});
+
 test("child session storage failures do not silently fall back to ephemeral history", async (t) => {
     const fixture = await persistenceFixture(t);
     const blocked = path.join(fixture.sessionDir, CHILD_SESSION_DIRECTORY);
@@ -364,7 +464,11 @@ test("persistent children require a known immediate parent session", async (t) =
     assert.ok(!readdirSync(fixture.sessionDir).some((file) => file.includes("subagent-orphan")));
 });
 
-async function persistenceFixture(t: TestContext, options: {ephemeral?: boolean; relativeSessionDir?: boolean} = {}) {
+async function persistenceFixture(t: TestContext, options: {
+    ephemeral?: boolean; relativeSessionDir?: boolean;
+    onRequest?: (messages: Message[]) => void;
+    replies?: {stopReason: "toolUse" | "length" | "stop"; content: AssistantMessage["content"]}[];
+} = {}) {
     const directory = mkdtempSync(path.join(os.tmpdir(), "pilot-subagent-persistence-"));
     const cwd = path.join(directory, "project");
     const sessionDir = path.join(directory, "configured-sessions");
@@ -393,6 +497,8 @@ async function persistenceFixture(t: TestContext, options: {ephemeral?: boolean;
     let notifyWaiting!: () => void;
     const waiting = new Promise<void>((resolve) => { notifyWaiting = resolve; });
     let modelRequests = 0;
+    const replies = options.replies;
+    const onRequest = options.onRequest;
     runtime.registerProvider(provider, {
         apiKey: "test-only-key",
         baseUrl: "https://offline.invalid",
@@ -403,20 +509,26 @@ async function persistenceFixture(t: TestContext, options: {ephemeral?: boolean;
         }],
         streamSimple(model, context, options) {
             modelRequests++;
+            onRequest?.(context.messages);
             const last = context.messages.at(-1);
             const task = last?.role === "user" ? textContent(last.content) : "";
-            const stopReason = task === "fail" ? "error" : task === "use probe" ? "toolUse" : "stop";
+            const reply = replies?.[modelRequests - 1];
+            const stopReason = reply?.stopReason ?? (task === "fail" ? "error" : task === "use probe" ? "toolUse" : "stop");
             const message: AssistantMessage = {
                 role: "assistant", api: model.api, provider: model.provider, model: model.id,
-                content: task === "use probe" ? [
+                content: reply?.content ?? (task === "use probe" ? [
                     {type: "thinking", thinking: "inspect the delegated evidence", thinkingSignature: "signature"},
                     {type: "toolCall", id: "probe-call", name: "persistence_probe", arguments: {}},
-                ] : [{type: "text", text: last?.role === "toolResult" ? answer : `reply:${task}`}],
+                ] : [{type: "text", text: last?.role === "toolResult" ? answer : `reply:${task}`}]),
                 usage: {input: 20, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 30, cost},
                 stopReason, timestamp: Date.now(),
             };
             const stream = createAssistantMessageEventStream();
             stream.push({type: "start", partial: {...message, content: [], stopReason: "pending"}});
+            const first = reply?.content[0];
+            if (first?.type === "text") {
+                stream.push({type: "text_delta", contentIndex: 0, delta: first.text, partial: message});
+            }
             if (task === "wait for abort") {
                 assert.ok(options?.signal);
                 const abort = () => stream.push({
@@ -438,7 +550,7 @@ async function persistenceFixture(t: TestContext, options: {ephemeral?: boolean;
     const factory = new SdkSubagentSessionFactory({sessionManager: parent} as unknown as ExtensionContext, undefined,
         ({kind, provider, model, usage, note}) => parent.appendUsage(kind, provider, model, usage, note));
     return {
-        directory, cwd, sessionDir, parent, waiting, modelRequests: () => modelRequests,
+        directory, cwd, sessionDir, parent, waiting, factory, modelRequests: () => modelRequests,
         usage: () => parent.getEntries().filter((entry) => entry.type === "usage"),
         request(agentIdentifier: string, overrides: Partial<SubagentSessionRequest> = {}): SubagentSessionRequest {
             return {

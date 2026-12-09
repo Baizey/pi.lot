@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
 import {mkdtempSync, rmSync} from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -110,28 +111,29 @@ test("manual SDK compaction saves ONE entry with the deterministic section and n
 });
 
 for (const delegation of ["root", "child", "leaf"] as const) {
-    test(`SDK ${delegation}: delegation guidance follows spawn access and does not accumulate`, async (t) => {
+    test(`SDK ${delegation}: compaction carries delegation guidance only in the active system section`, async (t) => {
         const fixture = await sdkFixture(t, {delegation});
         const canSpawn = delegation !== "leaf";
         const heading = "\n\n## Delegation guidance\n\n";
-        const instruction = "Choose the lowest suitable reasoning_skill";
         assert.equal(fixture.session.getActiveToolNames().includes(SUBAGENT_SPAWN_TOOL), canSpawn);
         await fixture.session.prompt("history ".repeat(1000));
         const initial = fixture.requests[0]!.messages[0];
-        assert.equal(initial?.role === "system" && initial.sections?.pilot_delegation?.includes(instruction) === true, canSpawn);
+        const guidance = initial?.role === "system" ? initial.sections?.pilot_delegation : undefined;
+        assert.equal(Boolean(guidance), canSpawn);
         await fixture.session.compact();
         const first = checkpoints(fixture.manager)[0]!;
-        assert.equal(first.summary.includes(heading), canSpawn);
+        assert.equal(first.systemMessage?.sections?.pilot_delegation, guidance);
+        assert.ok(!first.summary.includes(heading));
         assert.equal(first.summary.includes(section), delegation === "root");
 
         await fixture.session.prompt("more history ".repeat(1000));
-        assert.equal(texts(fixture.requests[1]!).slice(1).some((text) => text.includes(heading)), canSpawn);
-        const summaryRequests = fixture.summaries.length;
+        const after = fixture.requests[1]!.messages[0];
+        assert.ok(after?.role === "system");
+        assert.equal(after.sections?.pilot_delegation, guidance);
+        if (guidance) assert.ok(texts(fixture.requests[1]!).slice(1).every((text) => !text.includes(guidance)));
         await fixture.session.compact();
         const second = checkpoints(fixture.manager)[1]!;
-        assert.equal(second.summary.split(heading).length - 1, canSpawn ? 1 : 0);
-        assert.ok(fixture.summaries.slice(summaryRequests).every((request) => texts(request).every((text) => !text.includes(heading))),
-            "the previous reminder is removed before the next summarizer request");
+        assert.ok(!second.summary.includes(heading));
         assert.deepEqual(checkpoints(fixture.manager)[0], first, "stored history is unchanged");
         assert.equal(fixture.manager.getEntries().some((entry) => entry.type === "custom_message"), false);
 
@@ -198,8 +200,9 @@ test("delegating child forwards billed compaction to the root once, before conti
     assert.equal(await child.prompt("run", new AbortController().signal), "answer");
     const entries = checkpoints(fixture.manager);
     assert.equal(entries.length, 1);
-    assert.match(entries[0]!.summary, /## Delegation guidance/);
-    assert.doesNotMatch(entries[0]!.summary, /## Subagents/);
+    const resumed = fixture.requests[1]!.messages[0];
+    assert.ok(resumed?.role === "system" && resumed.sections?.pilot_delegation);
+    assert.doesNotMatch(entries[0]!.summary, /## Delegation guidance|## Subagents/);
     assert.equal(recorded().length, 3, "two assistant responses plus one compacted summary");
     assert.deepEqual(recorded()[1]!.usage, entries[0]!.usage);
     assert.equal(recorded().reduce((total, entry) => total + entry.usage.totalTokens, 0),
@@ -333,6 +336,26 @@ test("unknown extension metadata and summary remain untouched and are not interp
     assert.ok(fixture.summaries.some((request) => texts(request).join("\n").includes(unknownSummary)));
     assert.deepEqual(checkpoints(fixture.manager)[0]?.details, unknownDetails);
     assert.ok(!fileDetails(checkpoints(fixture.manager)[1]?.details)?.readFiles.includes("/unknown-do-not-carry"));
+});
+
+test("recompaction strips a legacy child delegation reminder while carrying its tracked files", async (t) => {
+    const fixture = await sdkFixture(t, {delegation: "child"});
+    const first = fixture.manager.appendMessage({role: "user", content: "history ".repeat(1000), timestamp: 1});
+    const original = "Earlier work";
+    const suffix = "\n\n<read-files>\n/old-read\n</read-files>\n\n## Delegation guidance\n\nLegacy reminder";
+    fixture.manager.appendCompaction(original + suffix, first, 1, {
+        readFiles: ["/old-read"], modifiedFiles: [], pilotSubagentSnapshot: {
+            version: 1, summaryTextLength: original.length, snapshotEnd: original.length + suffix.length,
+            suffixSha256: createHash("sha256").update(suffix).digest("hex"),
+        },
+    }, true);
+    await fixture.session.prompt("follow-up ".repeat(1000));
+    const result = await fixture.session.compact();
+    assert.ok(fixture.summaries.length > 0);
+    assert.ok(fixture.summaries.every((request) => texts(request).every((text) => !text.includes("Legacy reminder"))));
+    assert.ok(!result.summary.includes("## Delegation guidance"));
+    assert.deepEqual(fileDetails(result.details)?.readFiles, ["/old-read"]);
+    assert.equal(checkpoints(fixture.manager)[0]?.summary, original + suffix);
 });
 
 test("owned range stripping preserves appended unknown extension text and validates unchanged content", async (t) => {

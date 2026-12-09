@@ -85,8 +85,8 @@ test("SDK subagent resource loader excludes ambient context and system files", a
         assert.equal(loader.getAppendSystemPrompt().length, 1);
         assert.match(loadedText, /PARENT_PROMPT_SENTINEL/);
         const docsDirectory = fileURLToPath(new URL("../docs", import.meta.url));
-        assert.ok(loadedText.includes(`Additional docs: ${docsDirectory}`));
-        assert.match(loadedText, /read harness\.md before probing/);
+        assert.ok(loadedText.includes(docsDirectory));
+        assert.match(loadedText, /read harness\.md before probing/i);
         assert.equal(loadedText.match(/^pi\.lot documentation/gm)?.length, 1);
         for (const sentinel of sentinels) assert.doesNotMatch(loadedText, new RegExp(sentinel));
     } finally {

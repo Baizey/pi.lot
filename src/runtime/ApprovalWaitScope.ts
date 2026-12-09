@@ -2,6 +2,7 @@ import {AsyncLocalStorage} from "node:async_hooks";
 import {PausableTimeout, type PausableTimeoutOptions} from "./PausableTimeout.js";
 
 export type ApprovalWaitTimeout = {
+    readonly remainingMs: number;
     dispose(): void;
 };
 
@@ -83,7 +84,10 @@ export class ApprovalWaitScope {
         }, options);
         this.timers.set(timeout, undefined);
         if (this.waiting) this.pauseTimer(timeout);
-        return {dispose: () => this.detachTimer(timeout)};
+        return {
+            get remainingMs() { return timeout.remainingMs; },
+            dispose: () => this.detachTimer(timeout),
+        };
     }
 
     close(): void {

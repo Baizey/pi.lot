@@ -108,6 +108,8 @@ test("archive tools register lazily once, with read-only annotations and narrowl
     const fetch = tools.fetchToolDefinition();
     assert.equal(list, tools.listToolDefinition());
     assert.equal(fetch, tools.fetchToolDefinition());
+    assert.match(list.promptGuidelines?.join("\n") ?? "", /read server\.md/i);
+    assert.deepEqual(fetch.promptGuidelines, list.promptGuidelines);
     assert.equal(list.renderShell, "self");
     assert.equal(fetch.renderShell, "self");
     assert.equal(list.annotations?.readOnlyHint, true);

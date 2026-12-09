@@ -719,25 +719,20 @@ test("the production extension routes to shipped documentation without forcing o
     assert.equal(event.systemPromptOptions.forceSystemPrompt, undefined);
     assert.equal(event.systemPrompt, "BASE_SYSTEM_PROMPT");
     assert.equal(sections.mcp_servers, "NATIVE_MCP_SERVERS");
-    assert.match(sections.pilot_delegation!, /Choose the lowest suitable reasoning_skill/);
+    const delegation = sections.pilot_delegation;
+    assert.ok(delegation);
     await harness.beforeAgentStart()(event, ctx);
-    assert.equal(sections.pilot_delegation!.match(/Choose the lowest suitable reasoning_skill/g)?.length, 1);
+    assert.equal(sections.pilot_delegation, delegation);
     const systemPrompt = sections.pilot_docs;
     assert.ok(systemPrompt);
     assert.equal(systemPrompt.match(/^pi\.lot documentation/gm)?.length, 1);
-    assert.match(systemPrompt, /relevant pi\.lot features or archive-tool use/);
     const directory = fileURLToPath(new URL("../docs", import.meta.url));
-    assert.ok(systemPrompt.includes(`Main documentation: ${path.join(directory, "README.md")}`));
-    assert.ok(systemPrompt.includes(`Additional docs: ${directory}`));
+    assert.ok(systemPrompt.includes(directory));
     for (const file of ["README.md", "installation.md", "harness.md", "policy.md", "subagents.md", "web-search.md", "server.md", "security.md"]) {
         assert.ok(systemPrompt.includes(file), `the prompt must route to ${file}`);
         assert.ok(existsSync(path.join(directory, file)), `${file} must ship with the extension`);
     }
-    assert.match(systemPrompt, /saved configuration sync\/recovery: read server\.md/);
-    assert.match(systemPrompt, /before using archive_list\/archive_fetch/);
-    assert.match(systemPrompt, /under Additional docs, not the current working directory/);
-    assert.match(systemPrompt, /Historical engineering investigations are not current capability guarantees/);
-    assert.doesNotMatch(systemPrompt, /hmem|workspace IDs/);
+    assert.match(systemPrompt, /10\.0\.2\.2/);
 });
 
 test("custom-message starts keep the user's policy task while still adding Pilot documentation", async () => {

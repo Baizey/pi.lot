@@ -1,7 +1,7 @@
 import {AsyncLocalStorage} from "node:async_hooks";
 import crypto from "node:crypto";
 import {parseRoleProfile} from "../roles/RoleCatalog.js";
-import {ApprovalWaitScope} from "../runtime/ApprovalWaitScope.js";
+import {ApprovalWaitScope, type ApprovalWaitTimeout} from "../runtime/ApprovalWaitScope.js";
 import {PausableTimeout} from "../runtime/PausableTimeout.js";
 import {MAX_SUBAGENT_TIMEOUT_SECONDS, SUBAGENT_LIFETIME_MS} from "./SubagentBudgets.js";
 import type {PolicyPrincipalRegistry} from "../policy/PolicyRuntime.js";
@@ -62,6 +62,7 @@ type SubagentJob = {
     modelSelectionSource?: string;
     controller?: AbortController;
     approvalWaitScope?: ApprovalWaitScope;
+    turnTimeout?: ApprovalWaitTimeout;
     runPromise?: Promise<void>;
     abortPromise?: Promise<void>;
     abortFailure?: string;
@@ -376,6 +377,7 @@ export class SubagentCoordinator implements SubagentJobMonitor {
             this.requestAbort(job);
             this.notify(job);
         }, job.request.timeoutSeconds * 1000, {unref: true});
+        job.turnTimeout = timeout;
         this.notify(job);
 
         try {
@@ -385,6 +387,10 @@ export class SubagentCoordinator implements SubagentJobMonitor {
                 job.session = await approvalWaitScope.run(() => this.sessionFactory.create({
                     ...job.request,
                     agentIdentifier: job.agentIdentifier,
+                    timeBudget: {
+                        conversationExpiresAt: job.createdAt + SUBAGENT_LIFETIME_MS,
+                        remainingTurnMs: () => job.turnTimeout?.remainingMs,
+                    },
                 }, tools, controller.signal));
                 job.resolvedModel = job.session.modelSelection?.model;
                 job.resolvedThinkingLevel = job.session.modelSelection?.thinkingLevel;
@@ -447,6 +453,7 @@ export class SubagentCoordinator implements SubagentJobMonitor {
             job.latestLine = job.error;
         } finally {
             timeout.dispose();
+            job.turnTimeout = undefined;
             approvalWaitScope.close();
             job.approvalWaitScope = undefined;
             this.policyPrincipals.setPolicyApprovalWaitScope(job.agentIdentifier, undefined);

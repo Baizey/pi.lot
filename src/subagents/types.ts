@@ -7,6 +7,7 @@ import type {
 } from "./SubagentReasoning.js";
 import type {RoleProfile} from "../roles/RoleCatalog.js";
 import type {SubagentModelPreference} from "./SubagentDefaults.js";
+import type {SubagentTimeBudget} from "./SubagentBudgets.js";
 
 export enum SubagentJobStatus {
     QUEUED = "queued",
@@ -37,6 +38,7 @@ export type SubagentRequest = {
 export type SubagentSessionRequest = SubagentRequest & {
     agentIdentifier: string;
     archiveKind?: ChildSessionKind;
+    timeBudget?: SubagentTimeBudget;
 };
 
 export type SubagentJobSnapshot = {

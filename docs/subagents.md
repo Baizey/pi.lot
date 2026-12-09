@@ -9,7 +9,7 @@ pi.lot provides retained child-agent conversations with separate model context, 
 | Tool | Arguments and behaviour |
 | --- | --- |
 | `subagent_spawn` | Required: `task`, `reasoning_skill`, `reasoning_amount`, and at least one of `role` (job title) or `roleProfile` (saved instructions). Optional: `capabilities` (default `[]`), `cwd`, `timeoutSeconds` (default 86,400; range 1–86,400), `systemPrompt`, `contextPaths`. Returns a job ID without waiting for completion. |
-| `subagent_status` | Optional `jobIds`, `waitSeconds` (default 0; range 0–3,600), and `mode` (`"all"` or `"first"`, default `"all"`). Omit IDs or pass `[]` for the invoking agent's descendant tree. `all` waits until all selected jobs are idle/terminal; `first` returns as soon as any selected job is idle/terminal, including an already settled job. Queued and running jobs are active. Either mode returns the full selected snapshot when its wall-clock wait expires, even if jobs are still active; check their states. The wait can also be cancelled. Zero wait or an empty selection returns immediately. |
+| `subagent_status` | Omit `jobIds` or pass `[]` for the invoking agent's descendant tree. Pass specific IDs to read their answers. Optional `waitSeconds` (default 0, range 0–3,600) waits until all selected jobs are idle or terminal (`mode: "all"`) or any one is (`mode: "first"`). Already settled jobs count. Expiry returns the current statuses, including active jobs. The wait can be cancelled. |
 | `subagent_message` | Required `jobId`, `task`. Steers a running turn when possible; otherwise queues an ordered follow-up. An idle job starts a new turn in the retained conversation. |
 | `subagent_stop` | Required `jobId`. Stops that job and its descendants, descendants first. |
 
@@ -17,7 +17,9 @@ pi.lot provides retained child-agent conversations with separate model context, 
 
 Jobs are `queued`, `running`, `idle`, `failed`, `cancelled`, or `timed_out`. Idle jobs retain their conversations; failed, cancelled, and timed-out jobs reject follow-ups. Spawn success does not guarantee model/session setup or task success. A parent's failure/timeout does not automatically stop its descendants; use `subagent_stop` to cancel the subtree.
 
-If the model reaches its output limit, the parent sees a truncation notice and any text from the final response. The job stays idle and accepts follow-ups through `subagent_message`. Separately, Pilot caps the displayed answer at about 50,000 characters per job.
+Status text is capped at 100,000 characters per page. Long task and activity fields show previews. Pages break between jobs so a retained answer fits on a single page. To continue, pass the returned `afterJobId` with the same `jobIds` selection, or query one job by ID. Each call reads the current state. If the cursor job disappears, restart from the first page. Wait conditions always apply to the entire selection.
+
+If the model stops without visible answer text, the parent receives a no-answer notice. Text from earlier tool calls is progress for that turn. If the model reaches its output limit, the parent sees a truncation notice and any visible text from the final response. The job stays idle and accepts follow-ups through `subagent_message`. Pilot retains about 50,000 characters of answer text per job.
 
 ## Session history
 
@@ -46,13 +48,13 @@ The first command makes no changes. The second moves recognized child files into
 
 ## Compaction snapshots (root sessions)
 
-Pilot wraps Pi's stock compaction helper. After summary generation succeeds, the root samples the current subagent tree once and appends a deterministic `## Subagents` section to the **same compaction entry's summary**. Child SDK sessions never include the tree snapshot. There are no separate snapshot messages, request-context hooks, additional session entries, or snapshot-generation model calls/turns.
+After Pi generates the root's summary, Pilot samples the current subagent tree once and appends a deterministic `## Subagents` section to the same checkpoint. An empty tree takes one timestamped line. Children, including those with delegation enabled, use Pi's native compaction and error handling. For virtual models, Pi selects the child's summary model once using its conversation, including when a split turn needs two summary requests.
 
 The timestamped section is **not live status**: call `subagent_status` before acting. It includes queued/running jobs, idle retained conversations available for follow-up, full job/parent IDs, role/task/cwd, bounded activity, and a recent terminal-job/failure preview—not full output/history. Quoted fields are data, not instructions. The snapshot is limited to 24 jobs and 12,000 characters, with explicit omissions and a full-query pointer. Empty snapshots explicitly report no live retained conversations; jobs mentioned in older summaries are not evidence of live jobs. Resuming history does not restore those jobs.
 
 The wrapper reuses stock split-turn prompts, custom `/compact` instructions, usage/error validation, and kept-entry/token boundaries; Pi saves the normal system/tool checkpoint. Versioned metadata in that entry's details records the exact owned text range and its hash. Subsequent compactions strip only that unchanged Pilot-owned suffix and file range from a **copied preparation** and carry its cumulative file sets, since Pi skips file details from extension-generated checkpoints. Unknown text appended after that range survives; incomplete or changed ownership metadata is not interpreted. Other extensions' summary/detail formats are not interpreted. Saved entries are never rewritten. Blank summaries are rejected. Errors/aborts save no snapshot: because Pi swallows hook exceptions and would otherwise run its summarizer again, Pilot deliberately returns cancellation and reports non-abort failures through the extension notification UI.
 
-**Public SDK boundary:** summarization uses `ctx.modelRegistry.streamSimple()` with the selected model/reasoning and effective retry policy. For virtual selections, the registry routes **each summary request using that summary request's context**; native Pi instead pre-resolves once against the original conversation. Router decisions and router-model call counts may therefore differ, especially for split summaries. The extension API does not expose a host-supplied `agent.streamFunction` or native summarization retry-UI callbacks; those are not reused. The deterministic snapshot itself never calls a model.
+The root wrapper uses `ctx.modelRegistry.streamSimple()` with the selected model, reasoning level and retry policy. For a virtual model, the registry routes each request using its summary prompt. The extension API does not expose a host-supplied `agent.streamFunction` or native summarization retry-UI callbacks. Generating the snapshot itself takes no model calls.
 
 ## Delegation guidance
 
@@ -142,7 +144,7 @@ An explicit denial is terminal. Otherwise, a covering ancestor allow can route t
 
 Separately, every retained conversation has a hard **30-day wall-clock lifetime from accepted spawn**. Initial queueing, running, approval waits, idle time, and all follow-ups count toward this fixed limit; messages and new turns do not reset it. Expiry makes running, queued, and idle jobs `timed_out`, aborts active work, and releases the retained session and policy principal (an ancestor principal remains until its retained descendants are released). Lifetime expiry does not automatically stop descendants: each has its own spawn-time lifetime. There is no configurable lifetime parameter. Explicit stop and root shutdown still cancel jobs before their deadlines.
 
-At the start of each task turn, the child sees a timestamped reading of its remaining execution time. After tool calls, a changed reading is appended to the child history. Budgets of at least two minutes are rounded to the nearest minute. When the conversation lifetime would end first, the reading also shows that shorter wall-clock limit.
+At the start of each task turn, the child sees a timestamped reading of its remaining execution time. After the last tool result in a batch, the child gets one updated reading if the displayed time has changed. Budgets of at least two minutes are rounded to the nearest minute. When the conversation lifetime would end first, the reading also shows that shorter wall-clock limit.
 
 In either mode, `subagent_status.waitSeconds` is a wall-clock limit, including time jobs spend awaiting approval. It does not pause the caller's turn or codemode budget, and expiry does not stop jobs or cancel their approvals. Independent caller deadlines or cancellation can end the wait sooner.
 

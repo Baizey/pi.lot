@@ -35,11 +35,18 @@ export function registerSubagentClock(pi: ExtensionAPI, budget: SubagentTimeBudg
         const message = sample();
         if (message) return {message};
     });
-    pi.on("tool_execution_end", (event, ctx) => {
-        if (event.parentToolCallId || ctx.signal?.aborted) return;
-        const message = sample();
-        // Pi appends these after the tool batch, with no extra model turn.
-        if (message) pi.sendMessage(message, {triggerTurn: false});
+    let pendingToolResults = 0;
+    pi.on("message_end", ({message}, ctx) => {
+        if (message.role === "assistant") {
+            pendingToolResults = message.content.filter((part) => part.type === "toolCall").length;
+            return;
+        }
+        // Pi emits one transcript result per top-level call, including failures.
+        if (message.role !== "toolResult") return;
+        pendingToolResults--;
+        if (pendingToolResults !== 0 || ctx.signal?.aborted) return;
+        const reading = sample();
+        if (reading) pi.sendMessage(reading, {triggerTurn: false});
     });
 }
 

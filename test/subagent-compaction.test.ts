@@ -75,7 +75,10 @@ test("snapshot text preserves full hierarchy/IDs, idle state, relevant failures,
     assert.match(bounded, /subagent_status with no jobIds/);
     const small = renderSubagentSnapshot(Array.from({length: 50}, (_, index) => job({id: `job-${index}`})), 0);
     assert.equal(small.split("\n").filter((line) => line.startsWith("{")).length, 24);
-    assert.match(renderSubagentSnapshot([], 0), /No live retained subagent conversations/);
+    assert.equal(renderSubagentSnapshot([], 0), "No live retained subagent conversations or terminal jobs at 1970-01-01T00:00:00.000Z.");
+    const onlyTerminal = renderSubagentSnapshot([failed], 0);
+    assert.match(onlyTerminal, /No live retained subagent conversations/);
+    assert.match(onlyTerminal, /"error":"setup failed"/);
 });
 
 test("manual SDK compaction saves ONE entry with the deterministic section and no other delivery mechanism", async (t) => {
@@ -121,6 +124,7 @@ for (const delegation of ["root", "child", "leaf"] as const) {
         assert.equal(Boolean(guidance), canSpawn);
         await fixture.session.compact();
         const first = checkpoints(fixture.manager)[0]!;
+        assert.equal(Boolean(first.fromHook), delegation === "root");
         assert.equal(first.systemMessage?.sections?.pilot_delegation, guidance);
         assert.ok(!first.summary.includes(heading));
         assert.equal(first.summary.includes(section), delegation === "root");
@@ -207,6 +211,20 @@ test("delegating child forwards billed compaction to the root once, before conti
     assert.equal(recorded().reduce((total, entry) => total + entry.usage.totalTokens, 0),
         fixture.session.getSessionStats().tokens.total);
     assert.deepEqual(root.buildSessionContext().messages, [], "billing does not add child context to the root");
+});
+
+test("a delegating child's split compaction routes once against the original conversation", async (t) => {
+    const fixture = await sdkFixture(t, {mode: "virtual", delegation: "child", keepRecentTokens: 0});
+    fixture.session.setAutoCompactionEnabled(false);
+    await fixture.session.prompt("original user request");
+    await fixture.session.prompt("recent work ".repeat(1000));
+    const before = fixture.routes.length;
+    await fixture.session.compact();
+    assert.equal(fixture.summaries.length, 2, "stock summarizes history and the current turn prefix");
+    const routes = fixture.routes.slice(before).filter((route) => route.reason === "direct");
+    assert.equal(routes.length, 1);
+    assert.ok(texts({messages: routes[0]!.messages}).includes("original user request"));
+    assert.ok(fixture.summaryOptions.every((options) => options.reasoning === "low"));
 });
 
 test("physical wrapper preserves stock split generation, usage, instructions and file lists", async (t) => {
@@ -373,7 +391,7 @@ test("owned range stripping preserves appended unknown extension text and valida
     const changed = await sdkFixture(t);
     changed.manager.appendMessage(owned.systemMessage);
     const target = changed.manager.appendMessage({role: "user", content: "ongoing request ".repeat(1000), timestamp: 1});
-    const changedSummary = owned.summary.replace("NOT live status", "MODIFIED_SUFFIX");
+    const changedSummary = owned.summary.replace("No live retained subagent conversations", "MODIFIED_SUFFIX");
     changed.manager.appendCompaction(changedSummary, target, 1, owned.details, true);
     appendFileCall(changed.manager, "changed-split-call", "edit", "/new-edit");
     const preserved = await changed.session.compact();
@@ -435,7 +453,7 @@ type Mode = "between-turn" | "queued-steering" | "virtual" | "overflow";
 type Failure = "provider" | "blank" | "blank-tool-use" | "toolcall" | "length" | "abort" | "provider-abort" | "transient-once";
 
 async function sdkFixture(t: TestContext, options: {
-    mode?: Mode; stock?: boolean; retry?: boolean; delegation?: "root" | "child" | "leaf";
+    mode?: Mode; stock?: boolean; retry?: boolean; delegation?: "root" | "child" | "leaf"; keepRecentTokens?: number;
 } = {}) {
     const {mode, delegation} = options;
     const directory = mkdtempSync(path.join(os.tmpdir(), "pilot-subagent-compaction-"));
@@ -513,7 +531,8 @@ async function sdkFixture(t: TestContext, options: {
             fixture.routes.push({reason: request.reason, messages: structuredClone([...request.messages])});
             return {model: physical, thinkingLevel: "low"};
         }});
-    const settings = SettingsManager.inMemory({compaction: {enabled: mode !== undefined, reserveTokens: 1000, keepRecentTokens: mode && mode !== "overflow" ? 500 : 0},
+    const settings = SettingsManager.inMemory({compaction: {enabled: mode !== undefined, reserveTokens: 1000,
+        keepRecentTokens: options.keepRecentTokens ?? (mode && mode !== "overflow" ? 500 : 0)},
         retry: {enabled: options.retry ?? false, maxRetries: 1, baseDelayMs: 1, maxAgentDelayMs: 1}});
     const probe: ToolDefinition = {name: "probe", label: "probe", description: "Return large tool result",
         parameters: {type: "object", properties: {}}, async execute() {

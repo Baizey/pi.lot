@@ -34,7 +34,6 @@ const SESSION_OPTIONS = {
 export class Http2RequestBroker {
     private readonly options: Http2RequestBrokerOptions;
     private readonly sockets = new Set<Socket>();
-    private readonly sessions = new Set<ServerHttp2Session>();
     private readonly upstreamSessions = new Set<ClientHttp2Session>();
     private readonly abortController = new AbortController();
     private stopping = false;
@@ -73,15 +72,14 @@ export class Http2RequestBroker {
             socket.destroy();
             return;
         }
-        this.sessions.add(session);
         session.on("error", (error) => this.reportError(error));
-        session.once("close", () => this.sessions.delete(session));
         let activeStreams = 0;
         // Keep the approved flow and scheme in this session's closure: the
         // adapter intentionally does not expose the original TLS socket metadata.
         session.on("stream", (stream: ServerHttp2Stream, headers: IncomingHttpHeaders) => {
             stream.on("error", (error) => this.reportError(error));
-            if (this.stopping || activeStreams >= MAX_CONCURRENT_STREAMS) {
+            if (this.stopping) return;
+            if (activeStreams >= MAX_CONCURRENT_STREAMS) {
                 stream.close(constants.NGHTTP2_REFUSED_STREAM);
                 return;
             }
@@ -107,10 +105,12 @@ export class Http2RequestBroker {
     close(): void {
         if (this.stopping) return;
         this.stopping = true;
+        // The downstream socket owns the wrapped transport's lifetime. Destroying
+        // its HTTP/2 session separately can write GOAWAY after a peer FIN has
+        // already started shutting down Node's JS stream socket.
+        for (const socket of this.sockets) socket.destroy();
         this.abortController.abort();
         for (const session of this.upstreamSessions) session.destroy();
-        for (const session of this.sessions) session.destroy();
-        for (const socket of this.sockets) socket.destroy();
     }
 
     private async handleStream(
@@ -200,7 +200,7 @@ export class Http2RequestBroker {
         const stop = () => {
             request?.destroy();
             upstream.destroy();
-            if (!downstream.destroyed) downstream.close(constants.NGHTTP2_CANCEL);
+            if (!this.stopping && !downstream.destroyed) downstream.close(constants.NGHTTP2_CANCEL);
         };
         const fail = (error: unknown) => {
             this.reportError(error);
@@ -277,7 +277,7 @@ export class Http2RequestBroker {
     }
 
     private deny(stream: ServerHttp2Stream, status: number): void {
-        if (stream.destroyed || stream.closed) return;
+        if (this.stopping || stream.destroyed || stream.closed) return;
         if (stream.headersSent) {
             stream.close(constants.NGHTTP2_CANCEL);
             return;

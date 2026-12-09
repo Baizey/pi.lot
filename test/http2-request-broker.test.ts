@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {once} from "node:events";
 import {connect, constants, createServer as createHttp2Server, createSecureServer} from "node:http2";
 import type {ClientHttp2Session, ClientHttp2Stream, Http2Server, Http2SecureServer, IncomingHttpHeaders, ServerHttp2Session, ServerHttp2Stream} from "node:http2";
-import {createServer} from "node:net";
+import {createConnection, createServer} from "node:net";
 import type {Socket} from "node:net";
 import test from "node:test";
 import type {TestContext} from "node:test";
@@ -14,6 +14,36 @@ import {NetworkAddressFamily} from "../src/policy/network/network-queue-protocol
 import {TlsCertificateAuthority} from "../src/policy/network/TlsCertificateAuthority.js";
 
 const HOST = "policy.invalid:8080";
+
+test("HTTP/2 broker can shut down while the downstream socket is finishing", {timeout: 5_000}, async (t) => {
+    const broker = new Http2RequestBroker();
+    const gateway = createServer({allowHalfOpen: true});
+    t.after(() => { broker.close(); gateway.close(); });
+    gateway.listen(0, "127.0.0.1");
+    await once(gateway, "listening");
+    const address = gateway.address();
+    assert.ok(address && typeof address !== "string");
+
+    const accepted = once(gateway, "connection");
+    const peer = createConnection(address.port, "127.0.0.1");
+    t.after(() => peer.destroy());
+    const [socket] = await accepted as [Socket];
+    t.after(() => socket.destroy());
+    const closed = once(socket, "close");
+    socket.once("finish", () => broker.close());
+    broker.accept(socket, {
+        family: NetworkAddressFamily.IPV4,
+        source: {address: "127.0.0.1", port: peer.localPort!},
+        destination: {address: "127.0.0.1", port: address.port},
+        upstream: {address: "127.0.0.1", port: address.port},
+    }, "http");
+    // The initial SETTINGS arrive before the peer sends FIN. Cleanup overlaps the
+    // resulting writable-side shutdown without a timer or mocked stream internals.
+    await once(peer, "data");
+    peer.end();
+    await closed;
+    assert.ok(socket.writableFinished);
+});
 
 async function fixture(
     t: TestContext, options: Http2RequestBrokerOptions = {},
@@ -469,6 +499,27 @@ for (const cancel of ["reset", "disconnect", "shutdown"] as const) {
         assert.equal(f.connections(), 0);
     });
 }
+
+test("HTTP/2 shutdown closes an active upstream request and downstream session", {timeout: 5_000}, async (t) => {
+    const f = await fixture(t, {authorize: () => true}, createHttp2Server(), "http", true);
+    const active = once(f.upstream, "stream");
+    const stream = startRequest(f.client);
+    stream.on("error", () => {});
+    const responseStarted = once(stream, "response");
+    finishRequest(stream);
+    const [upstream] = await active as [ServerHttp2Stream, IncomingHttpHeaders];
+    upstream.on("error", () => {});
+    upstream.respond({":status": 200});
+    upstream.write("response in progress");
+    await responseStarted;
+    const closed = Promise.all([upstream, upstream.session!, f.client].map((resource) =>
+        new Promise<void>((resolve) => resource.once("close", resolve))));
+
+    f.broker.close();
+    f.broker.close();
+    await closed;
+    assert.equal(f.connections(), 1);
+});
 
 for (const {headers, nativeProtocolError} of [
     {headers: {":authority": "policy.invalid:9999"}, nativeProtocolError: false},

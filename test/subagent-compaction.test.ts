@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import {createHash} from "node:crypto";
 import {mkdtempSync, rmSync} from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -338,24 +337,15 @@ test("unknown extension metadata and summary remain untouched and are not interp
     assert.ok(!fileDetails(checkpoints(fixture.manager)[1]?.details)?.readFiles.includes("/unknown-do-not-carry"));
 });
 
-test("recompaction strips a legacy child delegation reminder while carrying its tracked files", async (t) => {
+test("a delegating child carries its tracked files across compactions", async (t) => {
     const fixture = await sdkFixture(t, {delegation: "child"});
-    const first = fixture.manager.appendMessage({role: "user", content: "history ".repeat(1000), timestamp: 1});
-    const original = "Earlier work";
-    const suffix = "\n\n<read-files>\n/old-read\n</read-files>\n\n## Delegation guidance\n\nLegacy reminder";
-    fixture.manager.appendCompaction(original + suffix, first, 1, {
-        readFiles: ["/old-read"], modifiedFiles: [], pilotSubagentSnapshot: {
-            version: 1, summaryTextLength: original.length, snapshotEnd: original.length + suffix.length,
-            suffixSha256: createHash("sha256").update(suffix).digest("hex"),
-        },
-    }, true);
+    appendFileCall(fixture.manager, "read-file", "read", "/tracked");
+    await fixture.session.prompt("history ".repeat(1000));
+    const first = await fixture.session.compact();
+    assert.deepEqual(fileDetails(first.details)?.readFiles, ["/tracked"]);
     await fixture.session.prompt("follow-up ".repeat(1000));
-    const result = await fixture.session.compact();
-    assert.ok(fixture.summaries.length > 0);
-    assert.ok(fixture.summaries.every((request) => texts(request).every((text) => !text.includes("Legacy reminder"))));
-    assert.ok(!result.summary.includes("## Delegation guidance"));
-    assert.deepEqual(fileDetails(result.details)?.readFiles, ["/old-read"]);
-    assert.equal(checkpoints(fixture.manager)[0]?.summary, original + suffix);
+    const second = await fixture.session.compact();
+    assert.deepEqual(fileDetails(second.details)?.readFiles, ["/tracked"]);
 });
 
 test("owned range stripping preserves appended unknown extension text and validates unchanged content", async (t) => {

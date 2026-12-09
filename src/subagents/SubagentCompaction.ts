@@ -12,7 +12,6 @@ import type {SubagentCoordinator} from "./SubagentCoordinator.js";
 import {renderSubagentSnapshot} from "./SubagentSnapshotText.js";
 
 const SNAPSHOT_PREFIX = "\n\n## Subagents\n\n";
-const LEGACY_GUIDANCE_PREFIX = "\n\n## Delegation guidance\n\n";
 
 type FileDetails = {readFiles: string[]; modifiedFiles: string[]};
 type OwnedDetails = FileDetails & {
@@ -101,7 +100,7 @@ export class SubagentCompaction {
                 const files = fileSuffix(owned);
                 const sections = suffix.slice(files.length);
                 if (snapshotEnd <= previous.summary.length && suffix.startsWith(files)
-                    && (!sections || sections.startsWith(SNAPSHOT_PREFIX) || sections.startsWith(LEGACY_GUIDANCE_PREFIX))
+                    && (!sections || sections.startsWith(SNAPSHOT_PREFIX))
                     && createHash("sha256").update(suffix).digest("hex") === suffixSha256) {
                     // Remove exactly our unchanged range, not unknown text another extension may
                     // have appended. Native extraction ignores fromHook file details: carry only ours.

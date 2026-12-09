@@ -58,7 +58,7 @@ The wrapper reuses stock split-turn prompts, custom `/compact` instructions, usa
 
 When `subagent_spawn` is active, Pilot describes when a separate conversation can help and what context a new child needs. The caller chooses which work to delegate and which model tier and thinking level to use. The same guidance reaches SDK children with an active spawn tool.
 
-Pi carries active delegation guidance in the system message it saves at compaction. Only the root adds the current job tree to the summary. On subsequent compactions, Pilot recognizes and removes its older summary reminders from the summarizer input.
+Pi carries active delegation guidance in the system message it saves at compaction. Only the root adds the current job tree to the summary.
 
 ## Child context
 

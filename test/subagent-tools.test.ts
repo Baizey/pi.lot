@@ -4,6 +4,7 @@ import {validateToolArguments, type JsonObject} from "@earendil-works/pi-ai";
 import type {ExtensionContext, ExtensionToolContext, Theme, ToolDefinition} from "@earendil-works/pi-coding-agent";
 import {SubagentCoordinator} from "../src/subagents/SubagentCoordinator.js";
 import {SubagentToolCatalog} from "../src/subagents/SubagentToolCatalog.js";
+import {subagentToolResult} from "../src/subagents/SubagentToolResult.js";
 import type {PolicyPrincipalRegistry} from "../src/policy/PolicyRuntime.js";
 import {ApprovalWaitScope} from "../src/runtime/ApprovalWaitScope.js";
 import {
@@ -14,7 +15,7 @@ import {
     initialSubagentDefaults,
 } from "../src/subagents/SubagentDefaults.js";
 import {AGENT_CAPABILITIES} from "../src/subagents/AgentCapability.js";
-import type {SubagentChildSessionFactory, SubagentJobSnapshot} from "../src/subagents/types.js";
+import {SubagentJobStatus, type SubagentChildSessionFactory, type SubagentJobSnapshot} from "../src/subagents/types.js";
 import {SubagentMessageTool} from "../src/tools/subagent/SubagentMessageTool";
 import {SubagentSpawnTool} from "../src/tools/subagent/SubagentSpawnTool";
 import {SubagentStatusTool} from "../src/tools/subagent/SubagentStatusTool";
@@ -60,10 +61,6 @@ test("each subagent tool registers independently and delegates only to the coord
     assert.deepEqual(statusProperties.mode.enum, ["all", "first"]);
     assert.equal(statusProperties.mode.default, "all");
     assert.equal(statusProperties.waitSeconds.maximum, 3_600);
-    assert.deepEqual(
-        registered[0]!.prepareArguments?.({task: "legacy", role: "worker", mode: "sync"}),
-        {task: "legacy", role: "worker"},
-    );
     assert.deepEqual(spawnProperties.capabilities.items.enum, AGENT_CAPABILITIES);
     assert.deepEqual(spawnProperties.reasoning_skill.enum, Object.values(SubagentReasoningSkill));
     assert.deepEqual(spawnProperties.reasoning_amount.enum, Object.values(SubagentReasoningAmount));
@@ -242,7 +239,7 @@ test("status mode validates its schema, defaults to all, and forwards first with
     });
     for (const input of [{}, {mode: "all"}, {jobIds: ["one", "two"], waitSeconds: 5, mode: "first"}]) {
         const result = await invoke(definition, input);
-        assert.equal((result as {details: {jobs: SubagentJobSnapshot[]}}).details.jobs, jobs);
+        assert.deepEqual((result as {details: {jobs: SubagentJobSnapshot[]}}).details.jobs, jobs);
     }
     assert.deepEqual(calls.map((args) => [args[0], args[1], args[4]]), [
         [undefined, 0, "all"],
@@ -253,7 +250,57 @@ test("status mode validates its schema, defaults to all, and forwards first with
     assert.deepEqual(definition.renderCall!(args, plainTheme(), renderContext(args)).render(120), [
         "  subagent_status | one, two (first) (wait 5s)",
     ]);
+
+    // Both answers fit in the coordinator individually. A multi-job tool call must never cut one in half.
+    jobs.push(statusJob("one"), statusJob("two"));
+    const first = textResult(await invoke(definition, args));
+    assert.ok(first.includes(jobs[0]!.output!));
+    assert.match(first, /Jobs remaining: 1.*afterJobId="one"/);
+    assert.ok(first.length <= 100_000);
+    const second = textResult(await invoke(definition, validate({...args, afterJobId: "one"})));
+    assert.ok(second.includes(jobs[1]!.output!));
+    assert.match(second, /Error: provider failed/);
+    assert.doesNotMatch(second, /afterJobId/);
+    assert.deepEqual(calls.at(-1)?.[0], args.jobIds, "paging must preserve the wait selection");
+    await assert.rejects(invoke(definition, {...args, afterJobId: "absent"}), /restart the listing/);
 });
+
+test("a single long task cannot displace its retained answer and error", () => {
+    const job = {...statusJob("verbose"), task: "x".repeat(100_000)};
+    const result = subagentToolResult([job]);
+    const text = textResult(result);
+    assert.ok(text.length <= 100_000);
+    assert.match(text, /Task: .*\[truncated\]/);
+    assert.ok(text.includes(job.output!));
+    assert.match(text, /Error: provider failed/);
+    assert.deepEqual(result.details, {jobs: [job]});
+});
+
+test("large descendant trees can be read across bounded pages using actual job IDs", () => {
+    const jobs = Array.from({length: 500}, (_, i) => ({...statusJob(String(i)), createdAt: i}));
+    const first = subagentToolResult(jobs, {tree: true});
+    const cursor = first.details.nextAfterJobId;
+    assert.ok(cursor);
+    const last = first.details.jobs.at(-1)!;
+    assert.equal(cursor, last.id);
+    assert.ok(textResult(first).includes(last.id));
+    assert.ok(textResult(first).length <= 100_000);
+    // A job inserted before the cursor between calls must not shift the page boundary.
+    jobs.unshift({...statusJob("inserted"), createdAt: -1});
+    const rest = subagentToolResult(jobs, {tree: true, afterJobId: cursor});
+    assert.deepEqual([...first.details.jobs, ...rest.details.jobs].map((job) => job.id), jobs.slice(1).map((job) => job.id));
+    assert.ok(textResult(rest).includes(`(${jobs.at(-1)!.id})`));
+    assert.equal(rest.details.nextAfterJobId, undefined);
+});
+
+function statusJob(id: string): SubagentJobSnapshot {
+    return {
+        id, depth: 0, createdAt: 0, status: SubagentJobStatus.FAILED,
+        role: "worker", task: "task ".repeat(2_000), capabilities: [], cwd: "/",
+        reasoningSkill: SubagentReasoningSkill.MID, reasoningAmount: SubagentReasoningAmount.MID,
+        turns: 1, output: id + "a".repeat(49_980) + " answer ends", error: "provider failed",
+    };
+}
 
 function plainTheme(): Theme {
     return {

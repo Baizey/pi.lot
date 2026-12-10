@@ -18,11 +18,11 @@ type OwnedDetails = FileDetails & {
     pilotSubagentSnapshot: {version: 1; summaryTextLength: number; snapshotEnd: number; suffixSha256: string};
 };
 
-/** Pi still prepares, projects and saves one entry. Only roots supply a job snapshot. */
+/** Append the root's current job snapshot to the checkpoint prepared and saved by Pi. */
 export class SubagentCompaction {
     constructor(
         private readonly pi: ExtensionAPI,
-        private readonly coordinator?: () => SubagentCoordinator,
+        private readonly coordinator: () => SubagentCoordinator,
     ) {}
 
     register(): void {
@@ -61,8 +61,7 @@ export class SubagentCompaction {
             const summaryTextLength = result.summary.length - suffix.length;
             if (!result.summary.slice(0, summaryTextLength).trim()) throw new Error("Stock compaction returned an empty summary");
             // Pi checkpoints the active system sections, including delegation guidance.
-            const summary = result.summary
-                + (this.coordinator ? SNAPSHOT_PREFIX + renderSubagentSnapshot(this.coordinator().list(), Date.now()) : "");
+            const summary = result.summary + SNAPSHOT_PREFIX + renderSubagentSnapshot(this.coordinator().list(), Date.now());
             const details: OwnedDetails = {
                 ...files, pilotSubagentSnapshot: {
                     version: 1, summaryTextLength, snapshotEnd: summary.length,
@@ -100,7 +99,7 @@ export class SubagentCompaction {
                 const files = fileSuffix(owned);
                 const sections = suffix.slice(files.length);
                 if (snapshotEnd <= previous.summary.length && suffix.startsWith(files)
-                    && (!sections || sections.startsWith(SNAPSHOT_PREFIX))
+                    && sections.startsWith(SNAPSHOT_PREFIX)
                     && createHash("sha256").update(suffix).digest("hex") === suffixSha256) {
                     // Remove exactly our unchanged range, not unknown text another extension may
                     // have appended. Native extraction ignores fromHook file details: carry only ours.

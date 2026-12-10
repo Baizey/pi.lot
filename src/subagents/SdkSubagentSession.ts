@@ -36,7 +36,6 @@ import type {SubagentModelPreference} from "./SubagentDefaults.js";
 import {AgentMechanismCapability} from "./AgentCapability.js";
 import {setDelegationGuidance, SUBAGENT_SPAWN_TOOL} from "./DelegationGuidance.js";
 import {registerSubagentClock} from "./SubagentBudgets.js";
-import {SubagentCompaction} from "./SubagentCompaction.js";
 import type {
     SubagentReasoningAmount,
     SubagentReasoningSkill,
@@ -194,7 +193,6 @@ export async function createSubagentResourceLoader(
         && tools.some((tool) => tool.name === SUBAGENT_SPAWN_TOOL)) {
         extensionFactories.push((pi) => {
             pi.on("before_agent_start", (event) => setDelegationGuidance(pi, event.systemPromptOptions.sections));
-            new SubagentCompaction(pi).register();
         });
     }
     if (request.capabilities.includes(AgentMechanismCapability.mcp)) {
@@ -306,15 +304,15 @@ export class SdkSubagentSession implements SubagentChildSession {
             const {stopReason, errorMessage} = assistant;
             if (stopReason === "error") throw new Error(errorMessage ?? "Subagent model request failed");
             if (stopReason === "aborted" || signal.aborted) throw abortError(errorMessage);
+            // Progress may include narration from earlier tool calls or failed attempts.
             const text = assistantText(assistant);
             let output: string;
             if (stopReason === "length") {
-                // Streamed text can include earlier tool steps. Report only the final message's visible text.
                 output = text.trim()
                     ? text + "\n\n[Subagent response truncated at the model output limit.]"
                     : "[Subagent reached the model output limit before returning answer text.]";
             } else {
-                output = text || streamedOutput || "(no response was returned)";
+                output = text.trim() ? text : "[Subagent returned no answer text.]";
             }
             onUpdate?.({latestLine: lastMeaningfulLine(output), output});
             return output;

@@ -149,11 +149,6 @@ function createDefinition(
             systemPrompt: stringSchema("Optional additional child instructions", 100_000),
             contextPaths: arraySchema(stringSchema("Suggested context path"), "Suggested context paths"),
         }, ["task", ...(roles ? [] : ["role"]), "reasoning_skill", "reasoning_amount"]),
-        prepareArguments(args) {
-            if (!args || typeof args !== "object" || Array.isArray(args) || !("mode" in args)) return args;
-            const {mode: _legacyMode, ...current} = args as Record<string, unknown>;
-            return current;
-        },
         async execute(_id, params, signal, _onUpdate, ctx): Promise<AgentToolResult<SubagentToolDetails>> {
             const input = params as SpawnToolInput;
             signal?.throwIfAborted();

@@ -10,12 +10,15 @@ import {
     type SessionMessageEntry,
     type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import {createAssistantMessageEventStream, type AssistantMessage, type Message} from "@earendil-works/pi-ai";
+import {createAssistantMessageEventStream, normalizeContext, type AssistantMessage, type Message, type StreamOptions} from "@earendil-works/pi-ai";
+import {stream as anthropicMessages} from "@earendil-works/pi-ai/api/anthropic-messages";
+import {stream as codexResponses} from "@earendil-works/pi-ai/api/openai-codex-responses";
+import {getBuiltinModel} from "@earendil-works/pi-ai/providers/all";
 import {CHILD_SESSION_DIRECTORY} from "../src/sessions/ChildSessionStorage.js";
 import {SdkSubagentSessionFactory} from "../src/subagents/SdkSubagentSession.js";
 import {SubagentCoordinator} from "../src/subagents/SubagentCoordinator.js";
 import {SubagentToolCatalog} from "../src/subagents/SubagentToolCatalog.js";
-import {renderJobs} from "../src/subagents/SubagentToolResult.js";
+import {subagentToolResult} from "../src/subagents/SubagentToolResult.js";
 import {getSessionRootId, SessionIdentity, SessionKind} from "../src/sessions/SessionIdentity.js";
 import {SubagentReasoningAmount, SubagentReasoningSkill} from "../src/subagents/SubagentReasoning.js";
 import type {SubagentChildSession, SubagentSessionRequest} from "../src/subagents/types.js";
@@ -328,6 +331,36 @@ test("failed and interrupted first turns retain their prompts and terminal assis
     assert.equal(fixture.usage().length, 2, "reported usage from failed and aborted requests is not discarded");
 });
 
+test("a child that stops without answer text only reports tool narration as progress", async (t) => {
+    const probe: ToolDefinition = {
+        name: "probe", label: "Probe", description: "Read a value",
+        parameters: {type: "object", properties: {}},
+        async execute() { return {content: [{type: "text", text: "value"}], details: {}}; },
+    };
+    const fixture = await persistenceFixture(t, {ephemeral: true, replies: [
+        {stopReason: "toolUse", content: [
+            {type: "text", text: "Opening the file"},
+            {type: "toolCall", id: "read-value", name: probe.name, arguments: {}},
+        ]},
+        {stopReason: "stop", content: [{type: "thinking", thinking: "internal note"}]},
+        {stopReason: "stop", content: [{type: "text", text: " \n "}]},
+        {stopReason: "stop", content: [{type: "text", text: "    formatted answer\n"}]},
+    ]});
+    const child = await fixture.create(fixture.request("subagent-empty-answer"), [probe]);
+    const updates: string[] = [];
+    const signal = new AbortController().signal;
+    const output = await child.prompt("Inspect", signal, (update) => {
+        if (update.output !== undefined) updates.push(update.output);
+    });
+
+    assert.ok(updates.includes("Opening the file"));
+    assert.equal(output, "[Subagent returned no answer text.]");
+    assert.equal(updates.at(-1), output);
+    assert.equal(await child.prompt("Give the result", signal), output);
+    assert.equal(await child.prompt("Try again", signal), "    formatted answer\n");
+    assert.equal(fixture.modelRequests(), 4);
+});
+
 test("model output limits leave a child idle with its partial final answer and a visible status", async (t) => {
     const probe: ToolDefinition = {
         name: "probe", label: "Probe", description: "Read a value",
@@ -352,14 +385,14 @@ test("model output limits leave a child idle with its partial final answer and a
     assert.ok(empty && empty.status === "idle");
     assert.match(empty.output!, /output limit/);
     assert.doesNotMatch(empty.output!, /Opening the file|hidden text/);
-    assert.match(renderJobs([empty], {tree: true}), /output limit/);
+    assert.match(subagentToolResult([empty], {tree: true}).content.find((part) => part.type === "text")!.text, /output limit/);
     assert.equal(fixture.modelRequests(), 2);
 
     await coordinator.message(job.id, "Return the value");
     const [partial] = await coordinator.status([job.id], 5);
     assert.ok(partial && partial.status === "idle");
     assert.match(partial.output!, /^The first value was\n\n.*output limit/);
-    assert.match(renderJobs([partial], {tree: true}), /output limit/);
+    assert.match(subagentToolResult([partial], {tree: true}).content.find((part) => part.type === "text")!.text, /output limit/);
     assert.equal(fixture.modelRequests(), 3);
 
     await coordinator.message(job.id, "Continue");
@@ -375,12 +408,14 @@ test("SDK child clock preserves provider prefixes through tool calls and follow-
     let remainingMs = 180_000;
     t.mock.method(Date, "now", () => now);
     const requests: Message[][] = [];
+    const toolCompletionTimes = [1_000, 590_000, 596_000];
     const probe: ToolDefinition = {
         name: "probe", label: "Probe", description: "Read a value",
         parameters: {type: "object", properties: {}},
-        async execute(id) {
+        executionMode: "sequential",
+        async execute() {
             remainingMs -= 1000;
-            now = start + (id === "first" ? 1000 : 596_000);
+            now = start + toolCompletionTimes.shift()!;
             return {content: [{type: "text", text: "value"}], details: {}};
         },
     };
@@ -423,7 +458,47 @@ test("SDK child clock preserves provider prefixes through tool calls and follow-
     for (const result of batch.filter((message) => message.role === "toolResult")) {
         assert.deepEqual(result.content, [{type: "text", text: "value"}]);
     }
+    await assertSerializedClockPrefixes(requests);
 });
+
+async function assertSerializedClockPrefixes(requests: Message[][]): Promise<void> {
+    const accountClaim = Buffer.from(JSON.stringify({"https://api.openai.com/auth": {chatgpt_account_id: "offline"}})).toString("base64");
+    for (const api of ["anthropic-messages", "openai-codex-responses"] as const) {
+        let previous: string[] = [];
+        for (const messages of requests) {
+            const context = normalizeContext({messages});
+            let history: string[] = [];
+            const options: StreamOptions = {
+                apiKey: api === "anthropic-messages" ? "offline" : `offline.${accountClaim}.offline`,
+                transport: "sse",
+                fetch: async () => { throw new Error("Unexpected network request"); },
+                onPayload(body) {
+                    assert.ok(body && typeof body === "object");
+                    const items = "input" in body ? body.input : "messages" in body ? body.messages : undefined;
+                    assert.ok(Array.isArray(items));
+                    // Anthropic moves the cache marker to the newest user block. Its presence
+                    // can turn string content into an equivalent one-element text block array.
+                    history = items.map((item) => api === "openai-codex-responses" ? JSON.stringify(item)
+                        : JSON.stringify(item, (key, value) => {
+                            if (key === "cache_control") return undefined;
+                            if (key === "content" && typeof value === "string") return [{type: "text", text: value}];
+                            return value;
+                        }));
+                    throw new Error("Captured offline payload");
+                },
+            };
+            const stream = api === "anthropic-messages"
+                ? anthropicMessages(getBuiltinModel("anthropic", "claude-fable-5"), context, options)
+                : codexResponses(getBuiltinModel("openai-codex", "gpt-6-sol"), context, options);
+            assert.equal((await stream.result()).errorMessage, "Captured offline payload");
+            assert.ok(history.length > previous.length);
+            assert.deepEqual(history.slice(0, previous.length), previous, `${api} rewrote an existing request item`);
+            assert.equal(history.filter((item) => item.includes("pi.lot clock at ")).length,
+                messages.filter((message) => message.role === "user" && textContent(message.content).startsWith("pi.lot clock at ")).length);
+            previous = history;
+        }
+    }
+}
 
 test("child session storage failures do not silently fall back to ephemeral history", async (t) => {
     const fixture = await persistenceFixture(t);

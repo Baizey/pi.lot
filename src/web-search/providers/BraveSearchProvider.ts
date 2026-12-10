@@ -54,7 +54,7 @@ export class BraveSearchProvider implements WebSearchProvider {
             signal: request.signal,
             sensitiveHeaders: ["X-Subscription-Token"],
         });
-        requireSuccessfulProviderResponse(this.id, response, [this.apiKey]);
+        requireSuccessfulProviderResponse(this.id, response);
         const envelope = providerRecord(this.id, parseProviderJson(this.id, response), "response envelope");
         const web = envelope.web === undefined
             ? {}

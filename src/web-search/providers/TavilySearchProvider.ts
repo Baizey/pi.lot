@@ -53,7 +53,7 @@ export class TavilySearchProvider implements WebSearchProvider {
             signal: request.signal,
             sensitiveHeaders: ["Authorization"],
         });
-        requireSuccessfulProviderResponse(this.id, response, [this.apiKey]);
+        requireSuccessfulProviderResponse(this.id, response);
         const envelope = providerRecord(this.id, parseProviderJson(this.id, response), "response envelope");
         if (!Array.isArray(envelope.results)) {
             throw new WebSearchProviderRequestError(this.id, "Search backend returned no results array");

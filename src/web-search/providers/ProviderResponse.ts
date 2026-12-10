@@ -8,13 +8,11 @@ import {
 export function requireSuccessfulProviderResponse(
     provider: WebSearchProviderId,
     response: WebSearchHttpResponse,
-    secrets: string[] = [],
 ): void {
     if (response.status >= 200 && response.status < 300) return;
-    const detail = redactSecrets(response.body, secrets).replace(/\s+/g, " ").trim().slice(0, 300);
     throw new WebSearchProviderRequestError(
         provider,
-        `Search backend returned HTTP ${response.status}${detail ? `: ${detail}` : ""}`,
+        `Search backend returned HTTP ${response.status}`,
         response.status,
     );
 }
@@ -63,12 +61,4 @@ export function mapProviderResults(
         });
     }
     return results;
-}
-
-function redactSecrets(value: string, secrets: string[]): string {
-    let redacted = value;
-    for (const secret of secrets) {
-        if (secret) redacted = redacted.replaceAll(secret, "[redacted]");
-    }
-    return redacted;
 }

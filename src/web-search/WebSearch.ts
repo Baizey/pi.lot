@@ -1,12 +1,14 @@
 import type {ExtensionContext} from "@earendil-works/pi-coding-agent";
 import type {ToolCallPathPolicyEvaluator} from "../policy/PolicyRuntime.js";
-import {requestSearchHttp, WebSearchPolicyDeniedError} from "./SearchHttp.js";
+import {requestSearchHttp, WebSearchPolicyDeniedError, WebSearchTimeoutError} from "./SearchHttp.js";
 import {matchesSearchDomainFilters, normalizeSearchDomainFilters} from "./SearchDomainFilters.js";
 import {
     WebSearchFreshness,
+    WebSearchProviderRequestError,
     type WebSearchHttp,
     type WebSearchProvider,
     type WebSearchProviderId,
+    type WebSearchProviderResponse,
     type WebSearchRequest,
     type WebSearchResult,
 } from "./SearchProvider.js";
@@ -30,19 +32,20 @@ export enum WebSearchProviderAttemptStatus {
 export type WebSearchProviderAttempt = {
     provider: WebSearchProviderId;
     status: WebSearchProviderAttemptStatus;
-    error?: string;
+    detail?: string;
 };
 
-export type WebSearchResponse = {
-    results: WebSearchResult[];
-    provider: WebSearchProviderId;
+export type WebSearchResponse = WebSearchProviderResponse & {
+    provider: WebSearchProviderId | null;
     attempts: WebSearchProviderAttempt[];
-    answer?: string;
 };
 
 export class WebSearchExhaustedError extends Error {
     constructor(readonly attempts: WebSearchProviderAttempt[]) {
-        super("Web search failed across the configured backends");
+        const unavailable = attempts.every((attempt) => attempt.status === WebSearchProviderAttemptStatus.UNAVAILABLE);
+        const summary = unavailable ? "All configured web search providers are unavailable." : "Web search was incomplete.";
+        const outcomes = attempts.map(({provider, status, detail}) => `${provider}: ${status}${detail ? ` (${detail})` : ""}`);
+        super(outcomes.length ? `${summary} ${outcomes.join(", ")}` : summary);
         this.name = "WebSearchExhaustedError";
     }
 }
@@ -70,17 +73,21 @@ export async function searchProviders(
     const attempts: WebSearchProviderAttempt[] = [];
     for (const provider of providers) {
         if (request.signal?.aborted) throw abortError(request.signal);
-        if (!provider.available()) {
-            attempts.push({provider: provider.id, status: WebSearchProviderAttemptStatus.UNAVAILABLE});
-            continue;
-        }
-
         try {
+            if (!provider.available()) {
+                attempts.push({provider: provider.id, status: WebSearchProviderAttemptStatus.UNAVAILABLE});
+                continue;
+            }
             const response = await provider.search(request, http);
+            if (request.signal?.aborted) throw abortError(request.signal);
             const results = normalizeResults(response.results, request);
-            const answer = normalizedAnswer(response.answer ?? "", 20_000);
-            if (results.length === 0 && (!answer || request.domains?.length)) {
-                attempts.push({provider: provider.id, status: WebSearchProviderAttemptStatus.EMPTY});
+            const answer = normalizedAnswer(response.answer ?? "");
+            if (results.length === 0 && (!answer || request.domains?.length || response.partialResults)) {
+                if (response.partialResults || response.answerIncomplete) {
+                    attempts.push({provider: provider.id, status: WebSearchProviderAttemptStatus.ERROR, detail: "incomplete response"});
+                } else {
+                    attempts.push({provider: provider.id, status: WebSearchProviderAttemptStatus.EMPTY});
+                }
                 continue;
             }
             attempts.push({provider: provider.id, status: WebSearchProviderAttemptStatus.SUCCESS});
@@ -89,16 +96,25 @@ export async function searchProviders(
                 provider: provider.id,
                 attempts,
                 ...(answer ? {answer} : {}),
+                ...(response.answerIncomplete ? {answerIncomplete: true} : {}),
+                ...(response.partialResults ? {partialResults: true} : {}),
             };
         } catch (error) {
             if (request.signal?.aborted) throw abortError(request.signal);
             if (error instanceof WebSearchPolicyDeniedError) throw error;
-            attempts.push({
-                provider: provider.id,
-                status: WebSearchProviderAttemptStatus.ERROR,
-                error: errorMessage(error),
-            });
+            // Tool details are persisted even after a successful fallback. Only include
+            // diagnostics we construct, never backend response bodies or transport messages.
+            let detail: string | undefined;
+            if (error instanceof WebSearchTimeoutError) detail = "timed out";
+            if (error instanceof WebSearchProviderRequestError && error.status !== undefined && error.status >= 300) {
+                detail = `HTTP ${error.status}`;
+            }
+            attempts.push({provider: provider.id, status: WebSearchProviderAttemptStatus.ERROR, detail});
         }
+    }
+    if (attempts.some((attempt) => attempt.status === WebSearchProviderAttemptStatus.EMPTY)
+        && !attempts.some((attempt) => attempt.status === WebSearchProviderAttemptStatus.ERROR)) {
+        return {results: [], provider: null, attempts};
     }
     throw new WebSearchExhaustedError(attempts);
 }
@@ -183,13 +199,12 @@ function canonicalResultKey(value: string): string {
     return url.toString();
 }
 
-function normalizedAnswer(value: string, maximum: number): string {
+function normalizedAnswer(value: string): string {
     return value
         .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ")
         .replace(/[ \t]+\n/g, "\n")
         .replace(/\n{3,}/g, "\n\n")
-        .trim()
-        .slice(0, maximum);
+        .trim();
 }
 
 function normalizedText(value: string, maximum: number): string {
@@ -205,8 +220,4 @@ function abortError(signal: AbortSignal): Error {
     const error = new Error(String(signal.reason ?? "Web search was aborted"));
     error.name = "AbortError";
     return error;
-}
-
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
 }

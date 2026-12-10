@@ -28,15 +28,11 @@ export class NativeSearchProvider implements WebSearchProvider {
     available(): boolean {
         const model = this.context.model;
         if (!model || !supportsNativeSearch(model)) return false;
-        try {
-            return this.context.modelRegistry.getAvailable().some((available) => (
-                available.provider === model.provider
-                && available.id === model.id
-                && available.api === model.api
-            ));
-        } catch {
-            return false;
-        }
+        return this.context.modelRegistry.getAvailable().some((available) => (
+            available.provider === model.provider
+            && available.id === model.id
+            && available.api === model.api
+        ));
     }
 
     async search(request: WebSearchRequest, http: WebSearchHttp): Promise<WebSearchProviderResponse> {
@@ -105,19 +101,28 @@ async function searchGoogle(
         signal: request.signal,
         sensitiveHeaders: [...headers.keys()],
     });
-    requireSuccessfulProviderResponse(WebSearchProviderId.NATIVE, response, auth.apiKey ? [auth.apiKey] : []);
+    requireSuccessfulProviderResponse(WebSearchProviderId.NATIVE, response);
 
     let answer = "";
     let grounding: Record<string, unknown> | undefined;
+    let answerIncomplete = false;
+    let stopped = false;
+    let failed = false;
     for (const event of parseSseJson(response.body)) {
         throwNativeEventError(event);
         const data = record(event.response) ?? event;
+        const block = record(data.promptFeedback)?.blockReason;
+        if (block && block !== "BLOCKED_REASON_UNSPECIFIED") failed = true;
         const candidate = array(data.candidates)[0];
         const candidateRecord = record(candidate);
+        const finishReason = candidateRecord?.finishReason;
+        if (finishReason === "STOP") stopped = true;
+        else if (finishReason === "MAX_TOKENS") answerIncomplete = true;
+        else if (finishReason && finishReason !== "FINISH_REASON_UNSPECIFIED") failed = true;
         const content = record(candidateRecord?.content);
         for (const part of array(content?.parts)) {
-            const text = record(part)?.text;
-            if (typeof text === "string") answer += text;
+            const value = record(part);
+            if (typeof value?.text === "string" && value.thought !== true) answer += value.text;
         }
         const metadata = record(candidateRecord?.groundingMetadata);
         if (metadata) grounding = metadata;
@@ -143,8 +148,8 @@ async function searchGoogle(
             snippet: snippets.get(index) ?? "",
         });
     }
-    prioritizeAnswerLinks(answer, results);
-    return {answer, results};
+    const completed = stopped && array(grounding?.webSearchQueries).length > 0;
+    return nativeCallResults({sources: results, completed, failed}, [], answer, answerIncomplete);
 }
 
 async function resolveGoogleSourceUrl(
@@ -215,26 +220,32 @@ async function searchOpenAI(
         signal: request.signal,
         sensitiveHeaders: [...headers.keys()],
     });
-    requireSuccessfulProviderResponse(WebSearchProviderId.NATIVE, response, auth.apiKey ? [auth.apiKey] : []);
+    requireSuccessfulProviderResponse(WebSearchProviderId.NATIVE, response);
 
     let answer = "";
-    const results: WebSearchResult[] = [];
+    const calls: NativeSearchCalls = {completed: false, failed: false, sources: []};
+    const citations: WebSearchResult[] = [];
+    let answerIncomplete = false;
     for (const event of parseSseJson(response.body)) {
         throwNativeEventError(event);
         if (event.type === "response.output_text.delta" && typeof event.delta === "string") answer += event.delta;
-        if (event.type === "response.output_text.annotation.added") collectOpenAIAnnotation(event.annotation, results);
+        if (event.type === "response.output_text.annotation.added") collectOpenAIAnnotation(event.annotation, citations);
         if (event.type === "response.output_item.added" || event.type === "response.output_item.done") {
-            collectOpenAIItem(event.item, results);
+            collectOpenAIItem(event.item, calls, citations, event.type === "response.output_item.done");
         }
         if (event.type === "response.completed" || event.type === "response.done" || event.type === "response.incomplete") {
-            for (const item of array(record(event.response)?.output)) {
-                collectOpenAIItem(item, results);
-                if (!answer) answer += openAIItemText(item);
+            const response = record(event.response);
+            if (event.type === "response.incomplete" || response?.status === "incomplete") {
+                if (record(response?.incomplete_details)?.reason === "max_output_tokens") answerIncomplete = true;
+                else calls.failed = true;
             }
+            const output = array(response?.output);
+            for (const item of output) collectOpenAIItem(item, calls, citations);
+            const finalText = output.map(openAIItemText).filter(Boolean).join("\n");
+            if (finalText) answer = finalText;
         }
     }
-    prioritizeAnswerLinks(answer, results);
-    return {answer, results};
+    return nativeCallResults(calls, citations, answer, answerIncomplete);
 }
 
 function openAIItemText(value: unknown): string {
@@ -246,21 +257,28 @@ function openAIItemText(value: unknown): string {
         .join("");
 }
 
-function collectOpenAIItem(value: unknown, results: WebSearchResult[]): void {
+function collectOpenAIItem(value: unknown, calls: NativeSearchCalls, citations: WebSearchResult[], final = true): void {
     const item = record(value);
     if (!item) return;
     if (item.type === "web_search_call") {
+        if (item.status === "failed" || item.status === "incomplete") {
+            calls.failed = true;
+            return;
+        }
+        if (item.status !== "completed" && !(final && item.status === undefined)) return;
+        calls.completed = true;
         const action = record(item.action);
-        for (const source of array(action?.sources)) collectSource(source, results);
-        for (const result of array(action?.results)) collectSource(result, results);
+        for (const source of array(action?.sources)) collectSource(source, calls.sources);
+        for (const result of array(action?.results)) collectSource(result, calls.sources);
         if (typeof action?.url === "string") {
-            pushResult(results, {title: titleFromUrl(action.url), url: action.url, snippet: ""});
+            pushResult(calls.sources, {title: titleFromUrl(action.url), url: action.url, snippet: ""});
         }
         return;
     }
     if (item.type !== "message") return;
     for (const content of array(item.content)) {
-        for (const annotation of array(record(content)?.annotations)) collectOpenAIAnnotation(annotation, results);
+        if (record(content)?.type === "refusal") calls.failed = true;
+        for (const annotation of array(record(content)?.annotations)) collectOpenAIAnnotation(annotation, citations);
     }
 }
 
@@ -326,27 +344,55 @@ async function searchAnthropic(
         signal: request.signal,
         sensitiveHeaders: [...headers.keys()],
     });
-    requireSuccessfulProviderResponse(WebSearchProviderId.NATIVE, response, auth.apiKey ? [auth.apiKey] : []);
+    requireSuccessfulProviderResponse(WebSearchProviderId.NATIVE, response);
 
     let answer = "";
-    const results: WebSearchResult[] = [];
+    const calls: NativeSearchCalls = {completed: false, failed: false, sources: []};
+    const citations: WebSearchResult[] = [];
+    let answerIncomplete = false;
     for (const event of parseSseJson(response.body)) {
         throwNativeEventError(event);
+        if (event.type === "message_delta") {
+            const reason = record(event.delta)?.stop_reason;
+            if (reason === "max_tokens") answerIncomplete = true;
+            if (reason === "refusal") calls.failed = true;
+        }
         if (event.type === "content_block_start") {
             const block = record(event.content_block);
             if (block?.type === "text" && typeof block.text === "string") answer += block.text;
             if (block?.type === "web_search_tool_result") {
-                for (const source of array(block.content)) collectAnthropicSource(source, results);
+                if (record(block.content)?.type === "web_search_tool_result_error") calls.failed = true;
+                if (Array.isArray(block.content)) calls.completed = true;
+                for (const source of array(block.content)) collectAnthropicSource(source, calls.sources);
             }
         }
         if (event.type === "content_block_delta") {
             const delta = record(event.delta);
             if (delta?.type === "text_delta" && typeof delta.text === "string") answer += delta.text;
-            if (delta?.type === "citations_delta") collectAnthropicSource(delta.citation, results, true);
+            if (delta?.type === "citations_delta") collectAnthropicSource(delta.citation, citations, true);
         }
     }
+    return nativeCallResults(calls, citations, answer, answerIncomplete);
+}
+
+type NativeSearchCalls = {completed: boolean; failed: boolean; sources: WebSearchResult[]};
+
+function nativeCallResults(
+    calls: NativeSearchCalls, citations: WebSearchResult[], answer: string, answerIncomplete: boolean,
+): WebSearchProviderResponse {
+    const results = calls.sources;
+    if (calls.failed) {
+        // Even a failed server tool can be followed by text and links from the model.
+        // Preserve the evidence returned by successful sibling calls.
+        if (!results.length) throw new WebSearchProviderRequestError(WebSearchProviderId.NATIVE, "Native web search failed");
+        return {results, partialResults: true};
+    }
+    for (const citation of citations.reverse()) pushCitation(results, citation);
+    if (!calls.completed && !results.length && !answer.trim() && !answerIncomplete) {
+        throw new WebSearchProviderRequestError(WebSearchProviderId.NATIVE, "Native web search returned no answer or completed search");
+    }
     prioritizeAnswerLinks(answer, results);
-    return {answer, results};
+    return {answer, results, answerIncomplete};
 }
 
 function collectAnthropicSource(
@@ -473,6 +519,7 @@ function parseSseJson(body: string): Record<string, unknown>[] {
         }
     }
     flush();
+    if (!events.length) throw new WebSearchProviderRequestError(WebSearchProviderId.NATIVE, "Invalid native search event stream");
     return events;
 }
 

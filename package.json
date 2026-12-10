@@ -54,6 +54,6 @@
     "@earendil-works/pi-codemode": "1.9.0",
     "better-sqlite3": "13.2.0",
     "jiti": "2.7.0",
-    "node-forge": "1.4.3"
+    "node-forge": "1.4.4"
   }
 }

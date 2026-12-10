@@ -14,13 +14,15 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const pilot = "src/pilot-extension.ts";
 const herdr = "src/herdr/herdr-extension.ts";
 
-test("host-provided imports are wildcard peers with pinned development copies, never runtime dependencies", () => {
+test("host-provided Pi imports require 1.9.0 with matching development copies, never runtime dependencies", () => {
     const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
     for (const name of ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox"]) {
         assert.equal(Object.hasOwn(manifest.dependencies, name), false, `${name} must resolve through Pi's host module mapping`);
-        assert.equal(manifest.peerDependencies[name], "*", `${name} must not make managed installs solve another host copy`);
+        assert.equal(manifest.peerDependencies[name], name === "typebox" ? "*" : "1.9.0");
         assert.match(manifest.devDependencies[name], /^\d+\.\d+\.\d+$/, `${name} stays pinned for local development`);
+        if (name !== "typebox") assert.equal(manifest.devDependencies[name], "1.9.0");
     }
+    assert.equal(manifest.dependencies["@earendil-works/pi-codemode"], "1.9.0");
 });
 
 test("Pi lists both resources and loads only the enabled entries", async (t) => {

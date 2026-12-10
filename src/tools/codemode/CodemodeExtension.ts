@@ -103,15 +103,6 @@ export class CodemodeExtension {
                 constrainedSampling: {type: "json_schema", strict: "prefer"},
                 description: this.describePurpose(definition.description),
                 promptGuidelines: [...(definition.promptGuidelines ?? []), PURPOSE_GUIDELINE],
-                prepareLoadout: (loadout) => {
-                    const changes = definition.prepareLoadout?.(loadout);
-                    const description = changes?.descriptions?.codemode;
-                    if (!description) return changes;
-                    return {
-                        ...changes,
-                        descriptions: {...changes.descriptions, codemode: this.describePurpose(description)},
-                    };
-                },
                 execute: async (toolCallId, params, signal, onUpdate, ctx) => {
                     const argumentsByCall = new Map<number, string>();
                     let calls: CodemodeToolDetails["calls"] = [];
@@ -183,18 +174,12 @@ export class CodemodeExtension {
     }
 
     private describePurpose(description: string): string {
-        // Pi exposes its factory, not the description builder. Preserve its generated guidance
-        // and catalogue; adapt only the raw-input convention that our JSON envelope replaces.
-        const input = /^([^\n]*?)The input is raw JavaScript\s*\([^\n)]*\),\s*run as\s*/;
-        const options = /^- Optional first line:/m;
-        if (!input.test(description) || !options.test(description)) {
-            throw new Error("Unsupported native codemode description: expected script input and options guidance");
-        }
+        // Pi 1.9 keeps discovery in its own prompt section. Adapt only its input prose.
         return description.replace(
-            input,
-            "$1Pass a JSON object with a concise, one-line `purpose` and JavaScript source in `code` "
-            + "(no code fence). `code` runs as ",
-        ).replace(options, "- Optional first line of `code`:");
+            "the input is the raw body of an async function (not JSON, no code fence)",
+            "pass a JSON object with a concise, one-line `purpose` and JavaScript source in `code` "
+            + "(no code fence). `code` runs as an async function body",
+        ).replace("an optional first line `// @options:", "an optional first line of `code` `// @options:");
     }
 
     private renderResult(

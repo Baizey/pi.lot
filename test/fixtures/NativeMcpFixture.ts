@@ -13,6 +13,7 @@ import type {
 type Transport = ReturnType<McpTransportFactory>;
 type Message = Parameters<Transport["send"]>[0];
 type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
+type PendingNamespace = ReturnType<ExtensionAPI["getPendingNamespaces"]>[number];
 
 export class NativeMcpFixture {
     readonly tools = new Map<string, ToolDefinition>();
@@ -22,6 +23,7 @@ export class NativeMcpFixture {
     readonly handlers = new Map<string, Set<ExtensionHandler<ExtensionEvent, unknown>>>();
     readonly calls: Array<{method: string; params: unknown}> = [];
     readonly registeredServers = new Map<string, McpServerConfig>();
+    private readonly pendingNamespaces = new Map<string, PendingNamespace>();
     active: string[] = [];
     closes = 0;
     startWait: Promise<void> | undefined;
@@ -62,6 +64,16 @@ export class NativeMcpFixture {
         registerToolRenderer: (resolver: ToolRendererResolver) => { this.rendererResolvers.push(resolver); },
         registerCommand: (name: string, command: Command) => { this.commands.set(name, command); },
         getMcpServers: () => [...this.registeredServers].map(([name, config]) => ({name, config, extensionPath: "fixture-extension"})),
+        getSettings: () => ({}),
+        registerPendingNamespace: ((namespace, ready) => {
+            const entry = {namespace, ready: ready.then(() => undefined)};
+            this.pendingNamespaces.set(namespace.name, entry);
+            const settle = () => {
+                if (this.pendingNamespaces.get(namespace.name) === entry) this.pendingNamespaces.delete(namespace.name);
+            };
+            void entry.ready.then(settle, settle);
+        }) satisfies ExtensionAPI["registerPendingNamespace"],
+        getPendingNamespaces: () => [...this.pendingNamespaces.values()],
         getAllTools: () => [...this.tools.values()],
         getActiveTools: () => this.active,
         setActiveTools: (tools: string[]) => { this.active = tools; },

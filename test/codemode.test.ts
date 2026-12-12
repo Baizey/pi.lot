@@ -58,11 +58,9 @@ test("codemode requires a purpose while keeping native exposure, defaults, and l
     assert.equal(parameters.properties.code, nativeParameters.properties.code);
     assert.deepEqual(nativeParameters.required, ["code"], "the shared native schema must not be mutated");
     assert.ok(parameters.required.includes("purpose"));
-    assert.equal(typeof tool.reachesTools, "function", "MCP readiness uses native reach metadata, not schema identity");
-    assert.deepEqual(tool.reachesTools!({code: "return ALL_TOOLS;"}), native.reachesTools!({code: "return ALL_TOOLS;"}));
-    assert.deepEqual(tool.reachesTools!({purpose: "ALL_TOOLS", code: "await tools.mcp__demo__echo({});"}),
-        ["await", "tools", "mcp__demo__echo"]);
-    assert.equal(tool.reachesTools!({purpose: "Discover tools", code: "return ALL_TOOLS;"}), "all");
+    assert.equal(typeof tool.reachesTools, "function", "MCP auto-activation requires native reach metadata");
+    assert.deepEqual(tool.reachesTools!({purpose: "Read the fixture", code: "await tools.mcp__demo__echo({});"}),
+        [], "the script waits for pending namespaces, not the pre-call hook");
     assert.deepEqual(parameters.properties.purpose, {
         type: "string",
         description: "A short, one-line explanation of what the script will achieve",
@@ -94,18 +92,9 @@ test("codemode requires a purpose while keeping native exposure, defaults, and l
     };
     for (const mode of ["on", "only"] as const) {
         settings.codemode.mode = mode;
-        for (const inlineBudget of [0, 3000]) {
-            settings.codemode.inlineBudget = inlineBudget;
-            const prepared = tool.prepareLoadout!(loadout)!;
-            const nativePrepared = native.prepareLoadout!(loadout)!;
-            assert.deepEqual(prepared.hiddenDeclarations, nativePrepared.hiddenDeclarations);
-            assert.equal(prepared.descriptions?.read, nativePrepared.descriptions?.read);
-            assertPurposeDescription(prepared.descriptions!.codemode!, nativePrepared.descriptions!.codemode!);
-            if (inlineBudget > 0 && mode === "only") {
-                assert.match(prepared.descriptions!.codemode!, /Keep fixture reads policy-mediated/);
-            }
-            assert.deepEqual(prepared.hiddenDeclarations, mode === "only" ? ["read"] : []);
-        }
+        const prepared = tool.prepareLoadout!(loadout)!;
+        assert.deepEqual(prepared, native.prepareLoadout!(loadout));
+        assert.deepEqual(prepared.hiddenDeclarations, mode === "only" ? ["read"] : undefined);
     }
 });
 
@@ -702,11 +691,11 @@ test("codemode timing uses the live spinner lifecycle and recorded durations, wi
 function assertPurposeDescription(description: string, native: string): void {
     assert.match(description, /JSON object.*`purpose`.*`code`/);
     assert.match(description, /`code` runs as an async function body/);
-    assert.match(description, /Optional first line of `code`: `\/\/ @options:/);
-    assert.doesNotMatch(description, /The input is raw JavaScript|not JSON|start the tool input/);
-    assert.match(description, /classifiers and image generation\. Read .*codemode\.md first/);
-    // Pi still owns globals, docs references, and the generated tool catalogue verbatim.
-    assert.equal(description.slice(description.indexOf("\n\n")), native.slice(native.indexOf("\n\n")));
+    assert.ok(description.includes("optional first line of `code` `// @options:"));
+    assert.doesNotMatch(description, /not JSON|raw body/);
+    assert.match(description, /classifiers and image generation.*codemode\.md/);
+    // Pi still owns discovery and the documentation reference.
+    assert.equal(description.split("\n")[1], native.split("\n")[1]);
 }
 
 function harness(rows: ToolDisplayRows) {

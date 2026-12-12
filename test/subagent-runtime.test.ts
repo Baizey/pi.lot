@@ -293,6 +293,12 @@ test("SDK child executes native MCP proxies through real codemode, search, and n
                 assert.deepEqual(deferred.result.content, [{type: "text", text: "native:found"}]);
                 assert.equal((await run(hiddenName, {value: "forbidden"})).isError, true);
                 assert.equal((await run("list_mcp_resources", {value: "forbidden"})).isError, true);
+                const lateName = "mcp__demo__late";
+                registry.register(nativeTool(lateName, "deferred"));
+                assert.ok(registry.toolDefinitions().some(({name}) => name === lateName));
+                const late = await run("codemode", {code: 'await tools.MCP.Demo.Late({value: "not granted"});'});
+                assert.equal(late.isError, true, "new root tools must not expand an existing child grant");
+                assert.equal(nested.includes(lateName), false);
                 registry.register(nativeTool(codeName, "hidden"));
                 const withdrawn = await run(codeName, {value: "withdrawn"});
                 assert.equal(withdrawn.isError, true);

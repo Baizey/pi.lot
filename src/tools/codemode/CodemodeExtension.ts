@@ -105,7 +105,6 @@ export class CodemodeExtension {
                 description: this.describePurpose(definition.description),
                 promptGuidelines: [...(definition.promptGuidelines ?? []), PURPOSE_GUIDELINE],
                 execute: async (toolCallId, params, signal, onUpdate, ctx) => {
-                    const availableAtStart = new Set(ctx.tools.map(({name}) => name));
                     const running = new Map<number, string>();
                     const completed = new Map<string, string>();
                     let calls: CodemodeToolDetails["calls"] = [];
@@ -121,11 +120,11 @@ export class CodemodeExtension {
                         } catch {
                             // Keep Pi's preview when an input cannot be serialized.
                         }
-                        // Pi publishes a running row immediately for known tools. Pending calls may
-                        // dispatch later, out of order or under a different spelling. Only their
-                        // resolved execution IDs identify the right rows.
+                        // Pending namespace calls can dispatch later and under a different spelling,
+                        // even if the resolved tool was already registered. Keep Pi's live preview
+                        // for namespaced tools until a resolved execution ID identifies the row.
                         const call = calls.at(-1);
-                        if (serialized !== undefined && availableAtStart.has(name)
+                        if (serialized !== undefined && !name.includes("__")
                             && call?.name === name && call.status === "running") {
                             running.set(calls.length - 1, serialized);
                         }

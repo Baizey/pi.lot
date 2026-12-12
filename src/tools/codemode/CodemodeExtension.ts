@@ -22,6 +22,7 @@ const PURPOSE_GUIDELINE = "Call codemode with a JSON object containing a concise
     + "its raw-input convention does not apply to this tool.";
 
 type CodemodeInput = {purpose: string; code: string};
+type CallArguments = {running: ReadonlyMap<number, string>; completed: ReadonlyMap<string, string>};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -43,7 +44,7 @@ function withAnthropicCodemodeSchema(payload: unknown, inputSchema: object): unk
 export class CodemodeExtension {
     private readonly timing = new WeakMap<object, {startedAt: number; endedAt?: number}>();
     // UI-only arguments: leave Pi's bounded transcript metadata and model output unchanged.
-    private readonly callArguments = new WeakMap<CodemodeToolDetails, ReadonlyMap<number, string>>();
+    private readonly callArguments = new WeakMap<CodemodeToolDetails, CallArguments>();
     private readonly presentation = new ToolPresentationRenderer<CodemodeInput>({
         toolName: "codemode",
         arguments: [
@@ -104,25 +105,33 @@ export class CodemodeExtension {
                 description: this.describePurpose(definition.description),
                 promptGuidelines: [...(definition.promptGuidelines ?? []), PURPOSE_GUIDELINE],
                 execute: async (toolCallId, params, signal, onUpdate, ctx) => {
-                    const argumentsByCall = new Map<number, string>();
+                    const availableAtStart = new Set(ctx.tools.map(({name}) => name));
+                    const running = new Map<number, string>();
+                    const completed = new Map<string, string>();
                     let calls: CodemodeToolDetails["calls"] = [];
                     const capture = (result: AgentToolResult<CodemodeToolDetails | undefined>) => {
                         calls = result.details?.calls ?? [];
-                        if (result.details) this.callArguments.set(result.details, argumentsByCall);
+                        if (result.details) this.callArguments.set(result.details, {running, completed});
                         return result;
                     };
-                    const executeTool: typeof ctx.executeTool = (name, args, options) => {
-                        // Native codemode publishes the new running row immediately before
-                        // calling executeTool. Capture by position: running ids are all "?".
-                        const call = calls.at(-1);
-                        if (call?.name === name && call.status === "running") {
-                            try {
-                                argumentsByCall.set(calls.length - 1, JSON.stringify(args) ?? call.args);
-                            } catch {
-                                // Keep Pi's preview when an input cannot be serialized.
-                            }
+                    const executeTool: typeof ctx.executeTool = async (name, args, options) => {
+                        let serialized: string | undefined;
+                        try {
+                            serialized = JSON.stringify(args);
+                        } catch {
+                            // Keep Pi's preview when an input cannot be serialized.
                         }
-                        return ctx.executeTool(name, args, options);
+                        // Pi publishes a running row immediately for known tools. Pending calls may
+                        // dispatch later, out of order or under a different spelling. Only their
+                        // resolved execution IDs identify the right rows.
+                        const call = calls.at(-1);
+                        if (serialized !== undefined && availableAtStart.has(name)
+                            && call?.name === name && call.status === "running") {
+                            running.set(calls.length - 1, serialized);
+                        }
+                        const outcome = await ctx.executeTool(name, args, options);
+                        if (serialized !== undefined) completed.set(outcome.toolCall.id, serialized);
+                        return outcome;
                     };
                     // Inherit Pi's guarded, non-enumerable tools/context getters; do not spread them.
                     const toolContext: typeof ctx = Object.create(ctx, {executeTool: {value: executeTool}});
@@ -174,7 +183,7 @@ export class CodemodeExtension {
     }
 
     private describePurpose(description: string): string {
-        // Pi 1.9 keeps discovery in its own prompt section. Adapt only its input prose.
+        // Pi owns discovery, including the codemode prompt section. Adapt only its input prose.
         return description.replace(
             "the input is the raw body of an async function (not JSON, no code fence)",
             "pass a JSON object with a concise, one-line `purpose` and JavaScript source in `code` "
@@ -205,8 +214,9 @@ export class CodemodeExtension {
             const callWidth = Number.isFinite(width) ? Math.max(1, Math.floor(width) - indent.length) : width;
             const activity = calls.flatMap((call, index) => {
                 if (mode === ToolDisplayMode.HIDDEN && call.status !== "running") return [];
+                const args = argumentsByCall?.completed.get(call.id) ?? argumentsByCall?.running.get(index) ?? call.args;
                 return this.callLines(
-                    call, argumentsByCall?.get(index) ?? call.args, theme,
+                    call, args, theme,
                     mode === ToolDisplayMode.HIDDEN ? ToolDisplayMode.TRUNCATED : mode, indicator, callWidth,
                 ).flatMap((line) => Number.isFinite(callWidth)
                     ? wrapTextWithAnsi(sanitizeTerminalLine(line), callWidth)

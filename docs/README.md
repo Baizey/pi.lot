@@ -21,6 +21,8 @@ These references ship with the package. Pilot supplies their installation-relati
 | Enforcement boundaries and known limitations | [Security](security.md) |
 | Coding conventions and verification | [Development](development.md), [native helper architecture](native-rust-migration.md) |
 
+[Long-term memory](long-term-memory.md) is a design draft for a local wiki, librarian and dreamer. It does not describe shipped functionality.
+
 [Writable-mmap research](transparent-mmap-feasibility.md), the [hardening review](sandbox-hardening-review.md), and the [background archive plan](background-archive-plan.md) distinguish historical investigations from current contracts. They are not evidence that every proposed guarantee is implemented or tested.
 
 ## Setup

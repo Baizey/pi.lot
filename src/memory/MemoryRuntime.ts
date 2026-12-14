@@ -29,6 +29,7 @@ export type DreamStatus = {
     model?: string;
     etaSeconds?: number;
     failures?: number;
+    rejected?: number;
 };
 
 export type DreamRun = {
@@ -155,7 +156,7 @@ export class MemoryRuntime {
         const started = performance.now();
         let current: DreamStatus = {phase: "Reading"};
         const report = (phase = current.phase) => {
-            current = {...current, phase, tokens: progress.tokens, failures: progress.rejected + progress.timedOut};
+            current = {...current, phase, tokens: progress.tokens, failures: progress.failed, rejected: progress.rejected};
             run.report?.(current);
         };
         // Count work from every reader without letting a later session replace the writer's phase.
@@ -230,11 +231,11 @@ class DreamProgress {
     unchanged = 0;
     oversized = 0;
     rejected = 0;
-    timedOut = 0;
+    failed = 0;
     private consecutiveTimeouts = 0;
     private repeatedSubmission?: {reason: string; count: number};
     private readonly rejections = new Map<string, number>();
-    private readonly timeouts = new Map<string, number>();
+    private readonly failureReasons = new Map<string, number>();
     private readonly costs = new WeakMap<HistorySession, number>();
     private committedTokens = 0;
     private learned = 0;
@@ -248,13 +249,13 @@ class DreamProgress {
 
     defer(issue: DreamDeferral): void {
         this[issue.kind]++;
-        this.consecutiveTimeouts = issue.kind === "timedOut" ? this.consecutiveTimeouts + 1 : 0;
-        if (issue.kind === "rejected" && issue.protocol) {
+        this.consecutiveTimeouts = issue.kind === "failed" && issue.failure === "timeout" ? this.consecutiveTimeouts + 1 : 0;
+        if (issue.kind === "failed" && issue.failure === "submission") {
             if (this.repeatedSubmission?.reason === issue.reason) this.repeatedSubmission.count++;
             else this.repeatedSubmission = {reason: issue.reason, count: 1};
         } else this.repeatedSubmission = undefined;
         if ("reason" in issue) {
-            const counts = issue.kind === "timedOut" ? this.timeouts : this.rejections;
+            const counts = issue.kind === "failed" ? this.failureReasons : this.rejections;
             counts.set(issue.reason, (counts.get(issue.reason) ?? 0) + 1);
         }
     }
@@ -304,7 +305,7 @@ class DreamProgress {
             this.unchanged && this.unchanged + " unchanged", this.excluded && this.excluded + " excluded",
             this.skipped && this.skipped + " skipped", this.oversized && this.oversized + " too large",
             this.rejected && `${this.rejected} rejected (${reasons(this.rejections)})`,
-            this.timedOut && `${this.timedOut} timed out (${reasons(this.timeouts)})`,
+            this.failed && `${this.failed} failed (${reasons(this.failureReasons)})`,
             this.remaining && this.remaining + " unfinished",
             this.tokens + " tokens" + (uncommitted ? ` (${uncommitted} on uncommitted sessions)` : "")].filter(Boolean).join(" · ");
     }

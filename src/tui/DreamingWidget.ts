@@ -11,10 +11,11 @@ export class DreamingWidget implements Component {
     }
 
     render(width: number): string[] {
-        const {phase, completed = 0, total, etaSeconds, tokens, model, failures} = this.read();
+        const {phase, completed = 0, total, etaSeconds, tokens, model, failures, rejected} = this.read();
         const label = this.theme.fg("accent", this.theme.bold("Dreaming"));
         const warning = failures ? this.theme.fg("warning", ` · ${failures} failed`) : "";
-        const activity = warning + this.theme.fg("muted", ` · ${compact(phase)}`);
+        const rejections = rejected ? this.theme.fg("muted", ` · ${rejected} rejected`) : "";
+        const activity = warning + rejections + this.theme.fg("muted", ` · ${compact(phase)}`);
         if (!total) return [truncateToWidth(label + activity, width)];
 
         const count = `${Math.min(completed + 1, total)}/${total}`;

@@ -4,8 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test, {type TestContext} from "node:test";
 import {SessionManager, type ExtensionContext} from "@earendil-works/pi-coding-agent";
-import {DreamEditor, DreamRejected} from "../src/memory/DreamEditor.js";
-import {InvalidMemorySubmission, SessionTooLarge} from "../src/memory/MemoryAgent.js";
+import {DreamEditor, DreamRejected, DreamSubmissionFailure} from "../src/memory/DreamEditor.js";
+import {InvalidMemorySubmission, MemoryAgentTimeout, SessionTooLarge} from "../src/memory/MemoryAgent.js";
 import {MemoryRuntime, type DreamRun, type DreamStatus} from "../src/memory/MemoryRuntime.js";
 import type {Change} from "../src/memory/MemoryStore.js";
 
@@ -191,18 +191,44 @@ test("a correction during inference and copied private IDs both defer the whole 
     assert.equal(inspect().pages[0].content, "B");
 });
 
+test("live counts and history distinguish vetoed edits from sessions that failed to produce a submission", async t => {
+    const {ctx, first, session, editor, local, run, updates} = fixture(t);
+    for (const saved of [first, session(), session(), session(), session()]) say(saved, "A fact");
+    const issues = [
+        new DreamRejected("private", "review unsupported"),
+        new DreamRejected("private", "edit evidence"),
+        new DreamSubmissionFailure("edit", new InvalidMemorySubmission("schema", "private")),
+        new MemoryAgentTimeout("review"),
+    ];
+    t.mock.method(editor, "propose", async () => {
+        const issue = issues.shift();
+        if (issue) throw issue;
+        return [];
+    });
+    const result = await local.dream(ctx, run);
+    const counts = updates.filter(s => s.completed !== undefined).map(s => [s.rejected, s.failures]);
+    assert.deepEqual(counts, [[0, 0], [1, 0], [2, 0], [2, 1], [2, 2]]);
+    for (const report of [result, local.history()[0]]) {
+        assert.match(report, /2 rejected \(1 review unsupported, 1 edit evidence\).*2 failed \(1 edit schema, 1 review timeout\)/);
+        assert.doesNotMatch(report, /private/);
+    }
+    assert.match(await local.dream(ctx, run), /4 sessions processed/);
+});
+
 test("repeated format failures stop spending, but rejections on their merits do not trip the guard", async t => {
     const {ctx, first, session, editor, local, run} = fixture(t);
     for (const saved of [first, ...Array.from({length: 5}, session)]) say(saved, "A fact");
     let mode = "protocol";
     t.mock.method(editor, "propose", async () => {
-        if (mode === "protocol") throw new DreamRejected("private", "edit schema", new InvalidMemorySubmission("schema", "private"));
+        if (mode === "protocol") throw new DreamSubmissionFailure("edit", new InvalidMemorySubmission("schema", "private"));
         if (mode === "review") throw new DreamRejected("private", "review unsupported");
         return [];
     });
-    await assert.rejects(local.dream(ctx, run), /Five consecutive invalid.*edit schema.*\nStopped.*5 rejected.*1 unfinished/);
+    await assert.rejects(local.dream(ctx, run), /Five consecutive invalid.*edit schema.*\nStopped.*5 failed.*1 unfinished/);
     mode = "review";
-    assert.match(await local.dream(ctx, run), /Finished.*6 rejected \(6 review unsupported\)/);
+    const review = await local.dream(ctx, run);
+    assert.match(review, /Finished.*6 rejected \(6 review unsupported\)/);
+    assert.doesNotMatch(review, /failed/);
     mode = "publish";
     assert.match(await local.dream(ctx, run), /6 sessions processed/);
     assert.doesNotMatch(local.history().join(" "), /private/);

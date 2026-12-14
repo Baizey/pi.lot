@@ -133,9 +133,9 @@ test("a later reader timeout cannot cancel the writer or sibling sessions; it re
         writes.push(number(reading.entries));
         return [];
     });
-    assert.match(await dream(), /3 sessions processed.*1 timed out \(1 read\).*44 tokens \(11 on uncommitted sessions\)/);
+    assert.match(await dream(), /3 sessions processed.*1 failed \(1 read timeout\).*44 tokens \(11 on uncommitted sessions\)/);
     assert.deepEqual(writes, [1, 3, 4]);
-    assert.match(runtime.history()[0], /1 timed out \(1 read\)/);
+    assert.match(runtime.history()[0], /1 failed \(1 read timeout\)/);
     retry = true;
     writes.length = 0;
     await dream();
@@ -153,14 +153,14 @@ test("isolated writer deadlines and validation failures have private, phase-spec
         return [];
     });
     const result = await dream();
-    assert.match(result, /1 session processed.*1 rejected \(1 review unsupported\).*2 timed out \(1 edit, 1 review\)/);
+    assert.match(result, /1 session processed.*1 rejected \(1 review unsupported\).*2 failed \(1 edit timeout, 1 review timeout\)/);
     assert.doesNotMatch(JSON.stringify([result, runtime.history()]), /private-model-text|session-\d/);
 });
 
 test("a sustained stall stops further spending rather than timing out the whole inventory", async t => {
     const {dream, editor} = fixture(t, 1);
     const read = t.mock.method(editor, "extract", async () => { throw new MemoryAgentTimeout("read"); });
-    await assert.rejects(dream(), /Three sessions timed out.*\nStopped.*3 timed out.*1 unfinished/);
+    await assert.rejects(dream(), /Three sessions timed out.*\nStopped.*3 failed \(3 read timeout\).*1 unfinished/);
     assert.equal(read.mock.callCount(), 3);
 });
 

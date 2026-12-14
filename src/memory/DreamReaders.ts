@@ -1,18 +1,18 @@
-import {DreamRejected, type DreamReading} from "./DreamEditor.js";
-import {InvalidMemorySubmission, MemoryAgentTimeout, SessionTooLarge} from "./MemoryAgent.js";
+import {DreamRejected, DreamSubmissionFailure, type DreamReading} from "./DreamEditor.js";
+import {MemoryAgentTimeout, SessionTooLarge} from "./MemoryAgent.js";
 import {HistoryUnavailable, type HistorySession} from "./MemoryHistory.js";
 import {PrivateSourceError} from "./MemoryStore.js";
 
 export type DreamDeferral =
     | {kind: "oversized" | "skipped"}
-    | {kind: "timedOut"; reason: MemoryAgentTimeout["phase"]}
-    | {kind: "rejected"; reason: DreamRejected["reason"] | "private source"; protocol?: boolean};
+    | {kind: "failed"; failure: "timeout"; reason: `${MemoryAgentTimeout["phase"]} timeout`}
+    | {kind: "failed"; failure: "submission"; reason: DreamSubmissionFailure["reason"]}
+    | {kind: "rejected"; reason: DreamRejected["reason"] | "private source"};
 
 export function dreamDeferral(error: unknown): DreamDeferral | undefined {
-    if (error instanceof MemoryAgentTimeout) return {kind: "timedOut", reason: error.phase};
-    if (error instanceof DreamRejected) {
-        return {kind: "rejected", reason: error.reason, protocol: error.cause instanceof InvalidMemorySubmission};
-    }
+    if (error instanceof MemoryAgentTimeout) return {kind: "failed", failure: "timeout", reason: `${error.phase} timeout`};
+    if (error instanceof DreamSubmissionFailure) return {kind: "failed", failure: "submission", reason: error.reason};
+    if (error instanceof DreamRejected) return {kind: "rejected", reason: error.reason};
     if (error instanceof PrivateSourceError) return {kind: "rejected", reason: "private source"};
     if (error instanceof SessionTooLarge || (error instanceof HistoryUnavailable && error.tooLarge)) return {kind: "oversized"};
     if (error instanceof HistoryUnavailable) return {kind: "skipped"};

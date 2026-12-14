@@ -24,7 +24,7 @@ Local storage does **not** mean local inference. The selected dream provider may
 | `/memory config readers [1–8]` | Set the maximum number of sessions in flight (default 4). Choose 1 for fully serial processing. |
 | `/memory status`, `/memory history` | Show settings and the latest result, or up to 100 run summaries. Neither scans history. |
 
-Omit a setting's value to pick it from a list. Enter saves the selection; Escape leaves it unchanged. Changing a setting stops the current dream. The run result counts committed changes and shows recent affected titles. Oversized, rejected, timed-out and skipped sessions are not marked learned. They are eligible on the next manual run.
+Omit a setting's value to pick it from a list. Enter saves the selection; Escape leaves it unchanged. Changing a setting stops the current dream. The run result counts committed changes and shows recent affected titles. Oversized, rejected, failed and skipped sessions are not marked learned. They are eligible on the next manual run.
 
 ## Worker and librarian
 
@@ -56,7 +56,7 @@ The host checks citations against fetched pages. The librarian and dreamer canno
 
 - Each dream response may take up to ten minutes, but two minutes without streamed text, reasoning or tool-call progress time it out. Each navigation turn gets its own timer. Librarian lookups still have a two-minute overall deadline.
 - To limit spending during a persistent problem, the run stops after three consecutive session timeouts or five consecutive sessions with the same model output error in the same phase. Review vetoes do not count as output errors. No session is automatically retried within the run.
-- The progress row shows a failure count. `/memory history` breaks down failures by phase (read, edit, review) and reason, without storing model responses. For example, `edit turn limit` means the model attempted another tool call instead of submitting; `review unsupported` means the reviewer rejected a claim for lack of support.
+- The progress row and `/memory history` count **rejected** and **failed** separately. A reviewer veto or a proposal blocked by evidence, wiki or privacy checks is rejected, not failed. A timeout or unusable model response counts as failed. History includes phase and reason (e.g. `review unsupported` versus `edit timeout`) without storing model responses.
 - **Unfinished** includes speculative work that never reached publication. Reported tokens on uncommitted sessions are part of the total, not an additional charge. A provider may not report usage for a stalled response. If the provider struggles with parallel requests, try `/memory config readers 1` before resuming.
 
 ## Pages and links

@@ -40,7 +40,7 @@ import {RoleCommand} from "./roles/RoleCommand.js";
 import {RoleLibrary} from "./roles/RoleStore.js";
 import {roleManageTool, roleReadTool} from "./roles/RoleTools.js";
 import {PilotHumanWaits} from "./herdr/PilotHumanWaits.js";
-import {DreamingCommand} from "./commands/DreamingCommand.js";
+import {MemoryCommand} from "./commands/MemoryCommand.js";
 import {MemoryRuntime} from "./memory/MemoryRuntime.js";
 import {memoryTool} from "./memory/Librarian.js";
 
@@ -70,7 +70,7 @@ export class PilotExtension {
     private readonly thinkingLevelUiRuntime: ThinkingLevelUiRuntime;
     private readonly builtinTools: readonly (BashTool | WebSearchTool | ReadTool | EditTool | WriteTool)[];
     private readonly archiveTools: ArchiveTools;
-    private readonly dreaming: DreamingCommand;
+    private readonly memoryCommand: MemoryCommand;
     private readonly lookup: ReturnType<typeof memoryTool>;
     private readonly roles = new RoleLibrary();
     private readonly roleLookup = roleReadTool(this.roles, this.displayRows);
@@ -136,7 +136,7 @@ export class PilotExtension {
             appendUsage: (record) => this.pi.appendUsage(record),
         });
         this.subagentUiRuntime = new SubagentUiRuntime();
-        this.dreaming = new DreamingCommand(pi, memory, this.subagentRuntime);
+        this.memoryCommand = new MemoryCommand(pi, memory, this.subagentRuntime);
     }
 
     register(): void {
@@ -158,7 +158,7 @@ export class PilotExtension {
         new SandboxingCommand(this.pi, runtimeProvider).register();
         this.serverCommand.register();
         this.pi.registerTool(this.lookup);
-        this.dreaming.register();
+        this.memoryCommand.register();
         this.archiveTools.register();
         new CodemodeExtension(this.pi, this.displayRows).register();
         this.mcpExtension.register();
@@ -270,7 +270,7 @@ export class PilotExtension {
     private async stopOwnedExtensions(): Promise<void> {
         let firstError: unknown;
         try {
-            await this.dreaming.stopSession();
+            await this.memoryCommand.stopSession();
         } catch (error) {
             firstError = error;
         }

@@ -6,7 +6,7 @@ One local wiki serves all projects and pi.lot processes sharing a home directory
 
 ## First use
 
-Open `/dreaming` in the terminal. **Run starts immediately and processes all pending main sessions across projects.** There is no second confirmation. The first run can take substantial time and tokens. The editor stays usable while it runs. Choose **Cancel** or use `/dreaming cancel` to stop; completed sessions stay committed. Run again to resume, or to process later conversations.
+Open `/memory` in the terminal and choose **Dream**, or use `/memory dream`. **Dreaming starts immediately and processes all pending main sessions across projects.** There is no second confirmation. The first run can take substantial time and tokens. The editor stays usable while it runs. Choose **Cancel** or use `/memory cancel` to stop; completed sessions stay committed. Run again to resume, or to process later conversations.
 
 Local storage does **not** mean local inference. The selected dream provider may receive private session dialogue, project paths, source identifiers, wiki material and lookup questions. The caller's model provider can receive the worker's question and wiki content on lookup. Both operations may incur charges. Choose providers accordingly; do not assume automatic secret redaction.
 
@@ -14,15 +14,17 @@ Local storage does **not** mean local inference. The selected dream provider may
 
 | Command | Effect |
 | --- | --- |
-| `/dreaming` | Open the searchable terminal menu, or report status outside the terminal. |
-| `/dreaming run` | Run in the background. One row above the editor shows scan progress, then a session progress bar and phase. After five sessions it estimates time remaining from the average so far. |
-| `/dreaming cancel` | Stop the current run in this terminal. Switching sessions or closing Pi also stops it. |
-| `/dreaming model [auto\|provider/model]` | Default: `auto`. Resolve the maximum-skill subagent choice once per run. A pinned model must be available; there is no silent fallback. |
-| `/dreaming level [low\|medium\|high]` | Set reasoning level (default medium). |
-| `/dreaming budget [2–32]` | Limit model responses **per session**, including navigation, extraction and review (default 8). Not a token or spending limit. |
-| `/dreaming status`, `/dreaming history` | Show settings and the latest result, or up to 100 run summaries. Neither scans history. |
+| `/memory` | Open the searchable menu: Dream (or Cancel), Config, Status, History. Outside the terminal, show status. |
+| `/memory dream` | Run in the background. One row above the editor shows scan progress, then a session progress bar and phase. After five sessions it estimates time remaining from the average so far. |
+| `/memory cancel` | Stop the current run in this terminal. Switching sessions or closing Pi also stops it. |
+| `/memory config` | Choose Model, Reasoning level, Budget or Readers. |
+| `/memory config model [auto\|provider/model]` | Default: `auto`. Resolve the maximum-skill subagent choice once per run. A pinned model must be available; there is no silent fallback. |
+| `/memory config level [low\|medium\|high]` | Set reasoning level (default medium). |
+| `/memory config budget [2–32]` | Limit model responses **per session**, including navigation, extraction and review (default 8). Not a token or spending limit. |
+| `/memory config readers [1–8]` | Set the maximum number of sessions in flight (default 4). Choose 1 for fully serial processing. |
+| `/memory status`, `/memory history` | Show settings and the latest result, or up to 100 run summaries. Neither scans history. |
 
-Omit a setting's value to pick it from a list. Enter saves the selection; Escape leaves it unchanged. The run result counts committed changes and shows recent affected titles. Oversized, rejected and skipped sessions are not marked learned.
+Omit a setting's value to pick it from a list. Enter saves the selection; Escape leaves it unchanged. Changing a setting stops the current dream. The run result counts committed changes and shows recent affected titles. Oversized, rejected and skipped sessions are not marked learned.
 
 ## Worker and librarian
 
@@ -45,10 +47,10 @@ The host checks citations against fetched pages. The librarian and dreamer canno
 ## What one dream does
 
 1. **Inventory.** Inspect Pi's local session collections and custom directories known from manual runs. Include historical, new and resumed main sessions, including legacy ones. Exclude subagents and policy reviewers. Unknown directories, remote archives and ephemeral conversations are not inputs. Fix the list for this run and work oldest first.
-2. **Read.** Take one whole session at a time. Include user and assistant text, branch ancestry and prior processed dialogue for context. Exclude reasoning, tool calls/results, attachments and summaries. Only new or changed evidence supports new claims. Complete legacy slice checkpoints still count; partial coverage replays the whole entry. A changed conversation waits for a new inventory; the run's own usage entries do not invalidate it.
-3. **Learn.** Retain useful facts, uncommon details, decisions, rejected alternatives and rationale. Distinguish current guidance from history, user corrections from assistant inference, and project-specific conclusions from general ones. Search and fetch related pages before updating or merging. Repeated recall is not corroboration.
-4. **Review.** The default budget allows one full-dialogue extraction, up to six editing responses and an independent check against the whole dialogue and affected pages. Three turns combine extraction and editing; two omit independent review. The host always validates evidence references, page limits and links. Oversized sessions wait intact for another run; there is no arbitrary dialogue splitting or overall run timer. Each model phase has a two-minute deadline.
-5. **Publish.** One writer at a time. Commit each completed session's wiki changes, private evidence and checkpoints together, including checkpoints when nothing new is worth keeping. Readers can continue using published snapshots. A rejected proposal or unreadable session does not block unrelated work. Cancellation or provider failure stops the run, preserving earlier commits for the next manual run.
+2. **Read.** Independent readers extract notes in parallel, each from one whole session without wiki access. The window includes the session being written, so a slow session cannot create an unbounded queue. A fork waits for an earlier pending parent to finish. Include user and assistant text, branch ancestry and prior processed dialogue for context. Exclude reasoning, tool calls/results, attachments and summaries. Only new or changed evidence supports new claims. Complete legacy slice checkpoints still count; partial coverage replays the whole entry. A changed conversation waits for a new inventory; the run's own usage entries do not invalidate it.
+3. **Learn.** One writer processes notes in chronological order, opening the latest published wiki for each session. Retain useful facts, uncommon details, decisions, rejected alternatives and rationale. Distinguish current guidance from history, user corrections from assistant inference, and project-specific conclusions from general ones. Search and fetch related pages before updating or merging. Repeated recall is not corroboration.
+4. **Review.** The default budget allows one full-dialogue extraction, up to six editing responses and an independent check against the whole dialogue and affected pages. With a budget of two or three turns the writer combines extraction and editing, so only file reads overlap. Two turns also omit independent review. The host always validates evidence references, page limits and links. Oversized sessions wait intact for another run; there is no arbitrary dialogue splitting or overall run timer. Each model phase has a two-minute deadline.
+5. **Publish.** One writer at a time. Commit each completed session's wiki changes, private evidence and checkpoints together, including checkpoints when nothing new is worth keeping. Readers can continue using published snapshots. A rejected proposal or unreadable session does not block unrelated work. Cancellation or provider failure stops all readers and the writer, preserving earlier commits for the next manual run. Uncommitted work must be read again; provider usage still counts.
 
 ## Pages and links
 

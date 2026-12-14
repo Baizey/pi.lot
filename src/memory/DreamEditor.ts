@@ -37,17 +37,55 @@ const instructions = [
     "Omit speculation, routine task logs, secrets and raw transcripts. Never put source metadata, session IDs or session links in the wiki.",
 ].join("\n");
 
+export type DreamReading = {
+    entries: Evidence[];
+    /** Absent for combined reading/editing; an empty list means no edits. */
+    observations?: Static<typeof extraction>["observations"];
+};
+
 export class DreamRejected extends Error {}
 
 /** A session is interpreted as a whole before consulting the wiki. Only the host can publish changes. */
 export class DreamEditor {
     constructor(private readonly run = runMemoryAgent) {}
 
+    async extract(
+        ctx: ExtensionContext,
+        settings: MemorySettings,
+        entries: Evidence[],
+        signal: AbortSignal,
+        onUsage: (record: UsageRecord) => void,
+    ): Promise<DreamReading> {
+        signal.throwIfAborted();
+        if (!entries.some(entry => !entry.processed)) return {entries, observations: []};
+        // Leave room to fetch a page and submit. Small budgets combine reading and editing.
+        if (settings.maxTurns < 4) return {entries};
+        const observations = await this.round({
+            ...agentOptions(ctx, settings, signal, onUsage), maxTurns: 1, tools: [],
+            system: instructions + "\nRead the complete chronological dialogue through the last correction before extracting. "
+                + "Write compact candidate notes, including corrections and their reasons. Cite new supporting indices in evidence; "
+                + "list other indices needed to interpret or challenge the note (including processed context) in context.",
+            prompt: JSON.stringify({evidence: dialogue(entries)}),
+            submit: {
+                description: "Return observations, or an empty array if nothing new is worth retaining.",
+                parameters: extraction,
+                accept: (result: Static<typeof extraction>) => result.observations,
+            },
+        });
+        for (const observation of observations) {
+            for (const index of observation.evidence) requireFresh(entries, index);
+            for (const index of observation.context ?? []) {
+                if (!entries[index]) throw new DreamRejected("Unknown dream context index.");
+            }
+        }
+        return {entries, observations};
+    }
+
     async propose(
         ctx: ExtensionContext,
         settings: MemorySettings,
         snapshot: Snapshot,
-        entries: Evidence[],
+        {entries, observations}: DreamReading,
         lookups: Lookup[],
         signal: AbortSignal,
         onUsage: (record: UsageRecord) => void,
@@ -55,37 +93,9 @@ export class DreamEditor {
         sourcesFor?: (id: string) => Source[],
     ): Promise<Change[]> {
         signal.throwIfAborted();
-        if (!entries.some(entry => !entry.processed)) return [];
-        const model = ctx.modelRegistry.getAvailable().find(m => settings.model === m.provider + "/" + m.id);
-        if (!model) throw new Error("Dream model unavailable. Choose a model with /dreaming.");
-        const common = {model, registry: ctx.modelRegistry, thinkingLevel: settings.thinking, signal, onUsage};
-        const evidence = entries.map(({source, text, processed}, index) => ({index, entry: source.entryId, processed, text}));
-        // Always leave room to fetch a page and submit. Small budgets combine reading and editing.
-        const extract = settings.maxTurns >= 4;
+        if (observations?.length === 0) return [];
+        const common = agentOptions(ctx, settings, signal, onUsage);
         const review = settings.maxTurns >= 3;
-        let observations: Static<typeof extraction>["observations"] | undefined;
-        if (extract) {
-            report?.("Reading dialogue");
-            observations = await this.round({
-                ...common, maxTurns: 1, tools: [],
-                system: instructions + "\nRead the complete chronological dialogue through the last correction before extracting. "
-                    + "Write compact candidate notes, including corrections and their reasons. Cite new supporting indices in evidence; "
-                    + "list other indices needed to interpret or challenge the note (including processed context) in context.",
-                prompt: JSON.stringify({evidence}),
-                submit: {
-                    description: "Return observations, or an empty array if nothing new is worth retaining.",
-                    parameters: extraction,
-                    accept: (result: Static<typeof extraction>) => result.observations,
-                },
-            });
-            if (!observations.length) return [];
-            for (const observation of observations) {
-                for (const index of observation.evidence) requireFresh(entries, index);
-                for (const index of observation.context ?? []) {
-                    if (!entries[index]) throw new DreamRejected("Unknown dream context index.");
-                }
-            }
-        }
 
         report?.("Editing wiki");
         const fetched = new Map<string, Page>();
@@ -95,7 +105,7 @@ export class DreamEditor {
             return provenance.get(id)!;
         };
         const edits = await this.round({
-            ...common, maxTurns: settings.maxTurns - Number(extract) - Number(review),
+            ...common, maxTurns: settings.maxTurns - Number(observations !== undefined) - Number(review),
             system: instructions + "\nIntegrate only useful new information. Search for related topics, fetch before changing or deleting, "
                 + "and keep prior facts not superseded. Use original for an existing title, omit it for a new page. Supply full replacement text. "
                 + "Cite supporting evidence indices per put, never context indices. Optional merge lists other fetched titles whose knowledge this put fully absorbs; they will be deleted. "
@@ -103,7 +113,7 @@ export class DreamEditor {
                 + "and [[Exact title]] links. The landing page is a small navigation map, not a place for new claims.",
             tools: navigationTools(snapshot, page => fetched.set(page.title, page), sourcesFor && readSources),
             prompt: JSON.stringify({
-                ...(observations ? {observations} : {evidence}),
+                ...(observations ? {observations} : {evidence: dialogue(entries)}),
                 landing: snapshot.landing, lookupHints: lookupHints(lookups, snapshot),
             }),
             submit: {
@@ -131,7 +141,7 @@ export class DreamEditor {
             system: instructions + "\nIndependently verify each change against its citations, the entire conversation through the last correction, and prior pages. "
                 + "Reject unsupported claims, ignored user corrections, stale guidance, disclosure or destructive loss of knowledge.",
             prompt: JSON.stringify({
-                evidence, edits, priorLanding: snapshot.landing,
+                evidence: dialogue(entries), edits, priorLanding: snapshot.landing,
                 priorPages: before.map(({title, content}) => ({title, content})),
             }),
             submit: {
@@ -194,6 +204,16 @@ export class DreamEditor {
         if (!changes.some(change => change.kind === "put")) throw new DreamRejected("No grounded page changes.");
         return changes;
     }
+}
+
+function agentOptions(ctx: ExtensionContext, settings: MemorySettings, signal: AbortSignal, onUsage: (record: UsageRecord) => void) {
+    const model = ctx.modelRegistry.getAvailable().find(m => settings.model === m.provider + "/" + m.id);
+    if (!model) throw new Error("Dream model unavailable. Choose a model with /memory config model.");
+    return {model, registry: ctx.modelRegistry, thinkingLevel: settings.thinking, signal, onUsage};
+}
+
+function dialogue(entries: Evidence[]) {
+    return entries.map(({source, text, processed}, index) => ({index, entry: source.entryId, processed, text}));
 }
 
 function requireFresh(entries: Evidence[], index: number): Source {

@@ -1,6 +1,6 @@
 import {isDeepStrictEqual} from "node:util";
 import type {ExtensionAPI, ExtensionCommandContext} from "@earendil-works/pi-coding-agent";
-import type {DreamStatus, MemoryRuntime, MemorySettings} from "../memory/MemoryRuntime.js";
+import {MAX_DREAM_READERS, type DreamStatus, type MemoryRuntime, type MemorySettings} from "../memory/MemoryRuntime.js";
 import {AUTO_SUBAGENT_MODEL} from "../subagents/SubagentDefaults.js";
 import {SubagentReasoningSkill} from "../subagents/SubagentReasoning.js";
 import type {SubagentRuntime} from "../subagents/SubagentRuntime.js";
@@ -8,12 +8,15 @@ import {DreamingWidget} from "../tui/DreamingWidget.js";
 import {chooseFromCatalog} from "../tui/SettingsChoice.js";
 
 const WIDGET = "pi.lot-dreaming";
-const ACTIONS = ["status", "history", "model", "level", "budget", "run", "cancel"];
+const ACTIONS = ["dream", "cancel", "config", "status", "history"];
+const CONFIG = ["model", "level", "budget", "readers"];
 const LEVELS: MemorySettings["thinking"][] = ["low", "medium", "high"];
 const BUDGETS = Array.from({length: 31}, (_, index) => String(index + 2));
-const USAGE = "Usage: /dreaming [status|history|model [auto|provider/model]|level [low|medium|high]|budget [2–32]|run|cancel]";
+const READERS = Array.from({length: MAX_DREAM_READERS}, (_, index) => String(index + 1));
+const USAGE = "Usage: /memory [dream|cancel|config|status|history]\n"
+    + `       /memory config [model [auto|provider/model]|level [low|medium|high]|budget [2–32]|readers [1–${MAX_DREAM_READERS}]]`;
 
-export class DreamingCommand {
+export class MemoryCommand {
     private registered = false;
     private active?: {cancel: () => void; done: Promise<void>; closing: boolean};
 
@@ -24,9 +27,9 @@ export class DreamingCommand {
     ) {}
 
     register(): void {
-        if (this.registered) throw new Error("Dreaming command is already registered");
+        if (this.registered) throw new Error("Memory command is already registered");
         this.registered = true;
-        this.pi.registerCommand("dreaming", {
+        this.pi.registerCommand("memory", {
             description: "Configure dreaming or update memory from all pending main sessions",
             getArgumentCompletions: (prefix) => this.completions(prefix),
             handler: async (args, ctx) => {
@@ -49,36 +52,47 @@ export class DreamingCommand {
     private async handle(ctx: ExtensionCommandContext, input: string): Promise<void> {
         const settings = this.runtime.settings();
         const terminal = ctx.hasUI && ctx.mode === "tui";
-        const choice = input || (terminal ? await this.menu(ctx, settings) : "status");
+        const choice = input || (terminal ? await this.menu(ctx) : "status");
         if (!choice) return;
         if (choice === "status") {
             const {memory, last} = this.runtime.overview();
             ctx.ui.notify(plain(`${memory}\n${describe(settings)}\n${last}`), "info");
         } else if (choice === "history") {
             ctx.ui.notify(plain(this.runtime.history().join("\n")) || "No dreams yet.", "info");
-        } else if (choice === "run") {
-            if (!terminal) throw new Error("Run /dreaming run in an interactive terminal.");
+        } else if (choice === "dream") {
+            if (!terminal) throw new Error("Run /memory dream in an interactive terminal.");
             this.start(ctx, settings);
         } else if (choice === "cancel") {
             if (this.active) this.active.cancel();
             else ctx.ui.notify("No dream is running.", "info");
-        } else {
+        } else if (/^config(?:\s|$)/.test(choice)) {
             if (!ctx.hasUI) throw new Error("Changing dream settings requires an interactive dialog.");
-            const [action] = choice.split(/\s/, 1);
-            await this.configure(ctx, settings, action, choice.slice(action.length).trim());
+            const config = choice.slice("config".length).trim() || await this.configMenu(ctx, settings);
+            if (!config) return;
+            const [action] = config.split(/\s/, 1);
+            await this.configure(ctx, settings, action, config.slice(action.length).trim());
+        } else {
+            throw new Error(USAGE);
         }
     }
 
-    private menu(ctx: ExtensionCommandContext, settings: MemorySettings) {
+    private menu(ctx: ExtensionCommandContext) {
         const {memory, last} = this.runtime.overview();
-        return chooseFromCatalog(ctx, `Dreaming · ${plain(memory)}`, [
+        return chooseFromCatalog(ctx, plain(memory), [
+            this.active ? {value: "cancel", label: "Cancel", description: "Keep completed sessions"}
+                : {value: "dream", label: "Dream", description: "Process all pending main sessions across projects"},
+            {value: "config", label: "Config", description: "Adjust settings"},
+            {value: "status", label: "Status", description: plain(last)},
+            {value: "history", label: "History", description: "Recent dream summaries"},
+        ]);
+    }
+
+    private configMenu(ctx: ExtensionCommandContext, settings: MemorySettings) {
+        return chooseFromCatalog(ctx, "Memory · Config", [
             {value: "model", label: "Model", description: plain(settings.model)},
             {value: "level", label: "Reasoning level", description: settings.thinking},
             {value: "budget", label: "Budget", description: `${settings.maxTurns} turns per session`},
-            this.active ? {value: "cancel", label: "Cancel", description: "Keep completed sessions"}
-                : {value: "run", label: "Run", description: "Process all pending main sessions across projects"},
-            {value: "history", label: "History", description: "Recent dream summaries"},
-            {value: "status", label: "Status", description: plain(last)},
+            {value: "readers", label: "Readers", description: `${settings.readers} in parallel`},
         ]);
     }
 
@@ -103,6 +117,11 @@ export class DreamingCommand {
             if (!budget) return;
             if (!BUDGETS.includes(budget)) throw new Error("Choose 2–32 turns per session.");
             next.maxTurns = Number(budget);
+        } else if (action === "readers") {
+            const readers = value || await chooseFromCatalog(ctx, "Parallel readers", READERS, String(settings.readers));
+            if (!readers) return;
+            if (!READERS.includes(readers)) throw new Error(`Choose 1–${MAX_DREAM_READERS} readers.`);
+            next.readers = Number(readers);
         } else {
             throw new Error(USAGE);
         }
@@ -162,7 +181,7 @@ export class DreamingCommand {
     }
 
     private requireAvailable(model: string): string {
-        if (!this.models().includes(model)) throw new Error("Choose an available model with /dreaming model.");
+        if (!this.models().includes(model)) throw new Error("Choose an available model with /memory config model.");
         return model;
     }
 
@@ -171,16 +190,24 @@ export class DreamingCommand {
     }
 
     private completions(prefix: string) {
-        const [action] = prefix.split(/\s/, 1);
-        const values = action === prefix ? ACTIONS : action === "model" ? [AUTO_SUBAGENT_MODEL, ...this.models()]
-            : action === "level" ? LEVELS : action === "budget" ? BUDGETS : [];
-        const start = action === prefix ? "" : `${action} `;
-        return values.filter((label) => (start + label).startsWith(prefix)).map((label) => ({label, value: start + label}));
+        const [action, setting] = prefix.split(/\s+/, 2);
+        if (setting === undefined) return matches(ACTIONS, prefix);
+        if (action !== "config") return [];
+        const rest = prefix.slice(action.length).trimStart();
+        if (rest === setting) return matches(CONFIG, rest, "config ");
+        const values = setting === "model" ? [AUTO_SUBAGENT_MODEL, ...this.models()]
+            : setting === "level" ? LEVELS : setting === "budget" ? BUDGETS : setting === "readers" ? READERS : [];
+        return matches(values, rest.slice(setting.length).trimStart(), `config ${setting} `);
     }
 }
 
+function matches(values: string[], prefix: string, start = "") {
+    return values.filter((label) => label.startsWith(prefix)).map((label) => ({label, value: start + label}));
+}
+
 function describe(settings: MemorySettings): string {
-    return `${settings.model} · ${settings.thinking} reasoning · ${settings.maxTurns} turns per session`;
+    return `${settings.model} · ${settings.thinking} reasoning · ${settings.maxTurns} turns per session`
+        + ` · ${settings.readers} ${settings.readers === 1 ? "reader" : "readers"}`;
 }
 
 function plain(text: string): string {

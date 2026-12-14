@@ -50,7 +50,7 @@ Bare commands open their settings only in terminal TUI mode; outside TUI they re
 | `/role` | Select a saved working role for the current conversation, or `none` to clear it. Fresh conversations start with no role. |
 | `/persona` | Select a saved communication style for this conversation. `off` clears it; `save` saves the selection as this device’s default; `reset` reapplies that default. |
 | `/sandboxing` | Session network inspection. Writable mapping defaults are configured separately via `/policy-defaults <mode> fs_mmap_paths`. |
-| `/dreaming` | Configure the dreamer, review history or process all pending main sessions. Run starts immediately. |
+| `/memory` | Start a background run with `/memory dream`, adjust settings in `/memory config`, or check status and history. |
 | `/server` | Connection, upload, configuration-sync and recovery actions. Opening the terminal menu sends nothing. **Check connection**, or bare `/server` outside TUI, reports the server URL and status without displaying the API key. |
 
 Policy, subagent, display and persona pickers also provide explicit **Save defaults** and **Reload saved defaults** actions. Saving is not automatic. `/server status` is not a text command; select **Check connection** from the menu.

@@ -28,9 +28,13 @@ const fetchPage = {type: "toolCall", id: "fetch", name: "memory_fetch", argument
 
 test("corrects a fetched page with fresh evidence and independently reviews even dialogue omitted by extraction", async () => {
     const f = await fixture([candidates, fetchPage, edit, {accept: true}]);
+    const {reading, write} = await f.extract(8);
+    assert.deepEqual(reading, {entries, ...candidates});
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.usage.length, 1);
     const lookup: Lookup = {sessionId: entries[0].source.sessionId, callId: "private-call", purpose: "shutdown latency?",
         time: 1, fetched: [{id: page.id, revision: 1}], cited: [], outcome: "partial"};
-    const changes = await f.propose(8, entries, snapshot, [lookup, lookup,
+    const changes = await write(snapshot, [lookup, lookup,
         {...lookup, outcome: "answered", purpose: "popular", cited: lookup.fetched}]);
     assert.deepEqual(changes, [{kind: "put", id: page.id, title: page.title, content: put.content, sources: [prior, entries[3].source]}]);
     assert.equal(f.usage.length, 4);
@@ -57,7 +61,8 @@ test("merges retain all distinct inherited SQL sources, not just the visible sou
     const old = Array.from({length: 70}, (_, index) => ({...prior, entryId: `source-${index}`}));
     const f = await fixture([candidates, {...fetchPage, arguments: {titles: [page.title, other.title]}},
         {edits: [{...put, merge: [other.title]}]}, {accept: true}]);
-    const changes = await f.propose(8, entries, {...snapshot, pages: [page, other]}, [],
+    const {write} = await f.extract(8);
+    const changes = await write({...snapshot, pages: [page, other]}, [],
         id => id === page.id ? old : [old[0], prior]);
     assert.deepEqual(changes, [
         {kind: "delete", id: other.id},
@@ -87,9 +92,23 @@ test("unread, ungrounded, stale, unrelated, broken and review-rejected proposals
         candidates, fetchPage, edit, {accept: false},
         fetchPage, {edits: [{...put, evidence: [0]}]},
     ]);
-    for (let i = 0; i < 8; i++) await assert.rejects(f.propose(8), DreamRejected);
+    for (let i = 0; i < 2; i++) await assert.rejects(f.extract(8), DreamRejected);
+    for (let i = 0; i < 6; i++) await assert.rejects(f.propose(8), DreamRejected);
     await assert.rejects(f.propose(2), DreamRejected);
     assert.equal(f.requests.length, 22);
+});
+
+test("small budgets defer all model work to the writer, which respects cancellation after reading", async () => {
+    const f = await fixture([candidates]);
+    for (const budget of [2, 3]) {
+        assert.deepEqual((await f.extract(budget)).reading, {entries});
+    }
+    assert.equal(f.requests.length, 0);
+    const controller = new AbortController();
+    const {write} = await f.extract(8, entries, controller.signal);
+    controller.abort();
+    await assert.rejects(write(), {name: "AbortError"});
+    assert.equal(f.requests.length, 1);
 });
 
 test("turn budgets include navigation, extraction and review and reset for every session", async () => {
@@ -107,9 +126,10 @@ test("turn budgets include navigation, extraction and review and reset for every
 test("a complete oversized dialogue is deferred before dispatch, and navigation can also exhaust the window", async () => {
     const pages = Array.from({length: 8}, (_, index) => ({...page, title: `Topic ${index}`, id: `${index}`, content: "x".repeat(2000)}));
     const f = await fixture([{...fetchPage, arguments: {titles: pages.map(item => item.title)}}], 4096);
-    await assert.rejects(f.propose(8, [{...entries[0], text: "old ".repeat(9000)}, ...entries.slice(1)]), SessionTooLarge);
+    await assert.rejects(f.extract(8, [{...entries[0], text: "old ".repeat(9000)}, ...entries.slice(1)]), SessionTooLarge);
     assert.equal(f.requests.length, 0);
-    await assert.rejects(f.propose(2, entries, {...snapshot, landing: "", pages}), SessionTooLarge);
+    const {write} = await f.extract(2);
+    await assert.rejects(write({...snapshot, landing: "", pages}), SessionTooLarge);
     assert.equal(f.requests.length, 1);
     assert.equal(f.usage.length, 1);
 });
@@ -165,10 +185,14 @@ async function fixture(script: object[], contextWindow = 32_768) {
     };
     const editor = new DreamEditor();
     const ctx = {modelRegistry: registry} as ExtensionContext;
-    const propose = (maxTurns: number, dialogue = entries, wiki: Snapshot = snapshot, hints: Lookup[] = [],
-        sourcesFor: (id: string) => Source[] = () => [prior]) => editor.propose(
-        ctx, {model: "offline/dream", thinking: "medium", maxTurns}, wiki, dialogue, hints,
-        new AbortController().signal, record => usage.push(record), phase => progress.push(phase), sourcesFor,
-    );
-    return {propose, requests, usage, progress};
+    const onUsage = (record: UsageRecord) => usage.push(record);
+    const extract = async (maxTurns: number, dialogue = entries, signal = new AbortController().signal) => {
+        const settings = {model: "offline/dream", thinking: "medium", maxTurns, readers: 4} as const;
+        const reading = await editor.extract(ctx, settings, dialogue, signal, onUsage);
+        const write = (wiki: Snapshot = snapshot, hints: Lookup[] = [], sourcesFor: (id: string) => Source[] = () => [prior]) =>
+            editor.propose(ctx, settings, wiki, reading, hints, signal, onUsage, phase => progress.push(phase), sourcesFor);
+        return {reading, write};
+    };
+    const propose = async (maxTurns: number, dialogue = entries) => (await extract(maxTurns, dialogue)).write();
+    return {extract, propose, requests, usage, progress};
 }

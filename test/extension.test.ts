@@ -159,8 +159,8 @@ test("the production extension installs built-in overrides immediately but defer
 
     assert.deepEqual(harness.registeredToolNames, expectedToolNames);
     assert.ok(harness.registeredCommandNames.includes("server"));
-    assert.equal(harness.registeredCommandNames.includes("memory"), false);
-    assert.ok(harness.registeredCommandNames.includes("dreaming"));
+    assert.ok(harness.registeredCommandNames.includes("memory"));
+    assert.equal(harness.registeredCommandNames.includes("dreaming"), false);
     assert.ok(harness.registeredCommandNames.includes("display"));
     assert.ok(harness.registeredCommandNames.includes("sandboxing"));
     assert.ok(harness.registeredCommandNames.includes("persona"));

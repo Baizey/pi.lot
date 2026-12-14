@@ -24,6 +24,7 @@ function fixture(t: TestContext) {
     const first = session();
     const ctx = {sessionManager: first, modelRegistry: {getAvailable: () => [{provider: "fake", id: "dream"}]}} as unknown as ExtensionContext;
     const editor = new DreamEditor();
+    t.mock.method(editor, "extract", async (...[, , entries]: Parameters<DreamEditor["extract"]>) => ({entries}));
     const local = new MemoryRuntime(directory, undefined, editor);
     const updates: DreamStatus[] = [];
     const run: DreamRun = {settings: local.settings(), model: "fake/dream", report: (status) => updates.push(status)};
@@ -40,12 +41,18 @@ function say(session: SessionManager, content: string) {
 
 test("legacy switch is retired, settings retain pins and an unselected model becomes auto", async t => {
     const {directory, ctx, local, run} = fixture(t);
-    assert.deepEqual(run.settings, {model: "auto", thinking: "medium", maxTurns: 8});
+    assert.deepEqual(run.settings, {model: "auto", thinking: "medium", maxTurns: 8, readers: 4});
     local.save({...run.settings, thinking: "high"});
     const file = path.join(directory, "settings.json");
+    writeFileSync(file, JSON.stringify({model: "auto", thinking: "medium", maxTurns: 8}));
+    assert.deepEqual(local.settings(), run.settings);
+    for (const readers of [0, -1, 1.5, 9]) assert.throws(() => local.save({...run.settings, readers}), /Invalid/);
+    local.save({...run.settings, readers: 1});
+    assert.equal(local.settings().readers, 1);
+    await assert.rejects(local.dream(ctx, run), /settings changed/);
     for (const model of ["", "provider/custom"]) {
         writeFileSync(file, JSON.stringify({enabled: false, model, thinking: "high", maxTurns: 32}));
-        assert.deepEqual(local.settings(), {model: model || "auto", thinking: "high", maxTurns: 32});
+        assert.deepEqual(local.settings(), {model: model || "auto", thinking: "high", maxTurns: 32, readers: 4});
     }
     await assert.rejects(local.dream(ctx, run), /settings changed/);
     await assert.rejects(local.dream(ctx, {...run, settings: local.settings()}), /not resolved/);
@@ -58,7 +65,7 @@ test("one run covers every main session intact, pins the model and keeps provena
     for (let i = 0; i < 145; i++) say(other, "message " + i);
     const seen: string[] = [];
     const edit = t.mock.method(editor, "propose", async (...args: Parameters<DreamEditor["propose"]>): Promise<Change[]> => {
-        const [, settings, , entries, , , onUsage] = args;
+        const [, settings, , {entries}, , , onUsage] = args;
         assert.equal(settings.model, "fake/dream");
         assert.equal(settings.maxTurns, 8);
         assert.equal(new Set(entries.map(e => e.source.sessionId)).size, 1);
@@ -130,12 +137,27 @@ test("resumed evidence keeps its prior conversation and receives only its own lo
     say(first, "Actually that decision changed");
     await local.dream(ctx, run);
     assert.equal(edit.mock.callCount(), 2);
-    const [, , , entries, hints] = edit.mock.calls[1].arguments;
-    assert.ok(entries && hints);
+    const [, , , reading, hints] = edit.mock.calls[1].arguments;
+    assert.ok(reading && hints);
+    const {entries} = reading;
     assert.deepEqual(entries.map(entry => entry.processed), [true, false]);
     assert.match(entries[0].text, /Old decision/);
     assert.match(entries[1].text, /decision changed/);
     assert.deepEqual(hints.map(hint => hint.sessionId), [first.getSessionId()]);
+});
+
+test("a fork waits for its pending parent's checkpoint before extraction", async t => {
+    const {ctx, first, editor, local, run} = fixture(t);
+    say(first, "First decision");
+    const fork = SessionManager.forkFrom(first.getSessionFile()!, first.getCwd(), first.getSessionDir(), {id: "zzz-fork"});
+    say(fork, "Follow-up");
+    const proposals: boolean[][] = [];
+    t.mock.method(editor, "propose", async (...[, , , reading]: Parameters<DreamEditor["propose"]>) => {
+        proposals.push(reading.entries.map(entry => entry.processed));
+        return [];
+    });
+    await local.dream(ctx, run);
+    assert.deepEqual(proposals, [[false], [true, false]]);
 });
 
 test("too-large and rejected sessions stay pending without blocking independent sessions", async t => {
@@ -158,7 +180,7 @@ test("a correction during inference and copied private IDs both defer the whole 
     let attempt = 0;
     t.mock.method(editor, "propose", async (...args: Parameters<DreamEditor["propose"]>): Promise<Change[]> => {
         if (++attempt === 1) say(first, "Correction: B");
-        else assert.deepEqual(args[3].map(e => e.processed), [false, false]);
+        else assert.deepEqual(args[3].entries.map(e => e.processed), [false, false]);
         return [{kind: "put", title: "Decision", content: attempt === 1 ? "A" : attempt === 2 ? first.getSessionId() : "B"}];
     });
     assert.match(await local.dream(ctx, run), /1 skipped/);

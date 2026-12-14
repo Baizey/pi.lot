@@ -4,17 +4,20 @@ import {Type, type Static} from "typebox";
 import {Check} from "typebox/value";
 import {ArchiveLock} from "../server/ArchiveLock.js";
 import {JsonDefaultsFile} from "../storage/JsonDefaultsFile.js";
-import {DreamEditor, DreamRejected} from "./DreamEditor.js";
-import {discoverHistory, HistoryUnavailable, readHistorySession, verifyHistorySession} from "./MemoryHistory.js";
-import {SessionTooLarge} from "./MemoryAgent.js";
+import {DreamEditor} from "./DreamEditor.js";
+import {DreamReaders, dreamDeferral} from "./DreamReaders.js";
+import {discoverHistory, type HistorySession, readHistorySession, verifyHistorySession} from "./MemoryHistory.js";
 import {memoryDirectory} from "./MemoryPath.js";
 import {AUTO_SUBAGENT_MODEL} from "../subagents/SubagentDefaults.js";
-import {MemoryStore, PrivateSourceError, type Snapshot} from "./MemoryStore.js";
+import {MemoryStore, type Snapshot} from "./MemoryStore.js";
 
+export const MAX_DREAM_READERS = 8;
+const DEFAULT_READERS = 4;
 const settingsSchema = Type.Object({
     model: Type.String({maxLength: 512}),
     thinking: Type.Union([Type.Literal("low"), Type.Literal("medium"), Type.Literal("high")]),
     maxTurns: Type.Integer({minimum: 2, maximum: 32}),
+    readers: Type.Integer({minimum: 1, maximum: MAX_DREAM_READERS}),
 }, {additionalProperties: false});
 export type MemorySettings = Static<typeof settingsSchema>;
 
@@ -40,11 +43,12 @@ function decode(value: unknown): MemorySettings {
         const {enabled, ...settings} = value;
         value = settings;
     }
+    if (value && typeof value === "object" && !("readers" in value)) value = {...value, readers: DEFAULT_READERS};
     if (!Check(settingsSchema, value)) throw new Error("Invalid dream settings.");
     return {...value, model: value.model || AUTO_SUBAGENT_MODEL};
 }
 
-/** Only the explicit /dreaming command starts a run; there is no scheduler. */
+/** Only /memory dream starts a run; there is no scheduler. */
 export class MemoryRuntime {
     private readonly file: JsonDefaultsFile<MemorySettings>;
 
@@ -54,7 +58,7 @@ export class MemoryRuntime {
         private readonly editor = new DreamEditor(),
     ) {
         this.file = new JsonDefaultsFile<MemorySettings>(path.join(directory, "settings.json"), "memory settings", decode,
-            () => ({model: AUTO_SUBAGENT_MODEL, thinking: "medium", maxTurns: 8}));
+            () => ({model: AUTO_SUBAGENT_MODEL, thinking: "medium", maxTurns: 8, readers: DEFAULT_READERS}));
     }
 
     settings(): MemorySettings {
@@ -107,7 +111,8 @@ export class MemoryRuntime {
         if (!model || model === AUTO_SUBAGENT_MODEL || (settings.model !== AUTO_SUBAGENT_MODEL && settings.model !== model)) {
             throw new Error("Dream model not resolved.");
         }
-        if (current.model !== settings.model || current.thinking !== settings.thinking || current.maxTurns !== settings.maxTurns) {
+        if (current.model !== settings.model || current.thinking !== settings.thinking || current.maxTurns !== settings.maxTurns
+            || current.readers !== settings.readers) {
             throw new Error("Dream settings changed. Run again to use the new settings.");
         }
     }
@@ -116,7 +121,6 @@ export class MemoryRuntime {
         const journal = new DreamJournal(store);
         const started = Date.now();
         const progress = new DreamProgress();
-        const settings = {...run.settings, model: run.model};
         const scan = (phase: string) => run.report?.({phase});
         let failure: unknown;
         try {
@@ -128,52 +132,7 @@ export class MemoryRuntime {
             progress.oversized = inventory.oversized;
             progress.unchanged = inventory.unchanged;
             progress.remaining = inventory.sessions.length;
-            const lookups = store.recentLookups(500);
-            const processingStarted = performance.now();
-            for (const [completed, session] of inventory.sessions.entries()) {
-                signal.throwIfAborted();
-                // Exclude the initial scan and wait for a sample. Recalculate between sessions,
-                // not between turns: a single slow response shouldn't move the estimate twice.
-                const etaSeconds = completed < 5 ? undefined
-                    : (performance.now() - processingStarted) / 1000 / completed * progress.remaining;
-                let phase = "Reading";
-                const report = (next = phase) => {
-                    phase = next;
-                    run.report?.({phase, completed, total: inventory.sessions.length, tokens: progress.tokens, etaSeconds});
-                };
-                const usage = (record: UsageRecord) => {
-                    progress.tokens += record.usage.totalTokens;
-                    this.appendUsage?.(record);
-                    report();
-                };
-                report();
-                try {
-                    const entries = await readHistorySession(store, session, signal);
-                    if (!entries.some(entry => !entry.processed)) {
-                        progress.unchanged++;
-                    } else {
-                        signal.throwIfAborted();
-                        this.checkSettings(run);
-                        const snapshot = store.snapshot();
-                        // A lookup is a clue about this conversation, not corroborating evidence.
-                        const hints = lookups.filter(lookup => lookup.sessionId === session.sessionId).slice(0, 8);
-                        report("Learning");
-                        const changes = await this.editor.propose(ctx, settings, snapshot, entries, hints, signal,
-                            usage, report, id => store.sources(id));
-                        await verifyHistorySession(store, session, signal);
-                        this.checkSettings(run);
-                        const next = store.publish(snapshot.revision, changes, entries.map(entry => entry.source));
-                        progress.committed(snapshot, next);
-                    }
-                } catch (error) {
-                    signal.throwIfAborted();
-                    if (error instanceof SessionTooLarge || (error instanceof HistoryUnavailable && error.tooLarge)) progress.oversized++;
-                    else if (error instanceof DreamRejected || error instanceof PrivateSourceError) progress.rejected++;
-                    else if (error instanceof HistoryUnavailable) progress.skipped++;
-                    else throw error;
-                }
-                progress.remaining--;
-            }
+            await this.integrate(ctx, store, run, inventory.sessions, progress, signal);
         } catch (error) {
             if (!signal.aborted) failure = error;
         }
@@ -185,6 +144,70 @@ export class MemoryRuntime {
             throw new Error(reason + "\n" + summary, {cause: failure});
         }
         return [summary, wikiSummary(store.snapshot()), ...progress.recent()].join("\n");
+    }
+
+    private async integrate(ctx: ExtensionContext, store: MemoryStore, run: DreamRun, sessions: HistorySession[],
+        progress: DreamProgress, signal: AbortSignal): Promise<void> {
+        if (!sessions.length) return;
+        const settings = {...run.settings, model: run.model};
+        const lookups = store.recentLookups(500);
+        const started = performance.now();
+        let current: DreamStatus = {phase: "Reading"};
+        const report = (phase = current.phase) => {
+            current = {...current, phase, tokens: progress.tokens};
+            run.report?.(current);
+        };
+        // Count work from every reader without letting a later session replace the writer's phase.
+        const usage = (record: UsageRecord) => {
+            progress.tokens += record.usage.totalTokens;
+            this.appendUsage?.(record);
+            report();
+        };
+        const readers = new DreamReaders(sessions, settings.readers, signal, async (session, taskSignal) => {
+            const entries = await readHistorySession(store, session, taskSignal);
+            if (!entries.length) return {entries};
+            taskSignal.throwIfAborted();
+            this.checkSettings(run);
+            return this.editor.extract(ctx, settings, entries, taskSignal, usage);
+        });
+        try {
+            for (const [completed, session] of sessions.entries()) {
+                readers.signal.throwIfAborted();
+                // Estimate end-to-end throughput, not the sum of overlapping reader times.
+                const etaSeconds = completed < 5 ? undefined
+                    : (performance.now() - started) / 1000 / completed * progress.remaining;
+                current = {phase: "Reading", completed, total: sessions.length, etaSeconds};
+                report();
+                try {
+                    const reading = await readers.take(session);
+                    if (!reading.entries.length) {
+                        progress.unchanged++;
+                    } else {
+                        // A queued observation is not a wiki edit. Only this writer sees the latest
+                        // snapshot and its private sources, after every earlier session has settled.
+                        await verifyHistorySession(store, session, readers.signal);
+                        this.checkSettings(run);
+                        const snapshot = store.snapshot();
+                        const hints = lookups.filter(lookup => lookup.sessionId === session.sessionId).slice(0, 8);
+                        const changes = await this.editor.propose(ctx, settings, snapshot, reading, hints,
+                            readers.signal, usage, report, id => store.sources(id));
+                        await verifyHistorySession(store, session, readers.signal);
+                        this.checkSettings(run);
+                        const next = store.publish(snapshot.revision, changes, reading.entries.map(entry => entry.source));
+                        progress.committed(snapshot, next);
+                    }
+                } catch (error) {
+                    readers.signal.throwIfAborted();
+                    const deferred = dreamDeferral(error);
+                    if (!deferred) throw error;
+                    progress[deferred]++;
+                }
+                progress.remaining--;
+            }
+        } finally {
+            // No reader may outlive its SQLite handle, session usage sink or exclusive writer lock.
+            await readers.close();
+        }
     }
 }
 

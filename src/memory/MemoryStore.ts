@@ -1,0 +1,239 @@
+import fs from "node:fs";
+import path from "node:path";
+import {isDeepStrictEqual} from "node:util";
+import {SqliteDatabase} from "../storage/sqlite.js";
+
+export type Source = {sessionId: string; entryId: string; fingerprint: string};
+export type Page = {id: string; title: string; content: string; revision: number; sources: Source[]};
+export type Snapshot = {revision: number; landing: string; pages: Page[]};
+export type Change =
+    | {kind: "put"; id?: string; title: string; content: string; sources?: Source[]}
+    | {kind: "delete"; id: string}
+    | {kind: "landing"; content: string};
+type Reference = {id: string; revision: number};
+export type Lookup = {
+    sessionId: string; callId: string; purpose: string; time: number;
+    fetched: Reference[]; cited: Reference[];
+    outcome: "answered" | "partial" | "unanswered" | "failed";
+};
+
+export const PAGE_LIMITS = {title: 100, body: 2_000, landing: 4_000} as const;
+const MAX_PAGES = 500;
+const MAX_LOOKUPS = 500;
+const MAX_PURPOSE = 500;
+
+/** Replay the whole proposal against its base, including forward links and simultaneous renames. */
+export function applyChanges(snapshot: Snapshot, changes: Change[]): Snapshot {
+    const revision = snapshot.revision + 1;
+    const original = new Map(snapshot.pages.map(page => [page.id, page]));
+    const pages = new Map(original);
+    let landing = snapshot.landing;
+    let created = 0;
+    for (const change of changes) {
+        if (change.kind === "landing") {
+            landing = change.content;
+            continue;
+        }
+        const existing = change.id === undefined ? undefined : pages.get(change.id);
+        if (change.id !== undefined && !existing) throw new Error(`Unknown memory page ID: ${change.id}`);
+        if (change.kind === "delete") {
+            pages.delete(change.id);
+            continue;
+        }
+        // A replay at publication must give staged creations the same IDs. Never reuse a deleted ID.
+        const id = existing?.id ?? `${revision}:${++created}`;
+        pages.set(id, {id, title: change.title, content: change.content, revision: existing?.revision ?? 0,
+            sources: change.sources ?? existing?.sources ?? []});
+    }
+
+    if (pages.size > MAX_PAGES) throw new Error(`Memory is limited to ${MAX_PAGES} pages; consolidate pages first.`);
+    const titles = new Set<string>();
+    const renames = new Map<string, string>();
+    for (const page of pages.values()) {
+        const {title} = page;
+        if (!title || title !== title.trim() || /[\[\]\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(title) || [...title].length > PAGE_LIMITS.title) {
+            throw new Error(`Use a nonempty, trimmed title of at most ${PAGE_LIMITS.title} characters without brackets or control characters.`);
+        }
+        if (titles.has(title)) throw new Error(`Duplicate memory title: ${title}`);
+        titles.add(title);
+        const before = original.get(page.id);
+        if (before && before.title !== title) renames.set(before.title, title);
+    }
+
+    let total = 0;
+    function linked(text: string, label: string, limit: number): string {
+        const content = text.replace(/\[\[([^\[\]]*)\]\]|\[\[|\]\]/g, (_, target: string | undefined) => {
+            if (!target) throw new Error(`Malformed link in ${label}; use [[Page title]].`);
+            const title = renames.get(target) ?? target;
+            if (!titles.has(title)) throw new Error(`Broken link in ${label}: [[${title}]]`);
+            return `[[${title}]]`;
+        });
+        if (/[\0\p{Cs}]/u.test(content)) throw new Error(`Invalid text in ${label}.`);
+        const size = [...content].length;
+        if (size > limit) throw new Error(`${label} exceeds ${limit} characters; shorten the content or links.`);
+        total += size;
+        return content;
+    }
+
+    landing = linked(landing, "Landing page", PAGE_LIMITS.landing);
+    const result = Array.from(pages.values(), page => {
+        const before = original.get(page.id);
+        total += [...page.title].length;
+        const content = linked(page.content, page.title, PAGE_LIMITS.body);
+        const sources = page.sources.map(checkedSource);
+        const unchanged = before && before.title === page.title && before.content === content && isDeepStrictEqual(before.sources, sources);
+        return {...page, content, sources, revision: unchanged ? page.revision : page.revision + 1};
+    });
+    if (total > 500_000) throw new Error("Published memory exceeds 500000 characters including titles and landing page; consolidate pages first.");
+    return {revision, landing, pages: result};
+}
+
+function checkIdentity(value: string): void {
+    if (typeof value !== "string" || !value.trim() || value.length > 512 || /[\0\p{Cs}]/u.test(value)) {
+        throw new Error("Invalid memory identity or fingerprint.");
+    }
+}
+
+function checkedSource({sessionId, entryId, fingerprint}: Source): Source {
+    checkIdentity(sessionId);
+    checkIdentity(entryId);
+    checkIdentity(fingerprint);
+    return {sessionId, entryId, fingerprint};
+}
+
+export class MemoryStore {
+    readonly db: SqliteDatabase;
+    private readonly checkpoint: ReturnType<SqliteDatabase["prepare"]>;
+
+    constructor(directory: string) {
+        const file = path.join(directory, "memory.sqlite");
+        const stat = fs.lstatSync(file, {throwIfNoEntry: false});
+        if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("Invalid memory database file.");
+        this.db = SqliteDatabase.open(file);
+        try {
+            fs.chmodSync(file, 0o600);
+            this.db.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
+            this.db.transaction(() => this.migrate()).immediate();
+            this.checkpoint = this.db.prepare("SELECT 1 FROM memory_processed WHERE sessionId=? AND entryId=? AND fingerprint=?");
+        } catch (error) {
+            this.db.close();
+            throw error;
+        }
+    }
+
+    close(): void {
+        this.db.close();
+    }
+
+    snapshot(): Snapshot {
+        return this.db.transaction(() => {
+            const wiki = this.db.prepare("SELECT revision,landing FROM memory_wiki WHERE singleton=1").get() as {revision: number; landing: string};
+            const rows = this.db.prepare("SELECT id,title,content,revision,sources FROM memory_pages ORDER BY rowid").all() as
+                {id: string; title: string; content: string; revision: number; sources: string}[];
+            return {...wiki, pages: rows.map(row => ({...row, sources: JSON.parse(row.sources) as Source[]}))};
+        })();
+    }
+
+    publish(base: number, changes: Change[], processed: Source[] = []): void {
+        this.db.transaction(() => {
+            const current = this.snapshot();
+            if (current.revision !== base) throw new Error("Stale memory revision; reload the wiki and review the changes again.");
+            const next = applyChanges(current, changes);
+            this.db.prepare("UPDATE memory_wiki SET revision=?,landing=? WHERE singleton=1").run(next.revision, next.landing);
+            if (changes.length) {
+                // Replacing the bounded live set allows title swaps without transient uniqueness violations.
+                this.db.exec("DELETE FROM memory_pages");
+                const insert = this.db.prepare("INSERT INTO memory_pages(id,title,content,revision,sources) VALUES (?,?,?,?,?)");
+                const remember = this.db.prepare("INSERT INTO memory_revisions(id,revision) VALUES (?,?) ON CONFLICT DO NOTHING");
+                for (const page of next.pages) {
+                    insert.run(page.id, page.title, page.content, page.revision, JSON.stringify(page.sources));
+                    remember.run(page.id, page.revision);
+                }
+            }
+            const mark = this.db.prepare("INSERT INTO memory_processed(sessionId,entryId,fingerprint) VALUES (?,?,?) ON CONFLICT DO NOTHING");
+            for (const source of processed) {
+                const {sessionId, entryId, fingerprint} = checkedSource(source);
+                mark.run(sessionId, entryId, fingerprint);
+            }
+        }).immediate();
+    }
+
+    processed(source: Source): boolean {
+        return Boolean(this.checkpoint.get(source.sessionId, source.entryId, source.fingerprint));
+    }
+
+    recordLookup(lookup: Lookup): void {
+        checkIdentity(lookup.sessionId);
+        checkIdentity(lookup.callId);
+        if (!Number.isSafeInteger(lookup.time) || lookup.time < 0) throw new Error("Invalid memory lookup time.");
+        const purpose = [...lookup.purpose.slice(0, MAX_PURPOSE * 2)].slice(0, MAX_PURPOSE).join("");
+        this.db.transaction(() => {
+            const {lastInsertRowid} = this.db.prepare(`INSERT INTO memory_lookups(sessionId,callId,purpose,time,outcome)
+                VALUES (?,?,?,?,?)`).run(lookup.sessionId, lookup.callId, purpose, lookup.time, lookup.outcome);
+            const insert = this.db.prepare(`INSERT INTO memory_lookup_pages(lookup,kind,id,revision)
+                VALUES (?,?,?,?) ON CONFLICT(lookup,kind,id) DO NOTHING`);
+            const fetched = new Map<string, number>();
+            for (const {id, revision} of lookup.fetched) {
+                if (fetched.has(id) && fetched.get(id) !== revision) throw new Error("Conflicting page revisions in one memory lookup.");
+                fetched.set(id, revision);
+                if (fetched.size > MAX_PAGES) throw new Error("Too many pages in one memory lookup.");
+                insert.run(lastInsertRowid, "fetched", id, revision);
+            }
+            for (const {id, revision} of lookup.cited) {
+                if (fetched.get(id) !== revision) throw new Error("Memory citation does not match a fetched page revision.");
+                insert.run(lastInsertRowid, "cited", id, revision);
+            }
+            this.db.prepare(`DELETE FROM memory_lookups WHERE seq IN (
+                SELECT seq FROM memory_lookups ORDER BY time DESC,seq DESC LIMIT -1 OFFSET ?
+            )`).run(MAX_LOOKUPS);
+        }).immediate();
+    }
+
+    recentLookups(limit: number): Lookup[] {
+        if (limit <= 0) return [];
+        return this.db.transaction(() => {
+            const rows = this.db.prepare(`SELECT seq,sessionId,callId,purpose,time,outcome FROM memory_lookups
+                ORDER BY time DESC,seq DESC LIMIT ?`).all(Math.min(limit, MAX_LOOKUPS)) as
+                {seq: number; sessionId: string; callId: string; purpose: string; time: number; outcome: Lookup["outcome"]}[];
+            const refs = this.db.prepare("SELECT id,revision FROM memory_lookup_pages WHERE lookup=? AND kind=? ORDER BY rowid");
+            return rows.map(({seq, ...lookup}) => ({...lookup,
+                fetched: refs.all(seq, "fetched") as Reference[], cited: refs.all(seq, "cited") as Reference[]}));
+        })();
+    }
+
+    private migrate(): void {
+        const version = this.db.prepare("PRAGMA user_version").pluck().get();
+        if (version === 2) return;
+        if (version !== 0 && version !== 1) throw new Error(`Unsupported memory database version: ${version}`);
+        if (version === 0) {
+            this.db.exec(`
+                CREATE TABLE memory_wiki(singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, landing TEXT NOT NULL);
+                INSERT INTO memory_wiki VALUES (1,0,'');
+                CREATE TABLE memory_pages(
+                    id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL UNIQUE, content TEXT NOT NULL,
+                    revision INTEGER NOT NULL, sources TEXT NOT NULL CHECK(json_valid(sources))
+                );
+                CREATE TABLE memory_processed(
+                    sessionId TEXT NOT NULL, entryId TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                    PRIMARY KEY(sessionId,entryId,fingerprint)
+                ) WITHOUT ROWID;
+                PRAGMA user_version=1;
+            `);
+        }
+        // A pinned reader can finish after a rename or deletion. Retain revision keys, not old page bodies.
+        this.db.exec(`
+            CREATE TABLE memory_revisions(id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(id,revision)) WITHOUT ROWID;
+            INSERT INTO memory_revisions SELECT id,revision FROM memory_pages;
+            CREATE TABLE memory_lookups(
+                seq INTEGER PRIMARY KEY, sessionId TEXT NOT NULL, callId TEXT NOT NULL, purpose TEXT NOT NULL,
+                time INTEGER NOT NULL, outcome TEXT NOT NULL CHECK(outcome IN ('answered','partial','unanswered','failed'))
+            );
+            CREATE TABLE memory_lookup_pages(
+                lookup INTEGER NOT NULL REFERENCES memory_lookups(seq) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK(kind IN ('fetched','cited')), id TEXT NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(lookup,kind,id), FOREIGN KEY(id,revision) REFERENCES memory_revisions(id,revision)
+            );
+            PRAGMA user_version=2;
+        `);
+    }
+}

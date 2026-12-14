@@ -6,7 +6,7 @@ One local wiki serves all projects and pi.lot processes sharing a home directory
 
 ## First use
 
-Open `/dreaming` in the terminal. **Run starts immediately and processes all pending main sessions across projects.** There is no second confirmation. The first run can take substantial time and tokens. Escape cancels it; completed sessions stay committed. Run again to resume, or to process later conversations.
+Open `/dreaming` in the terminal. **Run starts immediately and processes all pending main sessions across projects.** There is no second confirmation. The first run can take substantial time and tokens. The editor stays usable while it runs. Choose **Cancel** or use `/dreaming cancel` to stop; completed sessions stay committed. Run again to resume, or to process later conversations.
 
 Local storage does **not** mean local inference. The selected dream provider may receive private session dialogue, project paths, source identifiers, wiki material and lookup questions. The caller's model provider can receive the worker's question and wiki content on lookup. Both operations may incur charges. Choose providers accordingly; do not assume automatic secret redaction.
 
@@ -15,7 +15,8 @@ Local storage does **not** mean local inference. The selected dream provider may
 | Command | Effect |
 | --- | --- |
 | `/dreaming` | Open the searchable terminal menu, or report status outside the terminal. |
-| `/dreaming run` | Start one run in the interactive terminal. Show model, scan progress, session, phase and token usage. |
+| `/dreaming run` | Run in the background. One row above the editor shows scan progress, then a session progress bar and phase. After five sessions it estimates time remaining from the average so far. |
+| `/dreaming cancel` | Stop the current run in this terminal. Switching sessions or closing Pi also stops it. |
 | `/dreaming model [auto\|provider/model]` | Default: `auto`. Resolve the maximum-skill subagent choice once per run. A pinned model must be available; there is no silent fallback. |
 | `/dreaming level [low\|medium\|high]` | Set reasoning level (default medium). |
 | `/dreaming budget [2–32]` | Limit model responses **per session**, including navigation, extraction and review (default 8). Not a token or spending limit. |

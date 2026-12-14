@@ -18,11 +18,20 @@ const settingsSchema = Type.Object({
 }, {additionalProperties: false});
 export type MemorySettings = Static<typeof settingsSchema>;
 
+export type DreamStatus = {
+    phase: string;
+    completed?: number;
+    total?: number;
+    tokens?: number;
+    model?: string;
+    etaSeconds?: number;
+};
+
 export type DreamRun = {
     settings: MemorySettings;
     model: string;
     signal?: AbortSignal;
-    report?: (message: string) => void;
+    report?: (status: DreamStatus) => void;
 };
 
 function decode(value: unknown): MemorySettings {
@@ -35,10 +44,9 @@ function decode(value: unknown): MemorySettings {
     return {...value, model: value.model || AUTO_SUBAGENT_MODEL};
 }
 
-/** No schedule or background process: only the explicit /dreaming command calls dream(). */
+/** Only the explicit /dreaming command starts a run; there is no scheduler. */
 export class MemoryRuntime {
     private readonly file: JsonDefaultsFile<MemorySettings>;
-    private active?: AbortController;
 
     constructor(
         private readonly directory = memoryDirectory(),
@@ -55,11 +63,6 @@ export class MemoryRuntime {
 
     save(settings: MemorySettings): void {
         this.file.save(decode(settings));
-        this.cancel();
-    }
-
-    cancel(): void {
-        this.active?.abort();
     }
 
     open(): MemoryStore {
@@ -84,22 +87,17 @@ export class MemoryRuntime {
 
     async dream(ctx: ExtensionContext, run: DreamRun): Promise<string> {
         this.checkSettings(run);
-        if (this.active) throw new Error("A dream is already running.");
         const lock = new ArchiveLock(path.join(this.directory, "dream.lock"));
         if (!lock.acquire()) throw new Error("A dream is already running in another pi.lot instance.");
-        const controller = this.active = new AbortController();
-        const signals = [controller.signal];
-        if (ctx.signal) signals.push(ctx.signal);
-        if (run.signal) signals.push(run.signal);
+        // ctx.signal belongs to the foreground agent turn, not this background run.
         try {
             const store = this.open();
             try {
-                return await this.processHistory(ctx, store, run, AbortSignal.any(signals));
+                return await this.processHistory(ctx, store, run, run.signal ?? AbortSignal.any([]));
             } finally {
                 store.close();
             }
         } finally {
-            this.active = undefined;
             lock.release();
         }
     }
@@ -119,27 +117,36 @@ export class MemoryRuntime {
         const started = Date.now();
         const progress = new DreamProgress();
         const settings = {...run.settings, model: run.model};
-        const usage = (record: UsageRecord) => {
-            progress.tokens += record.usage.totalTokens;
-            this.appendUsage?.(record);
-        };
+        const scan = (phase: string) => run.report?.({phase});
         let failure: unknown;
         try {
             signal.throwIfAborted();
-            run.report?.("Scanning saved sessions");
-            const inventory = await discoverHistory(store, journal.sessionDirectories(ctx), signal, run.report);
+            scan("Scanning saved sessions");
+            const inventory = await discoverHistory(store, journal.sessionDirectories(ctx), signal, scan);
             progress.excluded = inventory.excluded;
             progress.skipped = inventory.skipped - inventory.oversized;
             progress.oversized = inventory.oversized;
             progress.unchanged = inventory.unchanged;
             progress.remaining = inventory.sessions.length;
             const lookups = store.recentLookups(500);
-            for (const [index, session] of inventory.sessions.entries()) {
+            const processingStarted = performance.now();
+            for (const [completed, session] of inventory.sessions.entries()) {
                 signal.throwIfAborted();
-                const report = (phase: string) => run.report?.(
-                    `${phase} · session ${index + 1}/${inventory.sessions.length} · ${progress.tokens.toLocaleString()} tokens`,
-                );
-                report("Reading");
+                // Exclude the initial scan and wait for a sample. Recalculate between sessions,
+                // not between turns: a single slow response shouldn't move the estimate twice.
+                const etaSeconds = completed < 5 ? undefined
+                    : (performance.now() - processingStarted) / 1000 / completed * progress.remaining;
+                let phase = "Reading";
+                const report = (next = phase) => {
+                    phase = next;
+                    run.report?.({phase, completed, total: inventory.sessions.length, tokens: progress.tokens, etaSeconds});
+                };
+                const usage = (record: UsageRecord) => {
+                    progress.tokens += record.usage.totalTokens;
+                    this.appendUsage?.(record);
+                    report();
+                };
+                report();
                 try {
                     const entries = await readHistorySession(store, session, signal);
                     if (!entries.some(entry => !entry.processed)) {

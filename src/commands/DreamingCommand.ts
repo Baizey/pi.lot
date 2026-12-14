@@ -1,19 +1,21 @@
 import {isDeepStrictEqual} from "node:util";
 import type {ExtensionAPI, ExtensionCommandContext} from "@earendil-works/pi-coding-agent";
-import {CancellableLoader} from "@earendil-works/pi-tui";
-import type {MemoryRuntime, MemorySettings} from "../memory/MemoryRuntime.js";
+import type {DreamStatus, MemoryRuntime, MemorySettings} from "../memory/MemoryRuntime.js";
 import {AUTO_SUBAGENT_MODEL} from "../subagents/SubagentDefaults.js";
 import {SubagentReasoningSkill} from "../subagents/SubagentReasoning.js";
 import type {SubagentRuntime} from "../subagents/SubagentRuntime.js";
+import {DreamingWidget} from "../tui/DreamingWidget.js";
 import {chooseFromCatalog} from "../tui/SettingsChoice.js";
 
-const ACTIONS = ["status", "history", "model", "level", "budget", "run"];
+const WIDGET = "pi.lot-dreaming";
+const ACTIONS = ["status", "history", "model", "level", "budget", "run", "cancel"];
 const LEVELS: MemorySettings["thinking"][] = ["low", "medium", "high"];
 const BUDGETS = Array.from({length: 31}, (_, index) => String(index + 2));
-const USAGE = "Usage: /dreaming [status|history|model [auto|provider/model]|level [low|medium|high]|budget [2–32]|run]";
+const USAGE = "Usage: /dreaming [status|history|model [auto|provider/model]|level [low|medium|high]|budget [2–32]|run|cancel]";
 
 export class DreamingCommand {
     private registered = false;
+    private active?: {cancel: () => void; done: Promise<void>; closing: boolean};
 
     constructor(
         private readonly pi: ExtensionAPI,
@@ -37,6 +39,13 @@ export class DreamingCommand {
         });
     }
 
+    async stopSession(): Promise<void> {
+        if (!this.active) return;
+        this.active.closing = true;
+        this.active.cancel();
+        await this.active.done;
+    }
+
     private async handle(ctx: ExtensionCommandContext, input: string): Promise<void> {
         const settings = this.runtime.settings();
         const terminal = ctx.hasUI && ctx.mode === "tui";
@@ -49,7 +58,10 @@ export class DreamingCommand {
             ctx.ui.notify(plain(this.runtime.history().join("\n")) || "No dreams yet.", "info");
         } else if (choice === "run") {
             if (!terminal) throw new Error("Run /dreaming run in an interactive terminal.");
-            await this.run(ctx, settings);
+            this.start(ctx, settings);
+        } else if (choice === "cancel") {
+            if (this.active) this.active.cancel();
+            else ctx.ui.notify("No dream is running.", "info");
         } else {
             if (!ctx.hasUI) throw new Error("Changing dream settings requires an interactive dialog.");
             const [action] = choice.split(/\s/, 1);
@@ -63,7 +75,8 @@ export class DreamingCommand {
             {value: "model", label: "Model", description: plain(settings.model)},
             {value: "level", label: "Reasoning level", description: settings.thinking},
             {value: "budget", label: "Budget", description: `${settings.maxTurns} turns per session`},
-            {value: "run", label: "Run", description: "Process all pending main sessions across projects"},
+            this.active ? {value: "cancel", label: "Cancel", description: "Keep completed sessions"}
+                : {value: "run", label: "Run", description: "Process all pending main sessions across projects"},
             {value: "history", label: "History", description: "Recent dream summaries"},
             {value: "status", label: "Status", description: plain(last)},
         ]);
@@ -98,31 +111,41 @@ export class DreamingCommand {
             throw new Error("Dream settings changed. Review them and try again.");
         }
         this.runtime.save(next);
+        this.active?.cancel();
         ctx.ui.notify(plain(`Saved · ${describe(next)}`), "info");
     }
 
-    private async run(ctx: ExtensionCommandContext, settings: MemorySettings): Promise<void> {
-        const result = await ctx.ui.custom<string | Error>((tui, theme, keys, done) => {
-            const cancel = keys.getKeys("tui.select.cancel").join("/");
-            let hint = cancel ? ` · ${cancel} cancel` : "";
-            const loader = new CancellableLoader(tui, (text) => theme.fg("accent", text),
-                (text) => text + theme.fg("dim", hint), "Resolving dream model…");
-            // Escape aborts the work; wait for the runtime's summary before dismissing the loader.
-            loader.onAbort = () => {
-                hint = "";
-                loader.setMessage("Cancelling… Keeping completed sessions.");
-            };
-            this.process(ctx, settings, loader)
-                .catch((error) => error instanceof Error ? error : new Error(String(error)))
-                .then(done);
-            return loader;
+    private start(ctx: ExtensionCommandContext, settings: MemorySettings): void {
+        if (this.active) throw new Error("A dream is already running.");
+        const controller = new AbortController();
+        let status: DreamStatus = {phase: "Resolving model…"};
+        let requestRender: (() => void) | undefined;
+        ctx.ui.setWidget(WIDGET, (tui, theme) => {
+            requestRender = () => tui.requestRender();
+            return new DreamingWidget(() => status, theme);
         });
-        if (result instanceof Error) throw result;
-        ctx.ui.notify(plain(result), "info");
+        const update = (next: DreamStatus) => {
+            if (controller.signal.aborted) return;
+            status = next;
+            requestRender?.();
+        };
+        const cancel = () => {
+            update({...status, phase: "Cancelling…", etaSeconds: undefined});
+            controller.abort();
+        };
+        // Return control to the editor even while resolving the model. The session owns cleanup.
+        const done = this.process(ctx, settings, controller.signal, update).then(
+            result => { if (!this.active?.closing) ctx.ui.notify(plain(result), "info"); },
+            error => { if (!this.active?.closing) ctx.ui.notify(plain(error instanceof Error ? error.message : String(error)), "error"); },
+        ).finally(() => {
+            this.active = undefined;
+            ctx.ui.setWidget(WIDGET, undefined);
+        });
+        this.active = {cancel, done, closing: false};
     }
 
-    private async process(ctx: ExtensionCommandContext, settings: MemorySettings, loader: CancellableLoader): Promise<string> {
-        const signal = ctx.signal ? AbortSignal.any([ctx.signal, loader.signal]) : loader.signal;
+    private async process(ctx: ExtensionCommandContext, settings: MemorySettings, signal: AbortSignal,
+        update: (status: DreamStatus) => void): Promise<string> {
         let model: string;
         try {
             model = settings.model === AUTO_SUBAGENT_MODEL
@@ -133,11 +156,9 @@ export class DreamingCommand {
             if (signal.aborted) return "Cancelled before processing sessions.";
             throw error;
         }
-        const report = (message: string) => {
-            if (!loader.aborted) loader.setMessage(plain(`${message} · ${model}`));
-        };
-        report("Starting dream");
-        return this.runtime.dream(ctx, {settings, model, signal: loader.signal, report});
+        const report = (status: DreamStatus) => update({...status, model});
+        report({phase: "Starting…"});
+        return this.runtime.dream(ctx, {settings, model, signal, report});
     }
 
     private requireAvailable(model: string): string {

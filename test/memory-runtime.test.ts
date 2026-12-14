@@ -6,7 +6,7 @@ import test, {type TestContext} from "node:test";
 import {SessionManager, type ExtensionContext} from "@earendil-works/pi-coding-agent";
 import {DreamEditor, DreamRejected} from "../src/memory/DreamEditor.js";
 import {SessionTooLarge} from "../src/memory/MemoryAgent.js";
-import {MemoryRuntime, type DreamRun} from "../src/memory/MemoryRuntime.js";
+import {MemoryRuntime, type DreamRun, type DreamStatus} from "../src/memory/MemoryRuntime.js";
 import type {Change} from "../src/memory/MemoryStore.js";
 
 function fixture(t: TestContext) {
@@ -25,8 +25,8 @@ function fixture(t: TestContext) {
     const ctx = {sessionManager: first, modelRegistry: {getAvailable: () => [{provider: "fake", id: "dream"}]}} as unknown as ExtensionContext;
     const editor = new DreamEditor();
     const local = new MemoryRuntime(directory, undefined, editor);
-    const updates: string[] = [];
-    const run: DreamRun = {settings: local.settings(), model: "fake/dream", report: (text) => updates.push(text)};
+    const updates: DreamStatus[] = [];
+    const run: DreamRun = {settings: local.settings(), model: "fake/dream", report: (status) => updates.push(status)};
     const inspect = () => {
         const store = local.open();
         try { return store.snapshot(); } finally { store.close(); }
@@ -82,7 +82,8 @@ test("one run covers every main session intact, pins the model and keeps provena
     assert.deepEqual(new Set(seen), new Set([first.getSessionId(), other.getSessionId()]));
     assert.match(result, /2 sessions processed.*2 memory changes.*12 tokens/);
     assert.match(result, /Created: Project \/ Shutdown/);
-    assert.ok(updates.some(text => text.includes("session 2/2")));
+    assert.ok(updates.some(s => s.completed === 1 && s.total === 2 && s.tokens === 12));
+    assert.ok(updates.every(s => s.etaSeconds === undefined));
     const snapshot = inspect();
     assert.equal(snapshot.landing, "See [[Project / Shutdown]]");
     assert.equal(JSON.stringify([snapshot, result, local.history(), updates]).includes(first.getSessionId()), false);
@@ -96,6 +97,23 @@ test("one run covers every main session intact, pins the model and keeps provena
     assert.match(await local.dream(ctx, run), /0 sessions processed/);
     assert.equal(edit.mock.callCount(), 2, "no new evidence cannot trigger another model pass");
     assert.equal(local.history().length, 2);
+});
+
+test("background progress estimates remaining time from completed sessions, independently of the foreground turn", async t => {
+    const {ctx, first, session, editor, local, run, updates} = fixture(t);
+    for (const saved of [first, ...Array.from({length: 6}, session)]) say(saved, "A fact");
+    const foreground = new AbortController();
+    Object.defineProperty(ctx, "signal", {get: () => foreground.signal});
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    t.mock.method(editor, "propose", async () => {
+        foreground.abort();
+        now += 30_000;
+        return [];
+    });
+    assert.match(await local.dream(ctx, run), /7 sessions processed/);
+    const estimates = updates.filter(s => s.phase === "Reading").map(s => s.etaSeconds);
+    assert.deepEqual(estimates, [undefined, undefined, undefined, undefined, undefined, 60, 30]);
 });
 
 test("resumed evidence keeps its prior conversation and receives only its own lookup hints", async t => {

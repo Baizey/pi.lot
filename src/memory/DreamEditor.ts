@@ -65,7 +65,7 @@ export class DreamEditor {
         const review = settings.maxTurns >= 3;
         let observations: Static<typeof extraction>["observations"] | undefined;
         if (extract) {
-            report?.("Reading the full session");
+            report?.("Reading dialogue");
             observations = await this.round({
                 ...common, maxTurns: 1, tools: [],
                 system: instructions + "\nRead the complete chronological dialogue through the last correction before extracting. "
@@ -87,7 +87,7 @@ export class DreamEditor {
             }
         }
 
-        report?.("Checking related pages");
+        report?.("Editing wiki");
         const fetched = new Map<string, Page>();
         const provenance = new Map<string, Source[]>();
         const readSources = (id: string) => {
@@ -124,7 +124,7 @@ export class DreamEditor {
         if (!review) return changes;
 
         // Restart from original evidence, not the extractor's interpretation or the editor's tool history.
-        report?.("Verifying edits against the dialogue");
+        report?.("Verifying edits");
         const before = snapshot.pages.filter(p => changes.some(change => "id" in change && change.id === p.id));
         const accepted = await this.round({
             ...common, maxTurns: 1, tools: [],

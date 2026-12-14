@@ -3,7 +3,7 @@ import test, {type TestContext} from "node:test";
 import {setImmediate} from "node:timers/promises";
 import {stripVTControlCharacters} from "node:util";
 import {initTheme, type ExtensionCommandContext} from "@earendil-works/pi-coding-agent";
-import {CancellableLoader, getKeybindings, type Component, type TUI} from "@earendil-works/pi-tui";
+import {getKeybindings, type Component, type TUI} from "@earendil-works/pi-tui";
 import {theme} from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 import {DreamingCommand} from "../src/commands/DreamingCommand.js";
 import {MemoryRuntime, type MemorySettings} from "../src/memory/MemoryRuntime.js";
@@ -35,20 +35,29 @@ async function harness(t: TestContext) {
     t.mock.method(subagents, "availableModels", () => models);
     const resolve = t.mock.method(subagents, "resolveAutomaticModel");
     resolve.mock.mockImplementation(async () => "local/one");
-    new DreamingCommand(pi, runtime, subagents).register();
+    const dreaming = new DreamingCommand(pi, runtime, subagents);
+    dreaming.register();
     assert.deepEqual(register.mock.calls.map(({arguments: [name]}) => name), ["dreaming"]);
     const command = register.mock.calls[0].arguments[1];
     const notifications: {message: string; severity: string}[] = [];
     const screens: Component[] = [];
+    const widgets: (string | undefined)[] = [];
+    let widget: Component | undefined;
+    let renders = 0;
+    const tui = {requestRender() { renders++; }} as TUI;
     const ctx = {mode: "tui", hasUI: true, ui: {
         notify(message: string, severity: "info" | "warning" | "error" = "info") { notifications.push({message, severity}); },
+        setWidget(key: string, factory: Parameters<ExtensionCommandContext["ui"]["setWidget"]>[1]) {
+            assert.equal(key, "pi.lot-dreaming");
+            widgets.push(factory ? key : undefined);
+            widget = typeof factory === "function" ? factory(tui, theme) : undefined;
+        },
         async custom(factory: Parameters<ExtensionCommandContext["ui"]["custom"]>[0]) {
             let done!: (value: unknown) => void;
             const result = new Promise((resolve) => { done = resolve; });
             const keys = getKeybindings() as Parameters<typeof factory>[2];
-            const screen = await factory({requestRender() {}} as TUI, theme, keys, done);
+            const screen = await factory(tui, theme, keys, done);
             screens.push(screen);
-            if (screen instanceof CancellableLoader) t.after(() => screen.dispose());
             try { return await result; } finally { screen.dispose?.(); }
         },
     }} as ExtensionCommandContext;
@@ -59,7 +68,8 @@ async function harness(t: TestContext) {
         return screen;
     }
     const invoke = (args = "") => command.handler(args, ctx);
-    return {ctx, command, invoke, picker, screens, notifications, runtime, models, save, resolve, dream};
+    return {ctx, command, invoke, picker, screens, notifications, runtime, models, save, resolve, dream,
+        widgets, row: () => widget ? text(widget) : "", renders: () => renders, dreaming};
 }
 
 test("/dreaming has no /memory sibling; status, history and completions never start work", async (t) => {
@@ -134,28 +144,33 @@ test("/dreaming run immediately resolves MAX once and passes the unchanged setti
     assert.equal(ctx, h.ctx);
     assert.equal(run.model, "local/one");
     assert.deepEqual(run.settings, {model: "auto", thinking: "medium", maxTurns: 8});
-    assert.equal(h.screens.length, 1);
-    assert.ok(h.screens[0] instanceof CancellableLoader);
+    assert.equal(h.screens.length, 0);
+    await setImmediate();
+    assert.deepEqual(h.widgets, ["pi.lot-dreaming", undefined]);
     assert.deepEqual(h.notifications, [{message: "3 sessions completed", severity: "info"}]);
 });
 
-test("Escape cancels model resolution without starting a dream", async t => {
+test("model selection returns control immediately and can be cancelled without starting a dream", async t => {
     const h = await harness(t);
     h.resolve.mock.mockImplementation(async (_skill, signal) => {
         assert.ok(signal);
         return new Promise<string>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), {once: true}));
     });
-    const running = h.invoke("run");
+    await h.invoke("run");
+    assert.match(h.row(), /Dreaming.*Resolving/);
+    assert.equal(h.screens.length, 0);
+    await h.invoke("run");
+    assert.match(h.notifications.pop()!.message, /already running/);
+    assert.equal(h.resolve.mock.callCount(), 1);
+    assert.deepEqual(h.widgets, ["pi.lot-dreaming"]);
+    await h.invoke("cancel");
     await setImmediate();
-    const loader = h.screens.shift();
-    assert.ok(loader instanceof CancellableLoader);
-    loader.handleInput(esc);
-    await running;
     assert.equal(h.dream.mock.callCount(), 0);
+    assert.equal(h.row(), "");
     assert.deepEqual(h.notifications, [{message: "Cancelled before processing sessions.", severity: "info"}]);
 });
 
-test("Run opens live progress with the pin; Escape waits for the runtime's retained-work summary", async (t) => {
+test("menu Run updates one bottom widget, leaving the editor free; Cancel keeps completed work", async t => {
     const h = await harness(t);
     await h.invoke("model other/org/two");
     await h.invoke("level low");
@@ -163,27 +178,60 @@ test("Run opens live progress with the pin; Escape waits for the runtime's retai
     h.notifications.length = 0;
     let finish!: (summary: string) => void;
     h.dream.mock.mockImplementation(async (_ctx, run) => {
-        run.report?.("Editing session 2/5");
+        run.report?.({phase: "Editing", completed: 1, total: 5});
         return new Promise<string>((resolve) => { finish = resolve; });
     });
     const running = h.invoke();
     type(await h.picker(), "run" + enter);
-    await setImmediate();
+    await running;
     assert.equal(h.resolve.mock.callCount(), 0);
     assert.equal(h.dream.mock.callCount(), 1);
     const [, run] = h.dream.mock.calls[0].arguments;
     assert.equal(run.model, "other/org/two");
     assert.deepEqual(run.settings, {model: "other/org/two", thinking: "low", maxTurns: 2});
-    const loader = h.screens.shift();
-    assert.ok(loader instanceof CancellableLoader);
-    assert.match(text(loader), /Editing session 2\/5.*other\/org\/two.*cancel/);
-    loader.handleInput(esc);
+    assert.match(h.row(), /Dreaming.*2\/5.*Editing.*other\/org\/two/);
+    assert.equal(h.screens.length, 0);
+    const renders = h.renders();
+    run.report?.({phase: "Checking", completed: 2, total: 5});
+    assert.ok(h.renders() > renders);
+    assert.match(h.row(), /3\/5.*Checking/);
+    assert.deepEqual(h.widgets, ["pi.lot-dreaming"]);
+    const cancelling = h.invoke();
+    const menu = await h.picker();
+    assert.match(text(menu), /Cancel/);
+    type(menu, "cancel" + enter);
+    await cancelling;
     assert.equal(run.signal?.aborted, true);
-    await setImmediate();
+    run.report?.({phase: "stale report"});
+    assert.match(h.row(), /Cancelling/);
     assert.deepEqual(h.notifications, []);
     finish("Cancelled · 1 completed session kept");
-    await running;
+    await setImmediate();
+    assert.equal(h.row(), "");
     assert.deepEqual(h.notifications, [{message: "Cancelled · 1 completed session kept", severity: "info"}]);
+});
+
+test("shutdown aborts and drains the run before teardown without notifying the next session", async t => {
+    const h = await harness(t);
+    let finish!: (summary: string) => void;
+    h.dream.mock.mockImplementation(async () => new Promise(resolve => { finish = resolve; }));
+    await h.invoke("run");
+    const [, run] = h.dream.mock.calls[0].arguments;
+    let closed = false;
+    const closing = h.dreaming.stopSession().then(() => { closed = true; });
+    await setImmediate();
+    assert.equal(run.signal?.aborted, true);
+    assert.equal(closed, false);
+    finish("Cancelled");
+    await closing;
+    await h.dreaming.stopSession();
+    assert.deepEqual(h.widgets, ["pi.lot-dreaming", undefined]);
+    assert.deepEqual(h.notifications, []);
+    await h.invoke("run");
+    assert.equal(h.dream.mock.callCount(), 2);
+    finish("Finished");
+    await setImmediate();
+    assert.equal(h.notifications.length, 1);
 });
 
 test("invalid arguments, non-terminal runs and unavailable pins fail without automatic fallback", async (t) => {
@@ -200,6 +248,7 @@ test("invalid arguments, non-terminal runs and unavailable pins fail without aut
     await h.invoke("model local/one");
     h.models.length = 0;
     await h.invoke("run");
+    await setImmediate();
     assert.match(h.notifications.at(-1)!.message, /available model/);
     assert.equal(h.resolve.mock.callCount(), 0);
     assert.equal(h.dream.mock.callCount(), 0);
@@ -209,6 +258,8 @@ test("fatal errors close progress and are displayed without terminal controls", 
     const h = await harness(t);
     h.dream.mock.mockImplementation(async () => { throw new Error("Failed\x1b[2J\u202e"); });
     await h.invoke("run");
+    await setImmediate();
+    assert.equal(h.row(), "");
     assert.equal(h.notifications.at(-1)?.severity, "error");
     assert.match(h.notifications.at(-1)!.message, /Failed/);
     assert.doesNotMatch(h.notifications.at(-1)!.message, /[\x1b\u202e]/);

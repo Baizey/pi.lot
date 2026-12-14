@@ -70,7 +70,7 @@ export class PilotExtension {
     private readonly thinkingLevelUiRuntime: ThinkingLevelUiRuntime;
     private readonly builtinTools: readonly (BashTool | WebSearchTool | ReadTool | EditTool | WriteTool)[];
     private readonly archiveTools: ArchiveTools;
-    private readonly memory: MemoryRuntime;
+    private readonly dreaming: DreamingCommand;
     private readonly lookup: ReturnType<typeof memoryTool>;
     private readonly roles = new RoleLibrary();
     private readonly roleLookup = roleReadTool(this.roles, this.displayRows);
@@ -108,8 +108,8 @@ export class PilotExtension {
             new WriteTool(pi, runtimeProvider, this.displayRows),
         ];
         const server = new ServerService();
-        this.memory = new MemoryRuntime(undefined, (usage) => pi.appendUsage(usage));
-        this.lookup = memoryTool(() => this.memory.open(), (usage) => pi.appendUsage(usage), this.displayRows);
+        const memory = new MemoryRuntime(undefined, (usage) => pi.appendUsage(usage));
+        this.lookup = memoryTool(() => memory.open(), (usage) => pi.appendUsage(usage), this.displayRows);
         this.archiveTools = new ArchiveTools(pi, runtimeProvider, this.displayRows, {server});
         this.serverCommand = new ServerCommand(pi, server, (request) => this.humanWaits?.begin("server-auth", request));
         this.serverLifecycle = new ServerSessionLifecycle(pi, server, () => this.stopSession());
@@ -136,6 +136,7 @@ export class PilotExtension {
             appendUsage: (record) => this.pi.appendUsage(record),
         });
         this.subagentUiRuntime = new SubagentUiRuntime();
+        this.dreaming = new DreamingCommand(pi, memory, this.subagentRuntime);
     }
 
     register(): void {
@@ -157,7 +158,7 @@ export class PilotExtension {
         new SandboxingCommand(this.pi, runtimeProvider).register();
         this.serverCommand.register();
         this.pi.registerTool(this.lookup);
-        new DreamingCommand(this.pi, this.memory, this.subagentRuntime).register();
+        this.dreaming.register();
         this.archiveTools.register();
         new CodemodeExtension(this.pi, this.displayRows).register();
         this.mcpExtension.register();
@@ -240,7 +241,6 @@ export class PilotExtension {
     }
 
     private async closeSession(): Promise<void> {
-        this.memory.cancel();
         this.humanWaits?.close();
         this.humanWaits = undefined;
         const runtime = this.sessionRuntime;
@@ -270,9 +270,14 @@ export class PilotExtension {
     private async stopOwnedExtensions(): Promise<void> {
         let firstError: unknown;
         try {
-            this.transcriptDisplayRuntime.stopSession();
+            await this.dreaming.stopSession();
         } catch (error) {
             firstError = error;
+        }
+        try {
+            this.transcriptDisplayRuntime.stopSession();
+        } catch (error) {
+            firstError ??= error;
         }
         try {
             this.thinkingLevelUiRuntime.stopSession();

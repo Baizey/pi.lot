@@ -36,6 +36,31 @@ test("dreaming keeps deferred failures visible without adding a second row", () 
     assert.match(stripVTControlCharacters(rows[0]), /9\/452 · 7 failed · Editing wiki/);
 });
 
+test("dreaming shows rejections neutrally and omits zero outcomes", () => {
+    const status = {phase: "Review", completed: 3, total: 8, failures: 0, rejected: 2};
+    const widget = new DreamingWidget(() => status, theme);
+    const [row] = widget.render(80);
+    assert.match(stripVTControlCharacters(row), /4\/8 · 2 rejected · Review$/);
+    assert.ok(row.includes(theme.fg("muted", " · 2 rejected")));
+    status.rejected = 0;
+    assert.match(stripVTControlCharacters(widget.render(80)[0]), /4\/8 · Review$/);
+});
+
+test("dreaming keeps failure warnings before rejections as the row shrinks", () => {
+    const widget = new DreamingWidget(() => ({
+        phase: "Review", completed: 6, total: 8, failures: 1, rejected: 3, tokens: 100,
+    }), theme);
+    const [row] = widget.render(80);
+    assert.ok(row.includes(theme.fg("warning", " · 1 failed")));
+    assert.match(stripVTControlCharacters(row), /7\/8 · 1 failed · 3 rejected · Review · 100 tokens$/);
+    for (let width = 0; width <= 80; width++) {
+        const lines = widget.render(width);
+        assert.equal(lines.length, 1);
+        assert.ok(displayWidth(lines[0]) <= width);
+    }
+    assert.match(stripVTControlCharacters(widget.render(26)[0]), /^Dreaming 7\/8 · 1 failed/);
+});
+
 test("dreaming prioritizes a compact remaining time ahead of usage and model", () => {
     const status = {phase: "Read", total: 4, etaSeconds: 15000, tokens: 123, model: "local/one"};
     const widget = new DreamingWidget(() => status, theme);

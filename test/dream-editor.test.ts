@@ -4,7 +4,7 @@ import {
     createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type Context,
 } from "@earendil-works/pi-ai";
 import {ModelRegistry, ModelRuntime, type ExtensionContext, type UsageRecord} from "@earendil-works/pi-coding-agent";
-import {DreamEditor, DreamRejected} from "../src/memory/DreamEditor.js";
+import {DreamEditor, DreamRejected, DreamSubmissionFailure} from "../src/memory/DreamEditor.js";
 import {SessionTooLarge} from "../src/memory/MemoryAgent.js";
 import type {Evidence} from "../src/memory/MemoryHistory.js";
 import type {Lookup, Snapshot, Source} from "../src/memory/MemoryStore.js";
@@ -110,7 +110,9 @@ test("unread, ungrounded, stale, unrelated, broken and review-rejected proposals
         fetchPage, {edits: [{...put, evidence: [0]}]},
     ]);
     for (let i = 0; i < 2; i++) await assert.rejects(f.extract(8), DreamRejected);
-    for (let i = 0; i < 6; i++) await assert.rejects(f.propose(8), DreamRejected);
+    await assert.rejects(f.propose(8), DreamRejected);
+    await assert.rejects(f.propose(8), DreamSubmissionFailure); // Empty evidence violates the response schema.
+    for (let i = 0; i < 4; i++) await assert.rejects(f.propose(8), DreamRejected);
     await assert.rejects(f.propose(2), DreamRejected);
     assert.equal(f.requests.length, 22);
 });
@@ -154,7 +156,7 @@ test("a complete oversized dialogue is deferred before dispatch, and navigation 
 test("provider overflow defers the session but other provider errors remain fatal", async () => {
     const f = await fixture([new Error("prompt is too long"), {truncated: true}, new Error("provider offline")]);
     await assert.rejects(f.propose(8), SessionTooLarge);
-    await assert.rejects(f.propose(8), DreamRejected);
+    await assert.rejects(f.propose(8), DreamSubmissionFailure);
     await assert.rejects(f.propose(8), /model request failed/);
     assert.equal(f.usage.length, 3);
 });

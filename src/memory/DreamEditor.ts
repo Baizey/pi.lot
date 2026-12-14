@@ -49,13 +49,22 @@ const reviewResult = Type.Object({
 }, {additionalProperties: false});
 
 type Phase = NonNullable<MemoryAgentOptions<unknown>["dreamPhase"]>;
-type Rejection = `${Phase} ${InvalidMemorySubmission["reason"]}` | `review ${NonNullable<Static<typeof reviewResult>["reason"]>}`
+type Rejection = `review ${NonNullable<Static<typeof reviewResult>["reason"]>}`
     | "read evidence" | "edit evidence" | "edit unread page" | "edit duplicate" | "edit validation" | "review veto";
 
 export class DreamRejected extends Error {
     // Only the closed reason vocabulary is suitable for the journal, never the raw error.
-    constructor(message: string, readonly reason: Rejection = "edit validation", cause?: InvalidMemorySubmission) {
-        super(message, {cause});
+    constructor(message: string, readonly reason: Rejection = "edit validation") {
+        super(message);
+    }
+}
+
+export class DreamSubmissionFailure extends Error {
+    readonly reason: `${Phase} ${InvalidMemorySubmission["reason"]}`;
+
+    constructor(phase: Phase, cause: InvalidMemorySubmission) {
+        super(cause.message, {cause});
+        this.reason = `${phase} ${cause.reason}`;
     }
 }
 
@@ -180,7 +189,7 @@ export class DreamEditor {
             return result;
         } catch (error) {
             if (error instanceof InvalidMemorySubmission) {
-                throw new DreamRejected(error.message, `${options.dreamPhase} ${error.reason}`, error);
+                throw new DreamSubmissionFailure(options.dreamPhase, error);
             }
             throw error;
         }

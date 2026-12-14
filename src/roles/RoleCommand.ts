@@ -25,7 +25,7 @@ export class RoleCommand {
                             return;
                         }
                         const picks = [{value: "none", label: "None"}, ...options.map(({id, label}) => ({value: id, label}))];
-                        const picked = await chooseFromCatalog(ctx.ui, "Role", picks, active?.id ?? "none");
+                        const picked = await chooseFromCatalog(ctx, "Role", picks, active?.id ?? "none");
                         if (picked === undefined) return;
                         target = picked;
                     }

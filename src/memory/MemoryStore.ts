@@ -1,10 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import {isDeepStrictEqual} from "node:util";
 import {SqliteDatabase} from "../storage/sqlite.js";
 
 export type Source = {sessionId: string; entryId: string; fingerprint: string};
-export type Page = {id: string; title: string; content: string; revision: number; sources: Source[]};
+export type Page = {id: string; title: string; content: string; revision: number};
 export type Snapshot = {revision: number; landing: string; pages: Page[]};
 export type Change =
     | {kind: "put"; id?: string; title: string; content: string; sources?: Source[]}
@@ -17,6 +16,12 @@ export type Lookup = {
     outcome: "answered" | "partial" | "unanswered" | "failed";
 };
 
+export class PrivateSourceError extends Error {
+    constructor() {
+        super("Source session IDs are private.");
+    }
+}
+
 export const PAGE_LIMITS = {title: 100, body: 2_000, landing: 4_000} as const;
 const MAX_PAGES = 500;
 const MAX_LOOKUPS = 500;
@@ -24,7 +29,12 @@ const MAX_PURPOSE = 500;
 
 /** Replay the whole proposal against its base, including forward links and simultaneous renames. */
 export function applyChanges(snapshot: Snapshot, changes: Change[]): Snapshot {
+    return stageChanges(snapshot, changes).wiki;
+}
+
+function stageChanges(snapshot: Snapshot, changes: Change[]) {
     const revision = snapshot.revision + 1;
+    const replacements = new Map<string, Source[]>();
     const original = new Map(snapshot.pages.map(page => [page.id, page]));
     const pages = new Map(original);
     let landing = snapshot.landing;
@@ -38,12 +48,13 @@ export function applyChanges(snapshot: Snapshot, changes: Change[]): Snapshot {
         if (change.id !== undefined && !existing) throw new Error(`Unknown memory page ID: ${change.id}`);
         if (change.kind === "delete") {
             pages.delete(change.id);
+            replacements.set(change.id, []);
             continue;
         }
         // A replay at publication must give staged creations the same IDs. Never reuse a deleted ID.
         const id = existing?.id ?? `${revision}:${++created}`;
-        pages.set(id, {id, title: change.title, content: change.content, revision: existing?.revision ?? 0,
-            sources: change.sources ?? existing?.sources ?? []});
+        pages.set(id, {id, title: change.title, content: change.content, revision: existing?.revision ?? 0});
+        if (change.sources !== undefined) replacements.set(id, change.sources.map(checkedSource));
     }
 
     if (pages.size > MAX_PAGES) throw new Error(`Memory is limited to ${MAX_PAGES} pages; consolidate pages first.`);
@@ -80,12 +91,12 @@ export function applyChanges(snapshot: Snapshot, changes: Change[]): Snapshot {
         const before = original.get(page.id);
         total += [...page.title].length;
         const content = linked(page.content, page.title, PAGE_LIMITS.body);
-        const sources = page.sources.map(checkedSource);
-        const unchanged = before && before.title === page.title && before.content === content && isDeepStrictEqual(before.sources, sources);
-        return {...page, content, sources, revision: unchanged ? page.revision : page.revision + 1};
+        // A page revision identifies the text available to a reader, not its private evidence.
+        const unchanged = before && before.title === page.title && before.content === content;
+        return {id: page.id, title: page.title, content, revision: unchanged ? page.revision : page.revision + 1};
     });
     if (total > 500_000) throw new Error("Published memory exceeds 500000 characters including titles and landing page; consolidate pages first.");
-    return {revision, landing, pages: result};
+    return {wiki: {revision, landing, pages: result}, replacements};
 }
 
 function checkIdentity(value: string): void {
@@ -99,6 +110,20 @@ function checkedSource({sessionId, entryId, fingerprint}: Source): Source {
     checkIdentity(entryId);
     checkIdentity(fingerprint);
     return {sessionId, entryId, fingerprint};
+}
+
+/** Short custom IDs are tokens, not arbitrary substrings of ordinary words. */
+function privatePatterns(ids: Set<string>, text: string): RegExp[] {
+    const folded = text.toLowerCase();
+    const patterns: RegExp[] = [];
+    for (const id of ids) {
+        checkIdentity(id);
+        if (!folded.includes(id.toLowerCase())) continue;
+        const literal = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const source = id.length < 8 ? "(?<![\\p{L}\\p{N}])" + literal + "(?![\\p{L}\\p{N}])" : literal;
+        if (new RegExp(source, "iu").test(text)) patterns.push(new RegExp(source, "giu"));
+    }
+    return patterns;
 }
 
 export class MemoryStore {
@@ -128,26 +153,41 @@ export class MemoryStore {
     snapshot(): Snapshot {
         return this.db.transaction(() => {
             const wiki = this.db.prepare("SELECT revision,landing FROM memory_wiki WHERE singleton=1").get() as {revision: number; landing: string};
-            const rows = this.db.prepare("SELECT id,title,content,revision,sources FROM memory_pages ORDER BY rowid").all() as
-                {id: string; title: string; content: string; revision: number; sources: string}[];
-            return {...wiki, pages: rows.map(row => ({...row, sources: JSON.parse(row.sources) as Source[]}))};
+            const pages = this.db.prepare("SELECT id,title,content,revision FROM memory_pages ORDER BY rowid").all() as Page[];
+            return {...wiki, pages};
         })();
     }
 
-    publish(base: number, changes: Change[], processed: Source[] = []): void {
-        this.db.transaction(() => {
+    /** Private editor input; never part of a navigation snapshot. */
+    sources(pageId: string): Source[] {
+        return this.db.prepare(`SELECT sessionId,entryId,fingerprint FROM memory_page_sources
+            WHERE pageId=? ORDER BY position`).all(pageId) as Source[];
+    }
+
+    publish(base: number, changes: Change[], processed: Source[] = []): Snapshot {
+        return this.db.transaction(() => {
             const current = this.snapshot();
             if (current.revision !== base) throw new Error("Stale memory revision; reload the wiki and review the changes again.");
-            const next = applyChanges(current, changes);
+            if (changes.length) this.checkPrivateIds(changes, processed);
+            const {wiki: next, replacements} = stageChanges(current, changes);
             this.db.prepare("UPDATE memory_wiki SET revision=?,landing=? WHERE singleton=1").run(next.revision, next.landing);
             if (changes.length) {
-                // Replacing the bounded live set allows title swaps without transient uniqueness violations.
+                // The deferred page FK keeps omitted evidence intact during title swaps.
                 this.db.exec("DELETE FROM memory_pages");
-                const insert = this.db.prepare("INSERT INTO memory_pages(id,title,content,revision,sources) VALUES (?,?,?,?,?)");
+                const insert = this.db.prepare("INSERT INTO memory_pages(id,title,content,revision) VALUES (?,?,?,?)");
                 const remember = this.db.prepare("INSERT INTO memory_revisions(id,revision) VALUES (?,?) ON CONFLICT DO NOTHING");
                 for (const page of next.pages) {
-                    insert.run(page.id, page.title, page.content, page.revision, JSON.stringify(page.sources));
+                    insert.run(page.id, page.title, page.content, page.revision);
                     remember.run(page.id, page.revision);
+                }
+                const clear = this.db.prepare("DELETE FROM memory_page_sources WHERE pageId=?");
+                const add = this.db.prepare(`INSERT INTO memory_page_sources(pageId,position,sessionId,entryId,fingerprint)
+                    VALUES (?,?,?,?,?)`);
+                for (const [id, sources] of replacements) {
+                    clear.run(id);
+                    for (const [index, source] of sources.entries()) {
+                        add.run(id, index, source.sessionId, source.entryId, source.fingerprint);
+                    }
                 }
             }
             const mark = this.db.prepare("INSERT INTO memory_processed(sessionId,entryId,fingerprint) VALUES (?,?,?) ON CONFLICT DO NOTHING");
@@ -155,6 +195,7 @@ export class MemoryStore {
                 const {sessionId, entryId, fingerprint} = checkedSource(source);
                 mark.run(sessionId, entryId, fingerprint);
             }
+            return next;
         }).immediate();
     }
 
@@ -201,10 +242,60 @@ export class MemoryStore {
         })();
     }
 
+    /** Use all prior sources, including pages fetched but not cited by the editor. */
+    private privateIds(extra: Source[] = []): Set<string> {
+        const ids = this.db.prepare(`SELECT sessionId FROM memory_page_sources
+            UNION SELECT sessionId FROM memory_processed`).pluck().all() as string[];
+        return new Set([...ids, ...extra.map(source => source.sessionId)]);
+    }
+
+    private checkPrivateIds(changes: Change[], processed: Source[]): void {
+        const ids = this.privateIds(processed);
+        const fields: string[] = [];
+        for (const change of changes) {
+            if (change.kind === "delete") continue;
+            fields.push(change.content);
+            if (change.kind === "put") {
+                fields.push(change.title);
+                for (const source of change.sources ?? []) ids.add(source.sessionId);
+            }
+        }
+        if (privatePatterns(ids, fields.join("\0")).length) throw new PrivateSourceError();
+    }
+
+    /** The old editor could write source references as prose. Migrate those too, not just its JSON. */
+    private redactLegacyReferences(): void {
+        const wiki = this.snapshot();
+        const patterns = privatePatterns(this.privateIds(), [wiki.landing, ...wiki.pages.flatMap(p => [p.title, p.content])].join("\0"));
+        if (!patterns.length) return;
+        const redact = (text: string) => patterns.reduce((value, pattern) => value.replace(pattern, "…"), text);
+        const titles = new Set(wiki.pages.map(page => page.title));
+        const names = new Map<string, string>();
+        for (const page of wiki.pages) {
+            const clean = redact(page.title);
+            if (clean === page.title) continue;
+            let name = clean;
+            for (let n = 2; titles.has(name); n++) {
+                const suffix = " " + n;
+                name = [...clean].slice(0, PAGE_LIMITS.title - suffix.length).join("") + suffix;
+            }
+            names.set(page.title, name);
+            titles.add(name);
+        }
+        const rewrite = (text: string) => redact(text.replace(/\[\[([^\[\]]+)\]\]/g,
+            (link, target: string) => names.has(target) ? "[[" + names.get(target) + "]]" : link));
+        this.publish(wiki.revision, [
+            {kind: "landing", content: rewrite(wiki.landing)},
+            ...wiki.pages.map(({id, title, content}): Change => ({
+                kind: "put", id, title: names.get(title) ?? title, content: rewrite(content),
+            })),
+        ]);
+    }
+
     private migrate(): void {
         const version = this.db.prepare("PRAGMA user_version").pluck().get();
-        if (version === 2) return;
-        if (version !== 0 && version !== 1) throw new Error(`Unsupported memory database version: ${version}`);
+        if (version === 3) return;
+        if (version !== 0 && version !== 1 && version !== 2) throw new Error(`Unsupported memory database version: ${version}`);
         if (version === 0) {
             this.db.exec(`
                 CREATE TABLE memory_wiki(singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, landing TEXT NOT NULL);
@@ -221,7 +312,7 @@ export class MemoryStore {
             `);
         }
         // A pinned reader can finish after a rename or deletion. Retain revision keys, not old page bodies.
-        this.db.exec(`
+        if (version < 2) this.db.exec(`
             CREATE TABLE memory_revisions(id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(id,revision)) WITHOUT ROWID;
             INSERT INTO memory_revisions SELECT id,revision FROM memory_pages;
             CREATE TABLE memory_lookups(
@@ -235,5 +326,23 @@ export class MemoryStore {
             );
             PRAGMA user_version=2;
         `);
+        if (this.db.prepare("SELECT 1 FROM memory_pages WHERE json_type(sources) <> 'array' LIMIT 1").get()) {
+            throw new Error("Invalid memory page sources.");
+        }
+        // Preserve the full legacy array, including ordering and repeated references.
+        this.db.exec(`
+            CREATE TABLE memory_page_sources(
+                pageId TEXT NOT NULL REFERENCES memory_pages(id) DEFERRABLE INITIALLY DEFERRED,
+                position INTEGER NOT NULL, sessionId TEXT NOT NULL, entryId TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                PRIMARY KEY(pageId,position)
+            ) WITHOUT ROWID;
+            CREATE INDEX memory_page_sources_session ON memory_page_sources(sessionId);
+            INSERT INTO memory_page_sources(pageId,position,sessionId,entryId,fingerprint)
+                SELECT p.id,s.key,json_extract(s.value,'$.sessionId'),json_extract(s.value,'$.entryId'),json_extract(s.value,'$.fingerprint')
+                FROM memory_pages p, json_each(p.sources) s;
+            ALTER TABLE memory_pages DROP COLUMN sources;
+            PRAGMA user_version=3;
+        `);
+        if (version !== 0) this.redactLegacyReferences();
     }
 }

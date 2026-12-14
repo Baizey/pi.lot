@@ -40,7 +40,9 @@ import {RoleCommand} from "./roles/RoleCommand.js";
 import {RoleLibrary} from "./roles/RoleStore.js";
 import {roleManageTool, roleReadTool} from "./roles/RoleTools.js";
 import {PilotHumanWaits} from "./herdr/PilotHumanWaits.js";
-import {MemoryExtension} from "./memory/MemoryExtension.js";
+import {DreamingCommand} from "./commands/DreamingCommand.js";
+import {MemoryRuntime} from "./memory/MemoryRuntime.js";
+import {memoryTool} from "./memory/Librarian.js";
 
 export type PilotExtensionOptions = {
     createSessionRuntime?: (ctx: ExtensionContext) => PilotSessionRuntimeInterface;
@@ -68,7 +70,8 @@ export class PilotExtension {
     private readonly thinkingLevelUiRuntime: ThinkingLevelUiRuntime;
     private readonly builtinTools: readonly (BashTool | WebSearchTool | ReadTool | EditTool | WriteTool)[];
     private readonly archiveTools: ArchiveTools;
-    private readonly memory: MemoryExtension;
+    private readonly memory: MemoryRuntime;
+    private readonly lookup: ReturnType<typeof memoryTool>;
     private readonly roles = new RoleLibrary();
     private readonly roleLookup = roleReadTool(this.roles, this.displayRows);
     private readonly serverCommand: ServerCommand;
@@ -105,7 +108,8 @@ export class PilotExtension {
             new WriteTool(pi, runtimeProvider, this.displayRows),
         ];
         const server = new ServerService();
-        this.memory = new MemoryExtension(pi, undefined, this.displayRows);
+        this.memory = new MemoryRuntime(undefined, (usage) => pi.appendUsage(usage));
+        this.lookup = memoryTool(() => this.memory.open(), (usage) => pi.appendUsage(usage), this.displayRows);
         this.archiveTools = new ArchiveTools(pi, runtimeProvider, this.displayRows, {server});
         this.serverCommand = new ServerCommand(pi, server, (request) => this.humanWaits?.begin("server-auth", request));
         this.serverLifecycle = new ServerSessionLifecycle(pi, server, () => this.stopSession());
@@ -122,7 +126,7 @@ export class PilotExtension {
             new SubagentStopTool(pi, coordinator, this.displayRows),
         ];
         const toolProviders: SubagentToolProviders = {
-            builtins: () => [...this.builtinTools.map((tool) => tool.toolDefinition()), ...this.memory.childTools()],
+            builtins: () => [...this.builtinTools.map((tool) => tool.toolDefinition()), this.lookup],
             mcp: () => this.mcpExtension.toolDefinitions(),
             delegate: () => [...this.subagentTools.map((tool) => tool.toolDefinition()), this.roleLookup],
         };
@@ -152,7 +156,8 @@ export class PilotExtension {
         new DisplayCommand(this.pi, () => this.requireDisplayDefaults()).register();
         new SandboxingCommand(this.pi, runtimeProvider).register();
         this.serverCommand.register();
-        this.memory.register();
+        this.pi.registerTool(this.lookup);
+        new DreamingCommand(this.pi, this.memory, this.subagentRuntime).register();
         this.archiveTools.register();
         new CodemodeExtension(this.pi, this.displayRows).register();
         this.mcpExtension.register();
@@ -168,7 +173,6 @@ export class PilotExtension {
         this.pi.registerTool(roleManageTool(this.roles, () => this.serverLifecycle.scheduleRoleSync(), this.displayRows));
         new SubagentCompaction(this.pi, () => this.subagentRuntime.coordinator()).register();
         this.pi.on("before_agent_start", (event, ctx) => {
-            this.memory.refresh();
             if (event.messageType === "user") {
                 this.sessionRuntime?.policyRuntime.updatePolicyPrincipalContext(
                     ctx.sessionManager.getSessionId(),
@@ -236,7 +240,7 @@ export class PilotExtension {
     }
 
     private async closeSession(): Promise<void> {
-        this.memory.shutdown();
+        this.memory.cancel();
         this.humanWaits?.close();
         this.humanWaits = undefined;
         const runtime = this.sessionRuntime;

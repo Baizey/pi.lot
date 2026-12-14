@@ -1,10 +1,20 @@
 import {runAgentLoop, type AgentTool, type ThinkingLevel} from "@earendil-works/pi-agent-core";
-import {contentText, type Api, type Model} from "@earendil-works/pi-ai";
-import {convertToLlm, type ExtensionContext, type ToolDefinition, type UsageRecord} from "@earendil-works/pi-coding-agent";
+import {contentText, isContextOverflow, type Api, type Model} from "@earendil-works/pi-ai";
+import {
+    calculateContextTokens, convertToLlm, estimateTokens, type ExtensionContext, type ToolDefinition, type UsageRecord,
+} from "@earendil-works/pi-coding-agent";
 import type {TSchema} from "typebox";
 import {Check} from "typebox/value";
 
-type MemoryAgentOptions<T> = {
+export class SessionTooLarge extends Error {
+    constructor() {
+        super("The complete memory request does not fit the selected model's context window.");
+    }
+}
+
+export class InvalidMemorySubmission extends Error {}
+
+export type MemoryAgentOptions<T> = {
     model: Model<Api>;
     registry: ExtensionContext["modelRegistry"];
     thinkingLevel: ThinkingLevel;
@@ -31,7 +41,7 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
     const tools = opts.tools.map(({name, label, description, parameters, execute}) => {
         if (!NAVIGATION.has(name) || allowed.has(name)) throw new Error(`Invalid memory tool: ${name}`);
         allowed.add(name);
-        // These definitions close over a snapshot only. Agent-core calls them without a fifth (session) argument.
+        // Navigation uses host-bound reads, never a worker session. Agent-core omits the fifth (session) argument.
         return {name, label, description, parameters, execute: execute as AgentTool<any>["execute"]};
     });
     const system = [
@@ -61,7 +71,7 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
         ], {messages: [], tools}, {
             model, convertToLlm, toolExecution: "sequential",
             reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
-            cacheRetention: "none", maxRetries: 0, maxTokens: Math.min(model.maxTokens || 8192, 8192),
+            cacheRetention: "none", maxRetries: 0,
         }, (event) => {
             if (event.type === "turn_start" || event.type === "tool_execution_start") signal.throwIfAborted();
             if (event.type !== "message_end" || event.message.role !== "assistant") return;
@@ -69,26 +79,41 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
             onUsage?.({kind: "memory", provider, model: dispatched, usage});
             signal.throwIfAborted();
             if (stopReason === "aborted") throw new DOMException("Memory request aborted", "AbortError");
+            if (isContextOverflow(event.message, model.contextWindow)) throw new SessionTooLarge();
+            if (stopReason === "length") throw new InvalidMemorySubmission("Memory submission was truncated.");
             if (stopReason !== "stop" && stopReason !== "toolUse") {
                 throw new Error(`Memory model request failed (${model.provider}/${model.id}, ${stopReason})`);
             }
             const calls = content.filter((part) => part.type === "toolCall");
-            if (calls.some((call) => !allowed.has(call.name))) throw new Error("Memory tool not allowed");
-            if (calls.length > 8) throw new Error("Too many memory tool calls in one response");
-            if (++turns >= maxTurns && calls.length) throw new Error("Memory agent turn limit reached");
-        }, signal, registry.streamSimple.bind(registry));
+            if (calls.some((call) => !allowed.has(call.name))) throw new InvalidMemorySubmission("Memory tool not allowed");
+            if (calls.length > 8) throw new InvalidMemorySubmission("Too many memory tool calls in one response");
+            if (++turns >= maxTurns && calls.length) throw new InvalidMemorySubmission("Memory agent turn limit reached");
+        }, signal, (selected, context, options) => {
+            signal.throwIfAborted();
+            // Check the actual transcript, including tool schemas, fetched pages and prior usage, on every turn.
+            // Pi estimates text at four characters/token; allow headroom for JSON and provider framing.
+            let input = 0;
+            for (const message of context.messages) {
+                input += Math.ceil(estimateTokens(message) * 1.25) + 12;
+                if (message.role === "assistant") input = Math.max(input, calculateContextTokens(message.usage));
+            }
+            const limit = Math.min(selected.maxTokens || 8192, 8192);
+            const maxTokens = Math.min(limit, selected.contextWindow - input);
+            if (maxTokens < Math.min(limit, 1024)) throw new SessionTooLarge();
+            return registry.streamSimple(selected, context, {...options, maxTokens});
+        });
         const messages = await Promise.race([run, cancelled]);
         signal.throwIfAborted();
         const last = messages.at(-1);
-        if (last?.role !== "assistant" || last.stopReason !== "stop") throw new Error("Missing memory submission");
+        if (last?.role !== "assistant" || last.stopReason !== "stop") throw new InvalidMemorySubmission("Missing memory submission");
         let input: unknown;
         try {
             input = JSON.parse(contentText(last.content));
         } catch {
             // Parser diagnostics may include private model output.
-            throw new Error("Invalid memory submission: expected JSON");
+            throw new InvalidMemorySubmission("Invalid memory submission: expected JSON");
         }
-        if (!Check(submit.parameters, input)) throw new Error("Invalid memory submission: schema mismatch");
+        if (!Check(submit.parameters, input)) throw new InvalidMemorySubmission("Invalid memory submission: schema mismatch");
         return submit.accept(input);
     } finally {
         onUsage = undefined;

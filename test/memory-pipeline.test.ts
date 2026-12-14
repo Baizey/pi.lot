@@ -6,6 +6,7 @@ import test, {type TestContext} from "node:test";
 import {setImmediate} from "node:timers/promises";
 import {SessionManager, type ExtensionContext} from "@earendil-works/pi-coding-agent";
 import {DreamEditor, DreamRejected} from "../src/memory/DreamEditor.js";
+import {MemoryAgentTimeout} from "../src/memory/MemoryAgent.js";
 import type {Evidence} from "../src/memory/MemoryHistory.js";
 import {MemoryRuntime} from "../src/memory/MemoryRuntime.js";
 import type {Change} from "../src/memory/MemoryStore.js";
@@ -39,7 +40,7 @@ function fixture(t: TestContext, readers: number) {
     const settings = {...runtime.settings(), readers};
     runtime.save(settings);
     const dream = (signal?: AbortSignal) => runtime.dream(ctx, {settings, model: "fake/dream", signal});
-    return {dream, editor, number, sessions};
+    return {dream, editor, number, sessions, runtime};
 }
 
 test("bounded readers finish out of order while one chronological writer sees each prior commit", async t => {
@@ -102,6 +103,65 @@ test("queued corrections and reader rejections defer only their own sessions and
     writes.length = 0;
     assert.match(await dream(), /2 sessions processed/);
     assert.deepEqual(writes, [2, 3]);
+});
+
+test("a later reader timeout cannot cancel the writer or sibling sessions; it retries on the next run", async t => {
+    const {dream, editor, number, runtime} = fixture(t, 3);
+    const writing = gate();
+    const stalled = gate();
+    const writes: number[] = [];
+    let retry = false;
+    t.mock.method(editor, "extract", async (...[, , entries, , usage]: Parameters<DreamEditor["extract"]>) => {
+        usage({kind: "memory", model: "reader", provider: "offline", usage: {
+            input: 10, output: 1, totalTokens: 11, cacheRead: 0, cacheWrite: 0,
+            cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0},
+        }});
+        if (!retry && number(entries) === 2) {
+            await writing.ready;
+            stalled.open();
+            throw new MemoryAgentTimeout("read");
+        }
+        return {entries};
+    });
+    t.mock.method(editor, "propose", async (...[, , , reading, , signal]: Parameters<DreamEditor["propose"]>) => {
+        if (number(reading.entries) === 1) {
+            writing.open();
+            await stalled.ready;
+            await setImmediate();
+            assert.equal(signal.aborted, false);
+        }
+        writes.push(number(reading.entries));
+        return [];
+    });
+    assert.match(await dream(), /3 sessions processed.*1 timed out \(1 read\).*44 tokens \(11 on uncommitted sessions\)/);
+    assert.deepEqual(writes, [1, 3, 4]);
+    assert.match(runtime.history()[0], /1 timed out \(1 read\)/);
+    retry = true;
+    writes.length = 0;
+    await dream();
+    assert.deepEqual(writes, [2]);
+});
+
+test("isolated writer deadlines and validation failures have private, phase-specific reasons", async t => {
+    const {dream, editor, number, runtime} = fixture(t, 2);
+    t.mock.method(editor, "extract", async (...[, , entries]: Parameters<DreamEditor["extract"]>) => ({entries}));
+    t.mock.method(editor, "propose", async (...[, , , reading]: Parameters<DreamEditor["propose"]>) => {
+        const n = number(reading.entries);
+        if (n === 1) throw new MemoryAgentTimeout("edit");
+        if (n === 2) throw new DreamRejected("private-model-text", "review unsupported");
+        if (n === 3) throw new MemoryAgentTimeout("review");
+        return [];
+    });
+    const result = await dream();
+    assert.match(result, /1 session processed.*1 rejected \(1 review unsupported\).*2 timed out \(1 edit, 1 review\)/);
+    assert.doesNotMatch(JSON.stringify([result, runtime.history()]), /private-model-text|session-\d/);
+});
+
+test("a sustained stall stops further spending rather than timing out the whole inventory", async t => {
+    const {dream, editor} = fixture(t, 1);
+    const read = t.mock.method(editor, "extract", async () => { throw new MemoryAgentTimeout("read"); });
+    await assert.rejects(dream(), /Three sessions timed out.*\nStopped.*3 timed out.*1 unfinished/);
+    assert.equal(read.mock.callCount(), 3);
 });
 
 test("one reader alternates extraction and writing without lookahead", async t => {

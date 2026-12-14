@@ -43,7 +43,21 @@ export type DreamReading = {
     observations?: Static<typeof extraction>["observations"];
 };
 
-export class DreamRejected extends Error {}
+const reviewResult = Type.Object({
+    accept: Type.Boolean(),
+    reason: Type.Optional(Type.Enum(["unsupported", "correction", "stale", "disclosure", "loss", "other"])),
+}, {additionalProperties: false});
+
+type Phase = NonNullable<MemoryAgentOptions<unknown>["dreamPhase"]>;
+type Rejection = `${Phase} ${InvalidMemorySubmission["reason"]}` | `review ${NonNullable<Static<typeof reviewResult>["reason"]>}`
+    | "read evidence" | "edit evidence" | "edit unread page" | "edit duplicate" | "edit validation" | "review veto";
+
+export class DreamRejected extends Error {
+    // Only the closed reason vocabulary is suitable for the journal, never the raw error.
+    constructor(message: string, readonly reason: Rejection = "edit validation", cause?: InvalidMemorySubmission) {
+        super(message, {cause});
+    }
+}
 
 /** A session is interpreted as a whole before consulting the wiki. Only the host can publish changes. */
 export class DreamEditor {
@@ -61,9 +75,9 @@ export class DreamEditor {
         // Leave room to fetch a page and submit. Small budgets combine reading and editing.
         if (settings.maxTurns < 4) return {entries};
         const observations = await this.round({
-            ...agentOptions(ctx, settings, signal, onUsage), maxTurns: 1, tools: [],
+            ...agentOptions(ctx, settings, signal, onUsage), dreamPhase: "read", maxTurns: 1, tools: [],
             system: instructions + "\nRead the complete chronological dialogue through the last correction before extracting. "
-                + "Write compact candidate notes, including corrections and their reasons. Cite new supporting indices in evidence; "
+                + "Write compact candidate notes, including corrections and their reasons. Cite only numeric index values with processed=false in evidence; "
                 + "list other indices needed to interpret or challenge the note (including processed context) in context.",
             prompt: JSON.stringify({evidence: dialogue(entries)}),
             submit: {
@@ -73,9 +87,9 @@ export class DreamEditor {
             },
         });
         for (const observation of observations) {
-            for (const index of observation.evidence) requireFresh(entries, index);
+            for (const index of observation.evidence) requireFresh(entries, index, "read");
             for (const index of observation.context ?? []) {
-                if (!entries[index]) throw new DreamRejected("Unknown dream context index.");
+                if (!entries[index]) throw new DreamRejected("Unknown dream context index.", "read evidence");
             }
         }
         return {entries, observations};
@@ -104,14 +118,18 @@ export class DreamEditor {
             if (!provenance.has(id)) provenance.set(id, sourcesFor?.(id) ?? []);
             return provenance.get(id)!;
         };
+        const hasPages = snapshot.pages.length > 0;
         const edits = await this.round({
-            ...common, maxTurns: settings.maxTurns - Number(observations !== undefined) - Number(review),
-            system: instructions + "\nIntegrate only useful new information. Search for related topics, fetch before changing or deleting, "
-                + "and keep prior facts not superseded. Use original for an existing title, omit it for a new page. Supply full replacement text. "
-                + "Cite supporting evidence indices per put, never context indices. Optional merge lists other fetched titles whose knowledge this put fully absorbs; they will be deleted. "
+            ...common, dreamPhase: "edit", maxTurns: settings.maxTurns - Number(observations !== undefined) - Number(review),
+            system: instructions + "\nIntegrate only useful new information. "
+                + (hasPages
+                    ? "Search for related topics. Fetch before changing or merging. Set original to the exact fetched title even if unchanged. Keep prior facts not superseded. "
+                        + "Optional merge lists other fetched titles whose knowledge this put fully absorbs; they will be deleted. "
+                    : "The wiki is empty. Create pages directly without navigation. ")
+                + "Omit original for a new page. Supply full replacement text. Cite only numeric indices from the supplied evidence arrays, not observation positions or context. "
                 + "Use lookup hints to spot ambiguous terms, misinterpretations and missing links. Fetched or cited revisions may be stale; neither citations nor popularity prove correctness or priority. Use short titles like Projects / Name / Topic "
-                + "and [[Exact title]] links. The landing page is a small navigation map, not a place for new claims.",
-            tools: navigationTools(snapshot, page => fetched.set(page.title, page), sourcesFor && readSources),
+                + "and [[Exact title]] links only to existing or newly created pages. The landing page is a navigation map; only update it alongside a grounded put.",
+            tools: hasPages ? navigationTools(snapshot, page => fetched.set(page.title, page), sourcesFor && readSources) : [],
             prompt: JSON.stringify({
                 ...(observations ? {observations} : {evidence: dialogue(entries)}),
                 landing: snapshot.landing, lookupHints: lookupHints(lookups, snapshot),
@@ -136,8 +154,8 @@ export class DreamEditor {
         // Restart from original evidence, not the extractor's interpretation or the editor's tool history.
         report?.("Verifying edits");
         const before = snapshot.pages.filter(p => changes.some(change => "id" in change && change.id === p.id));
-        const accepted = await this.round({
-            ...common, maxTurns: 1, tools: [],
+        const verdict = await this.round({
+            ...common, dreamPhase: "review", maxTurns: 1, tools: [],
             system: instructions + "\nIndependently verify each change against its citations, the entire conversation through the last correction, and prior pages. "
                 + "Reject unsupported claims, ignored user corrections, stale guidance, disclosure or destructive loss of knowledge.",
             prompt: JSON.stringify({
@@ -145,22 +163,25 @@ export class DreamEditor {
                 priorPages: before.map(({title, content}) => ({title, content})),
             }),
             submit: {
-                description: "Accept or reject all edits together.",
-                parameters: Type.Object({accept: Type.Boolean()}, {additionalProperties: false}),
-                accept: (result: {accept: boolean}) => result.accept,
+                description: "Accept or reject all edits together. When rejecting, include the primary reason code.",
+                parameters: reviewResult,
+                accept: (result: Static<typeof reviewResult>) => result,
             },
         });
-        if (!accepted) throw new DreamRejected("Dream review rejected the edits.");
+        if (!verdict.accept) throw new DreamRejected("Dream review rejected the edits.",
+            verdict.reason ? `review ${verdict.reason}` : "review veto");
         return changes;
     }
 
-    private async round<T>(options: MemoryAgentOptions<T>): Promise<T> {
+    private async round<T>(options: MemoryAgentOptions<T> & {dreamPhase: Phase}): Promise<T> {
         try {
             const result = await this.run(options);
             options.signal.throwIfAborted();
             return result;
         } catch (error) {
-            if (error instanceof InvalidMemorySubmission) throw new DreamRejected(error.message);
+            if (error instanceof InvalidMemorySubmission) {
+                throw new DreamRejected(error.message, `${options.dreamPhase} ${error.reason}`, error);
+            }
             throw error;
         }
     }
@@ -173,19 +194,19 @@ export class DreamEditor {
         const touched = new Set<string>();
         const take = (title: string) => {
             const page = fetched.get(title);
-            if (!page) throw new DreamRejected("Editing an unread page is not allowed.");
-            if (touched.has(title)) throw new DreamRejected("A dream may edit each page only once.");
+            if (!page) throw new DreamRejected("Editing an unread page is not allowed.", "edit unread page");
+            if (touched.has(title)) throw new DreamRejected("A dream may edit each page only once.", "edit duplicate");
             touched.add(title);
             return page;
         };
         for (const edit of edits) {
             if (edit.kind === "landing") {
-                if (touched.has("")) throw new DreamRejected("Duplicate landing page edit.");
+                if (touched.has("")) throw new DreamRejected("Duplicate landing page edit.", "edit duplicate");
                 touched.add("");
                 changes.push(edit);
                 continue;
             }
-            if (!edit.evidence.length) throw new DreamRejected("A page needs fresh evidence.");
+            if (!edit.evidence.length) throw new DreamRejected("A page needs fresh evidence.", "edit evidence");
             const previous = edit.original === undefined ? undefined : take(edit.original);
             const sources = new Map<string, Source>();
             const add = (source: Source) => sources.set(JSON.stringify([source.sessionId, source.entryId, source.fingerprint]), source);
@@ -196,12 +217,12 @@ export class DreamEditor {
                 changes.push({kind: "delete", id: page.id});
             }
             for (const index of edit.evidence) {
-                if (allowed && !allowed.has(index)) throw new DreamRejected("Unselected dream evidence index.");
-                add(requireFresh(entries, index));
+                if (allowed && !allowed.has(index)) throw new DreamRejected("Unselected dream evidence index.", "edit evidence");
+                add(requireFresh(entries, index, "edit"));
             }
             changes.push({kind: "put", id: previous?.id, title: edit.title, content: edit.content, sources: [...sources.values()]});
         }
-        if (!changes.some(change => change.kind === "put")) throw new DreamRejected("No grounded page changes.");
+        if (!changes.some(change => change.kind === "put")) throw new DreamRejected("No grounded page changes.", "edit evidence");
         return changes;
     }
 }
@@ -216,9 +237,9 @@ function dialogue(entries: Evidence[]) {
     return entries.map(({source, text, processed}, index) => ({index, entry: source.entryId, processed, text}));
 }
 
-function requireFresh(entries: Evidence[], index: number): Source {
+function requireFresh(entries: Evidence[], index: number, phase: "read" | "edit"): Source {
     const entry = entries[index];
-    if (!entry || entry.processed) throw new DreamRejected("Unknown or previously processed dream evidence index.");
+    if (!entry || entry.processed) throw new DreamRejected("Unknown or previously processed dream evidence index.", `${phase} evidence`);
     return entry.source;
 }
 

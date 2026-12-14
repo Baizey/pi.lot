@@ -57,7 +57,7 @@ export class PersonaCommand {
                             {value: "save", label: "Save as default", action: true},
                             {value: "reset", label: "Reload saved default", action: true},
                         ];
-                        const picked = await chooseFromCatalog(ctx.ui, "Persona", options, active?.id ?? "off");
+                        const picked = await chooseFromCatalog(ctx, "Persona", options, active?.id ?? "off");
                         if (picked === undefined) return;
                         choice = picked;
                     }

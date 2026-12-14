@@ -1,4 +1,4 @@
-import {createHash} from "node:crypto";
+import {createHash, type Hash} from "node:crypto";
 import {constants, type BigIntStats} from "node:fs";
 import {lstat, open, readdir, realpath, type FileHandle} from "node:fs/promises";
 import path from "node:path";
@@ -7,260 +7,414 @@ import {CHILD_SESSION_DIRECTORY} from "../sessions/ChildSessionStorage.js";
 import {isNativeSessionId, SessionIdentity} from "../sessions/SessionIdentity.js";
 import type {MemoryStore, Source} from "./MemoryStore.js";
 
-type Evidence = {source: Source; text: string};
-type Batch = {entries: Evidence[]; pending: number; skipped: number};
-type Scan = {entries: Evidence[]; remaining: Source[]; full: boolean};
-const MAX_ENTRIES = 128;
+export type Evidence = {source: Source; text: string; processed: boolean};
+type SessionMetadata = {sessionId: string; started: number; digest: string; parentFile?: string};
+export type HistorySession = SessionMetadata & {
+    file: string; inode: string; size: number; stamp: string; parentId?: string;
+};
+type Inventory = {sessions: HistorySession[]; excluded: number; skipped: number; oversized: number; unchanged: number};
+type Index = SessionMetadata & {remaining: Source[]};
 
-/** Only publication checkpoints evidence. This disposable index holds no transcript text. */
-export async function collectHistory(
-    store: MemoryStore, directories: string[], signal: AbortSignal, maxChars: number,
-): Promise<Batch> {
+export class HistoryUnavailable extends Error {
+    constructor(message = "Invalid or ambiguous session.", readonly tooLarge = false) {
+        super(message);
+    }
+}
+
+/** A run observes each native file once. Only publication, never the scan index, checkpoints dialogue. */
+export async function discoverHistory(
+    store: MemoryStore, directories: string[], signal: AbortSignal, report?: (message: string) => void,
+): Promise<Inventory> {
     signal.throwIfAborted();
-    if (!Number.isSafeInteger(maxChars) || maxChars < 64) throw new RangeError("History needs at least 64 characters.");
-    const batch: Batch = {entries: [], pending: 0, skipped: 0};
+    const result: Inventory = {sessions: [], excluded: 0, skipped: 0, oversized: 0, unchanged: 0};
     const root = path.resolve(getAgentDir(), "sessions");
     const locations = new Set<string>();
     for (const directory of directories) {
         signal.throwIfAborted();
-        if (!directory || path.basename(directory) === CHILD_SESSION_DIRECTORY) continue;
+        if (!directory || childDirectory(directory)) continue;
         try {
             locations.add(await realpath(directory));
         } catch (error) {
             if (!isFileError(error)) throw error;
-            if (error.code !== "ENOENT") batch.skipped++;
+            if (error.code !== "ENOENT") result.skipped++;
         }
     }
     for (const entry of await list(root)) {
         if (entry.isDirectory()) locations.add(path.join(root, entry.name));
     }
-    store.db.exec(`CREATE TABLE IF NOT EXISTS memory_history_cache(
-        file TEXT PRIMARY KEY, stamp TEXT NOT NULL, remaining TEXT NOT NULL
-    ) WITHOUT ROWID`);
-    const cached = store.db.prepare("SELECT remaining FROM memory_history_cache WHERE file=? AND stamp=?");
-    const save = store.db.prepare("INSERT OR REPLACE INTO memory_history_cache(file,stamp,remaining) VALUES (?,?,?)");
-    const seenFiles = new Set<string>();
-    let room = maxChars;
-    for (const directory of [...locations].sort()) {
+
+    const cache = new HistoryCache(store);
+    const seen = new Set<string>();
+    const candidates = new Map<string, {session: HistorySession; pending: boolean} | null>();
+    let lastReport = Date.now();
+    for (const directory of locations) {
         signal.throwIfAborted();
-        if (path.basename(directory) === CHILD_SESSION_DIRECTORY) continue;
-        const files = (await list(directory)).filter(entry => entry.isFile() && entry.name.endsWith(".jsonl"));
-        for (const file of files.map(entry => path.join(directory, entry.name)).sort()) {
+        if (childDirectory(directory)) continue;
+        for (const entry of await list(directory)) {
             signal.throwIfAborted();
+            if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+            const file = path.join(directory, entry.name);
+            if (report && Date.now() - lastReport >= 250) {
+                report(`Scanning history · ${seen.size} files · ${result.excluded} children excluded`);
+                lastReport = Date.now();
+            }
             try {
                 const stat = await lstat(file, {bigint: true});
-                const stamp = fileStamp(stat, maxChars);
-                const key = `${stat.dev}:${stat.ino}`;
-                if (seenFiles.has(key)) continue;
-                seenFiles.add(key);
-                const hit = cached.get(file, stamp) as {remaining: string} | undefined;
-                if (hit) {
-                    const indexed = JSON.parse(hit.remaining) as Source[];
-                    const pending = indexed.filter(source => !store.processed(source));
-                    if (!room || !pending.length) {
-                        batch.pending += pending.length;
-                        if (pending.length !== indexed.length) save.run(file, stamp, JSON.stringify(pending));
-                        continue;
-                    }
+                const inode = fileIdentity(stat);
+                if (seen.has(inode)) continue;
+                seen.add(inode);
+                const stamp = fileStamp(stat);
+                let index = cache.get(file, stamp);
+                if (index === undefined) {
+                    const scan = await scanSession(store, file, stat, signal);
+                    index = scan?.index ?? null;
+                    // New checkpoints are whole entries. Do not cache a still-pending legacy slice
+                    // decision: another publication can complete its coverage without that whole key.
+                    if (!scan || scan.cacheable) cache.save(file, stamp, index);
                 }
-                const scan = await readSession(file, stamp, store, signal, maxChars, room, MAX_ENTRIES - batch.entries.length);
-                const remaining = JSON.stringify(scan.remaining);
-                if (hit?.remaining !== remaining) save.run(file, stamp, remaining);
-                batch.pending += scan.remaining.length;
-                batch.entries.push(...scan.entries);
-                room = scan.full ? 0 : room - scan.entries.reduce((n, entry) => n + entry.text.length, 0);
+                if (!index) {
+                    result.excluded++;
+                    continue;
+                }
+                const {remaining, ...metadata} = index;
+                const session = {...metadata, file, inode, stamp, size: Number(stat.size)};
+                const previous = candidates.get(session.sessionId);
+                if (previous === undefined) {
+                    candidates.set(session.sessionId, {session, pending: remaining.length > 0});
+                } else if (previous?.session.digest !== session.digest) {
+                    // Byte-identical copies are one session; divergent histories under one ID are ambiguous.
+                    candidates.set(session.sessionId, null);
+                }
             } catch (error) {
                 signal.throwIfAborted();
-                // A concurrent append, a malformed file or conflicting identity must not admit a partial session.
-                if (!(error instanceof InvalidSession) && !isFileError(error)) throw error;
-                batch.skipped++;
+                if (!(error instanceof HistoryUnavailable) && !isFileError(error)) throw error;
+                result.skipped++;
+                if (error instanceof HistoryUnavailable && error.tooLarge) {
+                    result.oversized++;
+                    report?.(error.message);
+                }
             }
         }
     }
     signal.throwIfAborted();
-    return batch;
+    cache.flush();
+    // Resolve fork headers only against inventoried mains. Never open a path supplied by a transcript.
+    const byFile = new Map<string, string>();
+    for (const candidate of candidates.values()) {
+        if (!candidate) {
+            result.skipped++;
+            continue;
+        }
+        byFile.set(candidate.session.file, candidate.session.sessionId);
+        if (!candidate.pending) result.unchanged++;
+        else result.sessions.push(candidate.session);
+    }
+    for (const session of result.sessions) {
+        if (session.parentFile) session.parentId = byFile.get(session.parentFile);
+    }
+    result.sessions.sort((a, b) => a.started - b.started || a.sessionId.localeCompare(b.sessionId));
+    return result;
 
     async function list(directory: string) {
         try {
             return await readdir(directory, {withFileTypes: true});
         } catch (error) {
             if (!isFileError(error)) throw error;
-            if (error.code !== "ENOENT") batch.skipped++;
+            if (error.code !== "ENOENT") result.skipped++;
             return [];
         }
     }
 }
 
-// Opening through SessionManager.open would rewrite v1/v2 files and assign fresh random entry IDs.
-async function readSession(
-    file: string, stamp: string, store: MemoryStore, signal: AbortSignal, maxChars: number, room: number, slots: number,
-): Promise<Scan> {
-    const scan = new SessionBatch(store, signal, maxChars, room, slots);
+export async function readHistorySession(store: MemoryStore, session: HistorySession, signal: AbortSignal): Promise<Evidence[]> {
+    signal.throwIfAborted();
+    try {
+        const stat = await lstat(session.file, {bigint: true});
+        if (fileIdentity(stat) !== session.inode || stat.size < session.size) throw changed();
+        const scan = await scanSession(store, session.file, stat, signal, session);
+        signal.throwIfAborted();
+        if (!scan || scan.index.digest !== session.digest || scan.index.sessionId !== session.sessionId) throw changed();
+        if (session.parentId) {
+            for (const entry of scan.entries) {
+                entry.processed ||= store.processed({...entry.source, sessionId: session.parentId});
+            }
+        }
+        return scan.entries.some(entry => !entry.processed) ? scan.entries : [];
+    } catch (error) {
+        signal.throwIfAborted();
+        if (isFileError(error)) throw new HistoryUnavailable("Session is no longer readable.");
+        throw error;
+    }
+}
+
+/** Most files remain untouched during inference. Reauthenticate changed files before publishing. */
+export async function verifyHistorySession(store: MemoryStore, session: HistorySession, signal: AbortSignal): Promise<void> {
+    try {
+        if (fileStamp(await lstat(session.file, {bigint: true})) !== session.stamp) {
+            await readHistorySession(store, session, signal);
+        }
+    } catch (error) {
+        if (isFileError(error)) throw changed();
+        throw error;
+    }
+    signal.throwIfAborted();
+}
+
+// SessionManager.open migrates old files in place. Instead, stream the native tree, retaining only
+// its branch links and fingerprints during discovery and materializing dialogue for one editor call.
+async function scanSession(store: MemoryStore, file: string, stat: BigIntStats, signal: AbortSignal, observed?: HistorySession) {
+    signal.throwIfAborted();
     const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-        if (fileStamp(await handle.stat({bigint: true}), maxChars) !== stamp) throw new InvalidSession();
+        const size = observed?.size ?? Number(stat.size);
+        const initial = await handle.stat({bigint: true});
+        if (fileIdentity(initial) !== fileIdentity(stat) || initial.size < size) throw changed();
+        const hash = createHash("sha256");
+        const entries: Evidence[] = [];
+        const remaining: Source[] = [];
+        let cacheable = true;
         let identity: SessionIdentity | undefined;
         let legacyChild = false;
         let version = 1;
+        let started = Number(stat.mtimeMs);
         let project = "";
+        let parentFile: string | undefined;
         let leaf: string | null = null;
-        // Collapse non-dialogue entries so branch links still make sense across omitted tools and metadata.
         const nearest = new Map<string, string | null>();
         const parents = new Map<string, string | null>();
-        for await (const line of lines(handle, signal)) {
+        // Bound retained tree and dialogue memory, not the size of the file (often mostly tool output).
+        let room = 64 * 1024 * 1024;
+        for await (const line of lines(handle, size, hash, signal)) {
             signal.throwIfAborted();
             if (!line.trim()) continue;
             const row = parseRecord(line);
             if (!identity) {
-                if (row.type !== "session" || !validId(row.id)) throw new InvalidSession();
+                if (row.type !== "session" || !validId(row.id)) throw new HistoryUnavailable();
                 if (row.version !== undefined) {
                     if (typeof row.version !== "number" || !Number.isInteger(row.version)
-                        || row.version < 1 || row.version > CURRENT_SESSION_VERSION) throw new InvalidSession();
+                        || row.version < 1 || row.version > CURRENT_SESSION_VERSION) throw new HistoryUnavailable();
                     version = row.version;
                 }
+                // Verify the actual header, never infer identity from a filename or parentSession (forks).
                 identity = new SessionIdentity(row.id);
+                if (identity.childKind) return null;
                 if (typeof row.cwd === "string") project = row.cwd.slice(0, 256);
+                if (typeof row.parentSession === "string" && path.isAbsolute(row.parentSession)) parentFile = row.parentSession;
+                const time = typeof row.timestamp === "string" ? Date.parse(row.timestamp) : NaN;
+                if (Number.isFinite(time)) started = time;
                 continue;
             }
-            if (row.type === "session") throw new InvalidSession();
+            if (row.type === "session") throw new HistoryUnavailable();
             if (row.type === "custom" && typeof row.customType === "string") {
                 identity.applyRecord(row.customType, row.data);
-                if (row.customType === "pilot.subagent" && (!record(row.data) || row.data.sessionId === undefined)) legacyChild = true;
+                if (identity.identityConflict) throw new HistoryUnavailable();
+                if (identity.childKind) return null;
+                if (row.customType === "pilot.subagent") {
+                    if (!record(row.data) || (row.data.sessionId !== undefined && !validId(row.data.sessionId))) throw new HistoryUnavailable();
+                    if (row.data.sessionId === undefined) legacyChild = true;
+                }
             }
             if (row.type === "session_info" && typeof row.name === "string" && row.name.startsWith("Subagent: ")) legacyChild = true;
             const id = row.id ?? (version === 1 ? `v1:${nearest.size + 1}` : undefined);
-            if (!validId(id) || nearest.has(id)) throw new InvalidSession();
+            if (!validId(id) || nearest.has(id)) throw new HistoryUnavailable();
             if (row.parentId !== undefined) {
                 if (row.parentId === null) leaf = null;
                 else if (validId(row.parentId) && nearest.has(row.parentId)) leaf = nearest.get(row.parentId)!;
-                else throw new InvalidSession();
+                else throw new HistoryUnavailable();
             }
-            const message = row.type === "message" ? row.message : undefined;
-            if (record(message) && (message.role === "user" || message.role === "assistant")) {
-                const text = dialogue(message.content);
-                if (text.trim()) {
-                    parents.set(id, leaf);
-                    const time = typeof row.timestamp === "string" ? row.timestamp.slice(0, 40) : "";
-                    scan.add(identity.sessionId, id, message.role, text, `parent=${leaf ?? "root"} ${time} ${project}`.trim());
-                    leaf = id;
+            room -= 128 + 2 * id.length;
+            if (row.type === "message") {
+                const message = row.message;
+                if (!record(message) || typeof message.role !== "string") throw new HistoryUnavailable();
+                if (message.role === "user" || message.role === "assistant") {
+                    const text = dialogue(message.content);
+                    if (text.trim()) {
+                        const time = typeof row.timestamp === "string" ? row.timestamp.slice(0, 40) : "";
+                        const context = `parent=${leaf ?? "root"} ${time} ${project}`.trim();
+                        room -= 512 + 2 * (context.length + text.length);
+                        if (room < 0) throw oversized();
+                        const evidence = identify(store, identity.sessionId, id, message.role, context, text, signal);
+                        if (!evidence.processed) {
+                            remaining.push(evidence.source);
+                            if (text.length > LEGACY_SLICE) cacheable = false;
+                        }
+                        if (observed) {
+                            parents.set(id, leaf);
+                            entries.push({...evidence, text: `${message.role} ${context}\n${text}`});
+                        }
+                        leaf = id;
+                    }
                 }
             }
+            if (room < 0) throw oversized();
             nearest.set(id, leaf);
         }
-        if (!identity || identity.identityConflict || fileStamp(await lstat(file, {bigint: true}), maxChars) !== stamp) {
-            throw new InvalidSession();
+        if (!identity) throw new HistoryUnavailable();
+        // The dreamer's own usage can grow the command session. A correction or late identity
+        // marker instead invalidates the entire proposal until the next manual inventory.
+        const digest = hash.digest("hex");
+        if (observed && stat.size > size) {
+            for await (const line of lines(handle, Number(stat.size), undefined, signal, size)) {
+                if (line.trim() && parseRecord(line).type !== "usage") throw changed();
+            }
         }
-        if (identity.childKind || (!identity.identity && legacyChild)) return {entries: [], remaining: [], full: false};
-        const active = new Set<string>();
-        while (leaf !== null) {
-            active.add(leaf);
-            leaf = parents.get(leaf)!;
+        const end = await lstat(file, {bigint: true});
+        if (fileStamp(end) !== fileStamp(stat)) throw changed();
+        if (!identity.identity && legacyChild) return null;
+        if (observed) {
+            const active = new Set<string>();
+            while (leaf !== null) {
+                active.add(leaf);
+                leaf = parents.get(leaf)!;
+            }
+            for (const entry of entries) entry.text = (active.has(entry.source.entryId) ? "[active] " : "[alternate] ") + entry.text;
         }
-        for (const entry of scan.entries) {
-            entry.text = (active.has(entry.source.entryId) ? "[active] " : "[alternate] ") + entry.text;
-        }
-        return scan;
+        return {entries, cacheable, index: {sessionId: identity.sessionId, started, digest, ...(parentFile ? {parentFile} : {}), remaining}};
     } finally {
         await handle.close();
     }
 }
 
-// Bound a single JSON record as well as the batch. An over-limit or broken record rejects the
-// entire file (including any earlier dialogue): it could contain late child identity evidence.
-async function* lines(handle: FileHandle, signal: AbortSignal): AsyncGenerator<string> {
-    const buffer = Buffer.allocUnsafe(64 * 1024);
+const LEGACY_SLICE = 8192;
+
+function identify(store: MemoryStore, sessionId: string, entryId: string, role: string, context: string, text: string, signal: AbortSignal) {
+    const sourceAt = (offset: number, part: string): Source => ({sessionId, entryId,
+        fingerprint: createHash("sha256").update(JSON.stringify([role, context, offset, part])).digest("hex")});
+    const source = sourceAt(0, text);
+    if (store.processed(source)) return {source, processed: true};
+    // Prior releases published individual 8192-code-unit slices, avoiding a trailing high surrogate.
+    // Only *complete* legacy coverage is equivalent to processing the new whole-entry fingerprint.
+    if (text.length <= LEGACY_SLICE) return {source, processed: false};
+    for (let start = 0; start < text.length;) {
+        signal.throwIfAborted();
+        let end = Math.min(start + LEGACY_SLICE, text.length);
+        if (end < text.length && /[\uD800-\uDBFF]/u.test(text[end - 1]!)) end--;
+        if (!store.processed(sourceAt(start, text.slice(start, end)))) return {source, processed: false};
+        start = end;
+    }
+    return {source, processed: true};
+}
+
+async function* lines(handle: FileHandle, size: number, hash: Hash | undefined, signal: AbortSignal, offset = 0): AsyncGenerator<string> {
+    let buffer = Buffer.allocUnsafe(1024);
     const decoder = new TextDecoder("utf-8", {fatal: true});
     let line = "";
-    for (;;) {
+    while (offset < size) {
         signal.throwIfAborted();
-        const {bytesRead} = await handle.read(buffer);
+        // Most flat legacy child sessions can be excluded from a single header-sized read.
+        if (offset && buffer.length === 1024) buffer = Buffer.allocUnsafe(64 * 1024);
+        const count = Math.min(buffer.length, size - offset);
+        const {bytesRead} = await handle.read(buffer, 0, count, offset);
         signal.throwIfAborted();
-        let chunk: string;
-        try {
-            chunk = decoder.decode(buffer.subarray(0, bytesRead), {stream: bytesRead !== 0});
-        } catch {
-            throw new InvalidSession();
-        }
+        if (!bytesRead) throw changed();
+        offset += bytesRead;
+        const chunk = buffer.subarray(0, bytesRead);
+        hash?.update(chunk);
         let start = 0;
-        for (;;) {
-            const newline = chunk.indexOf("\n", start);
-            line += chunk.slice(start, newline < 0 ? undefined : newline);
-            if (line.length > 32 * 1024 * 1024) throw new InvalidSession();
+        while (start < chunk.length) {
+            const newline = chunk.indexOf(10, start);
+            const end = newline < 0 ? chunk.length : newline;
+            try {
+                line += decoder.decode(chunk.subarray(start, end), {stream: newline < 0 && offset < size});
+            } catch {
+                throw new HistoryUnavailable("Invalid session encoding.");
+            }
+            if (line.length > 32 * 1024 * 1024) throw oversized();
             if (newline < 0) break;
             yield line;
             line = "";
-            start = newline + 1;
-        }
-        if (!bytesRead) {
-            if (line) yield line;
-            return;
+            start = end + 1;
         }
     }
+    if (line) yield line;
 }
 
-class SessionBatch implements Scan {
-    readonly entries: Evidence[] = [];
-    readonly remaining: Source[] = [];
+/** Reuse the disposable table, with a new stamp version. A null index means a verified exclusion.
+ * Batch writes so a directory full of old children does not issue thousands of durable commits. */
+class HistoryCache {
+    private readonly lookup;
+    private readonly saveRows;
+    private readonly rows: [string, string, string][] = [];
 
-    constructor(
-        private readonly store: MemoryStore, private readonly signal: AbortSignal, private readonly maxChars: number,
-        private room: number, private readonly slots: number,
-    ) {}
-
-    get full(): boolean {
-        return !this.room || this.entries.length === this.slots;
+    constructor(private readonly store: MemoryStore) {
+        store.db.exec(`CREATE TABLE IF NOT EXISTS memory_history_cache(
+            file TEXT PRIMARY KEY, stamp TEXT NOT NULL, remaining TEXT NOT NULL
+        ) WITHOUT ROWID`);
+        this.lookup = store.db.prepare("SELECT remaining FROM memory_history_cache WHERE file=? AND stamp=?").pluck();
+        const save = store.db.prepare("INSERT OR REPLACE INTO memory_history_cache(file,stamp,remaining) VALUES (?,?,?)");
+        this.saveRows = store.db.transaction(() => {
+            for (const row of this.rows) save.run(...row);
+        });
     }
 
-    add(sessionId: string, entryId: string, role: string, text: string, context: string): void {
-        // Reserve room for the longer branch label, role, numeric offset and separators.
-        const details = context.slice(0, Math.min(256, Math.floor(this.maxChars / 3))).replace(/[\uD800-\uDBFF]$/u, "");
-        const chunkSize = Math.min(8192, this.maxChars - details.length - 36);
-        for (let start = 0; start < text.length;) {
-            this.signal.throwIfAborted();
-            let end = Math.min(start + chunkSize, text.length);
-            if (end < text.length && /[\uD800-\uDBFF]/u.test(text[end - 1]!)) end--;
-            const part = text.slice(start, end);
-            // Every slice checkpoints only its own text under the native ID. Changing the active leaf
-            // alone does not make previously read dialogue new evidence.
-            const fingerprint = createHash("sha256").update(JSON.stringify([role, context, start, part])).digest("hex");
-            const source = {sessionId, entryId, fingerprint};
-            if (!this.store.processed(source)) {
-                this.remaining.push(source);
-                if (!this.full) {
-                    const offset = text.length > chunkSize ? ` @${start}` : "";
-                    const body = `${role}${offset} ${details}\n${part}`;
-                    const length = body.length + "[alternate] ".length;
-                    if (length <= this.room) this.entries.push({source, text: body});
-                    this.room = Math.max(0, this.room - length);
-                }
+    get(file: string, stamp: string): Index | null | undefined {
+        const raw = this.lookup.get(file, stamp);
+        if (typeof raw !== "string") return undefined;
+        const index = JSON.parse(raw) as Index | null;
+        if (index?.remaining.length) {
+            const remaining = index.remaining.filter(source => !this.store.processed(source));
+            if (remaining.length !== index.remaining.length) {
+                index.remaining = remaining;
+                this.save(file, stamp, index);
             }
-            start = end;
         }
+        return index;
+    }
+
+    save(file: string, stamp: string, index: Index | null): void {
+        this.rows.push([file, stamp, JSON.stringify(index)]);
+        if (index || this.rows.length >= 512) this.flush();
+    }
+
+    flush(): void {
+        if (!this.rows.length) return;
+        this.saveRows();
+        this.rows.length = 0;
     }
 }
 
 function dialogue(content: unknown): string {
     if (typeof content === "string") return content;
-    if (!Array.isArray(content)) return "";
-    return content.filter(record).filter(block => block.type === "text" && typeof block.text === "string")
-        .map(block => block.text).join("\n");
+    if (!Array.isArray(content)) throw new HistoryUnavailable();
+    const parts: string[] = [];
+    for (const block of content) {
+        if (!record(block) || typeof block.type !== "string") throw new HistoryUnavailable();
+        if (block.type !== "text") continue;
+        if (typeof block.text !== "string") throw new HistoryUnavailable();
+        parts.push(block.text);
+    }
+    return parts.join("\n");
 }
 
-function fileStamp(stat: BigIntStats, maxChars: number): string {
-    if (!stat.isFile()) throw new InvalidSession();
-    return `1:${maxChars}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+function childDirectory(directory: string): boolean {
+    return path.resolve(directory).split(path.sep).includes(CHILD_SESSION_DIRECTORY);
 }
 
-class InvalidSession extends Error {}
+function fileIdentity(stat: BigIntStats): string {
+    if (!stat.isFile()) throw new HistoryUnavailable();
+    return `${stat.dev}:${stat.ino}`;
+}
+
+function fileStamp(stat: BigIntStats): string {
+    return `3:${fileIdentity(stat)}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+function changed(): HistoryUnavailable {
+    return new HistoryUnavailable("Session changed since discovery.");
+}
+
+function oversized(): HistoryUnavailable {
+    return new HistoryUnavailable("Session too large to read safely in memory; no dialogue checkpointed.", true);
+}
 
 function parseRecord(line: string): Record<string, unknown> {
     let value: unknown;
     try {
         value = JSON.parse(line);
     } catch {
-        throw new InvalidSession();
+        throw new HistoryUnavailable("Malformed or incomplete session record.");
     }
-    if (!record(value) || typeof value.type !== "string") throw new InvalidSession();
+    if (!record(value) || typeof value.type !== "string") throw new HistoryUnavailable();
     return value;
 }
 

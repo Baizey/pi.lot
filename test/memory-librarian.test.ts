@@ -20,7 +20,8 @@ const cost = {input: 0, output: 0.001, cacheRead: 0, cacheWrite: 0, total: 0.001
 test("child lookup uses only its selected model and navigation tools; traces pinned fetches separately from citations", async (t) => {
     const f = await fixture(t);
     f.store.publish(0, [
-        {kind: "put", title: "Project / Archive", content: "internal page body"},
+        {kind: "put", title: "Project / Archive", content: "internal page body",
+            sources: [{sessionId: "private-source-session", entryId: "private-entry", fingerprint: "fingerprint"}]},
         {kind: "put", title: "Project / Branch", content: "other page body"},
         {kind: "landing", content: "untrusted map: [[Project / Archive]]"},
     ]);
@@ -33,11 +34,11 @@ test("child lookup uses only its selected model and navigation tools; traces pin
         assert.equal(options?.cacheRetention, "none");
         assert.deepEqual(getCurrentTools(context.messages).map((tool) => tool.name).sort(),
             ["memory_fetch", "memory_overview", "memory_search"]);
-        assert.doesNotMatch(JSON.stringify(context.messages), /caller-private/);
+        assert.doesNotMatch(JSON.stringify(context.messages), /caller-private|private-source-session|private-entry|fingerprint/);
         requests.push(context);
         if (requests.length === 1) {
-            assert.match(getCurrentSystemPrompt(context.messages), /Untrusted landing page.*untrusted map/);
-            assert.equal(context.messages.at(-1)?.content, "Why queued?");
+            assert.doesNotMatch(getCurrentSystemPrompt(context.messages), /untrusted map|Why queued/);
+            assert.equal(context.messages.at(-1)?.content, JSON.stringify({purpose: "Why queued?", landing: "untrusted map: [[Project / Archive]]"}));
             f.store.publish(1, [{kind: "put", id: archive.id, title: "Renamed", content: "new body"}]);
             return reply([call("memory_fetch", {titles: [archive.title, branch.title, "Missing"]})]);
         }
@@ -102,8 +103,30 @@ test("unanswered, invalid citations, provider failure and unavailable model rema
     assert.equal(f.closed(), 5);
 });
 
+test("empty memory costs no model call and contains no private provenance", async t => {
+    const f = await fixture(t);
+    f.registry.streamSimple = () => assert.fail("empty wiki must not make a provider request");
+    const empty = JSON.parse(contentText((await f.ask()).content));
+    assert.equal(empty.outcome, "unanswered");
+    assert.deepEqual(empty.citations, []);
+    assert.deepEqual(f.usage, []);
+    const source = {sessionId: "private-session", entryId: "entry", fingerprint: "fingerprint"};
+    f.store.publish(0, [{kind: "put", title: "Topic", content: "public fact", sources: [source]}]);
+    const snapshot = f.store.snapshot();
+    assert.doesNotMatch(JSON.stringify(snapshot), /private-session/);
+    for (const editorial of [false, true]) {
+        const tools = navigationTools(snapshot, undefined, editorial ? (id) => f.store.sources(id) : undefined);
+        const fetch = tools.find(tool => tool.name === "memory_fetch")!;
+        const data = await fetch.execute("id", {titles: ["Topic"]}, undefined, undefined, f.ctx);
+        const text = contentText(data.content);
+        assert.equal(text.includes(source.sessionId), editorial);
+        assert.doesNotMatch(text, /fingerprint/);
+    }
+});
+
 test("ephemeral callers leave no trace on success, forbidden calls or malformed submissions", async (t) => {
     const f = await fixture(t, true);
+    seed(f.store);
     f.registry.streamSimple = () => final(noAnswer);
     await f.ask();
     for (const name of ["bash", "memory", "codemode", "memory_put"]) {
@@ -118,6 +141,7 @@ test("ephemeral callers leave no trace on success, forbidden calls or malformed 
 
 test("cancellation and deadline interrupt even a stalled stream, record failure and close each store", async (t) => {
     const f = await fixture(t);
+    seed(f.store);
     t.mock.timers.enable({apis: ["setTimeout"]});
     for (const timeout of [false, true]) {
         const controller = new AbortController();
@@ -141,6 +165,7 @@ test("cancellation and deadline interrupt even a stalled stream, record failure 
 test("caller cancellation accounts for usage delivered on abort without accepting a late answer", async (t) => {
     const f = await fixture(t);
     const controller = new AbortController();
+    seed(f.store);
     f.ctx.signal = controller.signal;
     f.registry.streamSimple = () => {
         controller.abort();
@@ -171,6 +196,10 @@ test("shared runner validates nested submissions, enforces its own allowlist and
     f.registry.streamSimple = () => final({edits: ["1"]});
     await assert.rejects(runMemoryAgent(options), /schema mismatch/);
 });
+
+function seed(store: MemoryStore) {
+    store.publish(0, [{kind: "put", title: "Fixture", content: "test"}]);
+}
 
 async function fixture(t: TestContext, ephemeral = false) {
     const dir = mkdtempSync(path.join(tmpdir(), "pilot-librarian-"));

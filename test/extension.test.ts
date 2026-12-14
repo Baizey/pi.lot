@@ -34,12 +34,10 @@ import {initialSubagentDefaults} from "../src/subagents/SubagentDefaults.js";
 import {DisplayDefaultsJsonStore, initialDisplayDefaults, type DisplayDefaultsStore} from "../src/tui/tool/DisplayDefaults.js";
 import {ToolDisplayMode, type ToolDisplayViews} from "../src/tui/tool/ToolDisplayMode.js";
 import {PersonaStore} from "../src/personas/PersonaStore.js";
-import {MemoryRuntime} from "../src/memory/MemoryRuntime.js";
 
 beforeEach(() => {
     mock.method(DisplayDefaultsJsonStore.prototype, "load", () => ({...initialDisplayDefaults}));
     mock.method(PersonaStore.prototype, "defaultId", () => null);
-    mock.method(MemoryRuntime.prototype, "enabled", () => false);
     mock.method(ArchiveBackground.prototype, "initialize", async () => {});
     mock.method(ArchiveBackground.prototype, "wake", async () => {});
 });
@@ -51,6 +49,7 @@ const expectedToolNames = [
     "read",
     "edit",
     "write",
+    "memory",
     "archive_list",
     "archive_fetch",
     "codemode",
@@ -160,7 +159,7 @@ test("the production extension installs built-in overrides immediately but defer
 
     assert.deepEqual(harness.registeredToolNames, expectedToolNames);
     assert.ok(harness.registeredCommandNames.includes("server"));
-    assert.ok(harness.registeredCommandNames.includes("memory"));
+    assert.equal(harness.registeredCommandNames.includes("memory"), false);
     assert.ok(harness.registeredCommandNames.includes("dreaming"));
     assert.ok(harness.registeredCommandNames.includes("display"));
     assert.ok(harness.registeredCommandNames.includes("sandboxing"));
@@ -442,7 +441,7 @@ test("registered builtin and delegation collections supply the same child defini
 
     try {
         await harness.sessionStart()({type: "session_start", reason: "startup"}, ctx);
-        const builtins = ["bash", "web_search", "read", "edit", "write"];
+        const builtins = ["bash", "web_search", "read", "edit", "write", "memory"];
         const delegation = ["subagent_spawn", "subagent_status", "subagent_message", "subagent_stop", "role_lookup"];
         assert.deepEqual(childTools.map((tools) => tools.map((tool) => tool.name)), [
             builtins, [...builtins, ...delegation],

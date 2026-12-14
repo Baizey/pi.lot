@@ -1,4 +1,4 @@
-import {getSelectListTheme, type ExtensionUIContext, type KeybindingsManager} from "@earendil-works/pi-coding-agent";
+import {getSelectListTheme, type ExtensionContext, type KeybindingsManager} from "@earendil-works/pi-coding-agent";
 import {Container, Input, SelectList, Text, fuzzyFilter, getKeybindings, truncateToWidth,
     type Focusable, type SelectItem} from "@earendil-works/pi-tui";
 
@@ -17,7 +17,17 @@ interface ChoiceOptions {
     };
 }
 
-export function chooseFromCatalog(ui: ExtensionUIContext, title: string, items: ChoiceItem[], current: string): Promise<string | undefined> {
+/** One picker for commands with either simple strings or stable values behind display labels. */
+export async function chooseFromCatalog(
+    ctx: ExtensionContext, title: string, choices: readonly (string | ChoiceItem)[], current = "",
+): Promise<string | undefined> {
+    if (!ctx.hasUI) return;
+    const {ui} = ctx;
+    const items = choices.map((item): ChoiceItem => typeof item === "string" ? {label: item, value: item} : item);
+    if (ctx.mode !== "tui") {
+        const selected = await ui.select(title, items.map((item) => item.label));
+        return items.find((item) => item.label === selected)?.value;
+    }
     return ui.custom<string | undefined>((tui, theme, keybindings, done) => {
         const confirm = keybindings.getKeys("tui.select.confirm").join("/");
         const cancel = keybindings.getKeys("tui.select.cancel").join("/");

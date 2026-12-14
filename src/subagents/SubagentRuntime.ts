@@ -101,11 +101,12 @@ export class SubagentRuntime {
         )].sort((left, right) => left.localeCompare(right));
     }
 
-    async resolveAutomaticModel(skill: SubagentReasoningSkill): Promise<string> {
+    async resolveAutomaticModel(skill: SubagentReasoningSkill, signal?: AbortSignal): Promise<string> {
         const resolved = await this.requireActiveSession().sessionFactory.resolveModel(
             skill,
             SubagentReasoningAmount.MID,
             AUTO_SUBAGENT_MODEL,
+            signal,
         );
         return `${resolved.model.provider}/${resolved.model.id}`;
     }

@@ -32,7 +32,7 @@ export function memoryAccessDenial(uri: string, accessType: PolicyAccessType): P
         matchedPattern: root,
         matchedStatus: PolicyResponse.DENIED,
         matchedLifetime: PolicyLifetime.SESSION,
-        matchedReason: "Local memory is private. Use the memory tool for lookups and /memory for user management.",
+        matchedReason: "Local memory is private. Use the read-only memory tool for lookups.",
         resolutionSource: PolicyResolutionSource.SYSTEM,
     });
 }

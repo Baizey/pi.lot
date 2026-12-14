@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {test, type TestContext} from "node:test";
-import {applyChanges, MemoryStore, type Change, type Lookup, type Source} from "../src/memory/MemoryStore.js";
+import {applyChanges, MemoryStore, PrivateSourceError, type Change, type Lookup, type Source} from "../src/memory/MemoryStore.js";
 import {SqliteDatabase} from "../src/storage/sqlite.js";
 import {mockIsolatedDatabaseOpens} from "./fixtures/IsolatedTestDatabase.js";
 
@@ -32,7 +32,7 @@ function fixture(t: TestContext) {
     };
 }
 
-test("version 1 pages, source evidence and checkpoints survive the lookup migration and reopen; reject future versions", t => {
+test("version 1 pages, source evidence and checkpoints survive both migrations and reopen; reject future versions", t => {
     const f = fixture(t);
     const db = SqliteDatabase.open(f.file);
     try {
@@ -48,16 +48,18 @@ test("version 1 pages, source evidence and checkpoints survive the lookup migrat
     } finally { db.close(); }
 
     const store = f.open();
-    assert.equal(store.db.prepare("PRAGMA user_version").pluck().get(), 2);
+    assert.equal(store.db.prepare("PRAGMA user_version").pluck().get(), 3);
     assert.equal(store.processed(source), true);
     const ref = {id: "stable", revision: 3};
     const before = store.snapshot();
-    assert.deepEqual(before, {revision: 9, landing: "[[Archive]]", pages: [{...ref, title: "Archive", content: "history", sources: [source]}]});
+    assert.deepEqual(before, {revision: 9, landing: "[[Archive]]", pages: [{...ref, title: "Archive", content: "history"}]});
+    assert.deepEqual(store.sources(ref.id), [source]);
     const usage = {...lookup, fetched: [ref]};
     store.recordLookup(usage);
     f.close(store);
     const reopened = f.open();
     assert.deepEqual(reopened.snapshot(), before);
+    assert.deepEqual(reopened.sources(ref.id), [source]);
     assert.deepEqual(reopened.recentLookups(1), [usage]);
     reopened.db.exec("PRAGMA user_version=88");
     f.close(reopened);
@@ -67,6 +69,86 @@ test("version 1 pages, source evidence and checkpoints survive the lookup migrat
         assert.equal(check.prepare("PRAGMA user_version").pluck().get(), 88);
         assert.equal(check.prepare("SELECT title FROM memory_pages").pluck().get(), "Archive");
     } finally { check.close(); }
+});
+
+function seedVersionTwo(file: string, evidence: string) {
+    const db = SqliteDatabase.open(file);
+    try {
+        db.exec(`
+            CREATE TABLE memory_wiki(singleton INTEGER PRIMARY KEY, revision INTEGER NOT NULL, landing TEXT NOT NULL);
+            CREATE TABLE memory_pages(id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL UNIQUE, content TEXT NOT NULL,
+                revision INTEGER NOT NULL, sources TEXT NOT NULL CHECK(json_valid(sources)));
+            CREATE TABLE memory_processed(sessionId TEXT, entryId TEXT, fingerprint TEXT, PRIMARY KEY(sessionId,entryId,fingerprint)) WITHOUT ROWID;
+            CREATE TABLE memory_revisions(id TEXT, revision INTEGER, PRIMARY KEY(id,revision)) WITHOUT ROWID;
+            CREATE TABLE memory_lookups(seq INTEGER PRIMARY KEY, sessionId TEXT, callId TEXT, purpose TEXT, time INTEGER, outcome TEXT);
+            CREATE TABLE memory_lookup_pages(lookup INTEGER, kind TEXT, id TEXT, revision INTEGER, PRIMARY KEY(lookup,kind,id));
+            INSERT INTO memory_wiki VALUES (1,9,'[[Archive]]');
+            INSERT INTO memory_processed VALUES ('session','entry','original');
+            INSERT INTO memory_revisions VALUES ('stable',2),('stable',3),('empty',1);
+            INSERT INTO memory_lookups VALUES (1,'worker','call','why?',12,'unanswered');
+            INSERT INTO memory_lookup_pages VALUES (1,'fetched','stable',2);
+            INSERT INTO memory_pages VALUES ('empty','Empty','',1,'[]');
+            PRAGMA user_version=2;
+        `);
+        db.prepare("INSERT INTO memory_pages VALUES ('stable','Archive','history',3,?)").run(evidence);
+    } finally { db.close(); }
+}
+
+test("version 2 normalizes ordered evidence without exposing it or dropping lookup history", t => {
+    const f = fixture(t);
+    const evidence = [source, {...source, sessionId: "another", fingerprint: "different"}, source];
+    seedVersionTwo(f.file, JSON.stringify(evidence));
+    const store = f.open();
+    assert.deepEqual(store.db.prepare("SELECT name FROM pragma_table_info('memory_pages')").pluck().all(),
+        ["id", "title", "content", "revision"]);
+    assert.deepEqual(store.sources("empty"), []);
+    assert.deepEqual(store.sources("stable"), evidence);
+    assert.deepEqual(store.snapshot(), {revision: 9, landing: "[[Archive]]", pages: [
+        {id: "empty", title: "Empty", content: "", revision: 1},
+        {id: "stable", title: "Archive", content: "history", revision: 3},
+    ]});
+    assert.equal(store.processed(source), true);
+    const next = store.publish(9, [{kind: "put", id: "stable", title: "Renamed", content: "updated"}]);
+    f.close(store);
+    const reopened = f.open();
+    assert.equal(next.landing, "[[Renamed]]");
+    assert.deepEqual(reopened.snapshot(), next);
+    assert.deepEqual(reopened.sources("stable"), evidence);
+    assert.deepEqual(reopened.recentLookups(1), [{...lookup, fetched: [{id: "stable", revision: 2}]}]);
+});
+
+test("version 2 scrubs printed source IDs while preserving page identities, links and private evidence", t => {
+    const f = fixture(t);
+    const ref = {...source, sessionId: "private-ref"};
+    seedVersionTwo(f.file, JSON.stringify([ref]));
+    const db = SqliteDatabase.open(f.file);
+    try {
+        db.exec(`
+            UPDATE memory_pages SET title='Archive private-ref',content='Retain facts. Source: PRIVATE-REF' WHERE id='stable';
+            UPDATE memory_pages SET content='See [[Archive private-ref]]' WHERE id='empty';
+            UPDATE memory_wiki SET landing='[[Archive private-ref]]';
+        `);
+    } finally { db.close(); }
+    const store = f.open();
+    const wiki = store.snapshot();
+    assert.doesNotMatch(JSON.stringify(wiki), /private-ref/i);
+    assert.equal(wiki.landing, "[[Archive …]]");
+    assert.equal(wiki.pages[0].content, "See [[Archive …]]");
+    assert.equal(wiki.pages[1].content, "Retain facts. Source: …");
+    assert.deepEqual(store.sources("stable"), [ref]);
+});
+
+test("an incomplete source rolls back the migration instead of dropping legacy evidence", t => {
+    const f = fixture(t);
+    const legacy = JSON.stringify([source, {sessionId: "incomplete"}]);
+    seedVersionTwo(f.file, legacy);
+    assert.throws(f.open, /NOT NULL/);
+    const db = SqliteDatabase.open(f.file, true);
+    try {
+        assert.equal(db.prepare("PRAGMA user_version").pluck().get(), 2);
+        assert.equal(db.prepare("SELECT sources FROM memory_pages WHERE id='stable'").pluck().get(), legacy);
+        assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='memory_page_sources'").get(), undefined);
+    } finally { db.close(); }
 });
 
 test("staging is pure and replayable, updates all incoming links once and preserves omitted sources", t => {
@@ -82,10 +164,12 @@ test("staging is pure and replayable, updates all incoming links once and preser
     ];
     const staged = applyChanges(empty, changes);
     assert.deepEqual(empty.pages, []);
-    store.publish(0, changes, [source]);
+    assert.deepEqual(store.publish(0, changes, [source]), staged);
     const before = store.snapshot();
     assert.deepEqual(before, staged);
     const [index, one, two, untouched] = before.pages;
+    assert.deepEqual(one, {id: one.id, title: "One", content: "self: [[One]]", revision: 1});
+    assert.deepEqual(store.sources(one.id), [source]);
     const rename: Change[] = [
         {kind: "put", id: one.id, title: "Two", content: one.content},
         {kind: "put", id: two.id, title: "One", content: two.content},
@@ -100,8 +184,61 @@ test("staging is pure and replayable, updates all incoming links once and preser
     ]);
     store.publish(before.revision, rename);
     assert.deepEqual(store.snapshot(), next);
-    store.publish(next.revision, [{kind: "put", id: one.id, title: "Two", content: next.pages[1].content, sources: []}]);
-    assert.deepEqual(store.snapshot().pages[1], {...next.pages[1], revision: 3, sources: []});
+    assert.deepEqual(store.sources(one.id), [source]);
+    assert.deepEqual(store.sources(two.id), []);
+    const cleared = store.publish(next.revision, [{kind: "put", id: one.id, title: "Two", content: next.pages[1].content, sources: []}]);
+    assert.deepEqual(cleared.pages, next.pages);
+    assert.deepEqual(store.sources(one.id), []);
+});
+
+test("metadata-only replacements are atomic with checkpoints; deleting the page removes private sources", t => {
+    const store = fixture(t).open();
+    const put = {kind: "put", title: "A", content: "fact"} as const;
+    const created = store.publish(0, [{...put, sources: [source]}], [source]);
+    const {id} = created.pages[0];
+    const changed = {...source, fingerprint: "changed"};
+    const update = {...put, id, sources: [changed]};
+    assert.throws(() => store.publish(created.revision, [update], [changed, {...source, fingerprint: ""}]), /fingerprint/);
+    assert.deepEqual(store.snapshot(), created);
+    assert.deepEqual(store.sources(id), [source]);
+    assert.equal(store.processed(changed), false);
+    const updated = store.publish(created.revision, [update], [changed]);
+    assert.deepEqual(updated, {...created, revision: created.revision + 1});
+    assert.deepEqual(store.sources(id), [changed]);
+    assert.throws(() => store.publish(updated.revision, [{...update, sources: [{...changed, entryId: ""}]}]), /identity/);
+    assert.deepEqual(store.sources(id), [changed]);
+    store.publish(updated.revision, [{kind: "delete", id}]);
+    assert.deepEqual(store.sources(id), []);
+    assert.equal(store.processed(changed), true);
+    assert.equal(store.processed(source), true);
+});
+
+test("source session IDs cannot enter wiki text, including uncited evidence and previous sessions", t => {
+    const store = fixture(t).open();
+    const native = {...source, sessionId: "019ace65-749f-7984-9396-838473db8b80"};
+    const custom = {...source, sessionId: "custom-Pi-session"};
+    const put = {kind: "put", title: "A", content: "fact"} as const;
+    const leaks: Change[] = [
+        {...put, title: `Project ${native.sessionId}`},
+        {...put, content: `File: 2026_${native.sessionId.toUpperCase()}.jsonl`},
+        {...put, content: custom.sessionId, sources: [custom]},
+        {kind: "landing", content: `Source: ${native.sessionId}`},
+    ];
+    for (const change of leaks) {
+        assert.throws(() => store.publish(0, [change], [native]), (error: unknown) => {
+            assert.ok(error instanceof PrivateSourceError);
+            assert.equal(error.message, "Source session IDs are private.");
+            return true;
+        });
+        assert.equal(store.processed(native), false);
+        assert.deepEqual(store.snapshot(), {revision: 0, landing: "", pages: []});
+    }
+    const wiki = store.publish(0, [{...put, content: "A note about UUID 591e56c0-e7c2-48aa-b37b-73ee5b609fa5", sources: [custom]}],
+        [source, native]);
+    for (const id of [native.sessionId, custom.sessionId, source.sessionId, "prefix_" + custom.sessionId.toUpperCase() + ".jsonl"]) {
+        assert.throws(() => store.publish(wiki.revision, [{kind: "landing", content: `Source: ${id}.`}]), PrivateSourceError);
+    }
+    assert.deepEqual(store.snapshot(), wiki);
 });
 
 test("a reader sees only committed snapshots and competing writers cannot publish stale evidence", t => {
@@ -113,6 +250,9 @@ test("a reader sees only committed snapshots and competing writers cannot publis
     assert.throws(() => writer.db.transaction(() => {
         writer.publish(base.revision, changes, [source]);
         assert.equal(writer.processed(source), true);
+        const {id} = writer.snapshot().pages[0];
+        assert.deepEqual(writer.sources(id), [source]);
+        assert.deepEqual(reader.sources(id), []);
         assert.deepEqual(reader.snapshot(), base);
         assert.equal(reader.processed(source), false);
         throw new Error("interrupted before commit");
@@ -143,7 +283,7 @@ test("checkpoint-only batches persist exact fingerprints and roll back all progr
     f.close(store);
     const reopened = f.open();
     assert.equal(reopened.processed(changed), true);
-    assert.equal(reopened.processed(source), true, "different slices of one entry retain independent checkpoints");
+    assert.equal(reopened.processed(source), true, "different versions of one entry retain independent checkpoints");
     assert.deepEqual(reopened.snapshot().pages, []);
 });
 

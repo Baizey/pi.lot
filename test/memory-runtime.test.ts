@@ -1,18 +1,13 @@
 import assert from "node:assert/strict";
-import {mkdtempSync, rmSync} from "node:fs";
+import {mkdtempSync, rmSync, writeFileSync} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, {type TestContext} from "node:test";
-import {SessionManager, type ExtensionAPI, type ExtensionContext, type ToolDefinition} from "@earendil-works/pi-coding-agent";
-import {DreamEditor} from "../src/memory/DreamEditor.js";
-import {MemoryExtension} from "../src/memory/MemoryExtension.js";
-import {MemoryRuntime, type MemorySettings} from "../src/memory/MemoryRuntime.js";
-
-const settings: MemorySettings = {enabled: true, model: "fake/dream", thinking: "low", maxTurns: 6};
-const proposal = {edits: [
-    {kind: "put", title: "Project / Shutdown", content: "Finish uploads later.", evidence: [0]},
-    {kind: "landing", content: "See [[Project / Shutdown]]"},
-]};
+import {SessionManager, type ExtensionContext} from "@earendil-works/pi-coding-agent";
+import {DreamEditor, DreamRejected} from "../src/memory/DreamEditor.js";
+import {SessionTooLarge} from "../src/memory/MemoryAgent.js";
+import {MemoryRuntime, type DreamRun} from "../src/memory/MemoryRuntime.js";
+import type {Change} from "../src/memory/MemoryStore.js";
 
 function fixture(t: TestContext) {
     const root = mkdtempSync(path.join(os.tmpdir(), "pilot-dream-"));
@@ -24,119 +19,169 @@ function fixture(t: TestContext) {
         rmSync(root, {force: true, recursive: true});
     });
     const directory = path.join(root, "memory");
-    const session = SessionManager.create(root, path.join(root, "custom"));
-    const entryId = session.appendMessage({role: "user", content: "Do not wait for uploads on shutdown.", timestamp: 1});
-    const ctx = {sessionManager: session, modelRegistry: {getAvailable: () => [{provider: "fake", id: "dream"}]}} as unknown as ExtensionContext;
-    const runtime = (editor: DreamEditor) => new MemoryRuntime(directory, undefined, undefined, editor);
-    return {directory, ctx, session, entryId, runtime};
+    const sessions = path.join(root, "custom");
+    const session = () => SessionManager.create(root, sessions);
+    const first = session();
+    const ctx = {sessionManager: first, modelRegistry: {getAvailable: () => [{provider: "fake", id: "dream"}]}} as unknown as ExtensionContext;
+    const editor = new DreamEditor();
+    const local = new MemoryRuntime(directory, undefined, editor);
+    const updates: string[] = [];
+    const run: DreamRun = {settings: local.settings(), model: "fake/dream", report: (text) => updates.push(text)};
+    const inspect = () => {
+        const store = local.open();
+        try { return store.snapshot(); } finally { store.close(); }
+    };
+    return {directory, ctx, first, session, editor, local, updates, run, inspect};
 }
 
-test("lookups are opt-in, shared across processes and revoked for retained child tools", async t => {
-    const {directory} = fixture(t);
-    const names: string[] = ["read"];
-    const api = {
-        registerTool(tool: ToolDefinition<any, any>) { names.push(tool.name); },
-        registerCommand() {}, getActiveTools: () => names,
-        setActiveTools(tools: string[]) { names.splice(0, names.length, ...tools); },
-    } as unknown as ExtensionAPI;
-    const extension = new MemoryExtension(api, directory);
-    extension.register();
-    assert.deepEqual(names, ["read"]);
-    assert.deepEqual(extension.childTools(), []);
-    const remote = new MemoryRuntime(directory);
-    remote.save(settings);
-    extension.refresh();
-    const [retained] = extension.childTools();
-    assert.equal(retained.name, "memory");
-    assert.deepEqual(names, ["read", "memory"]);
-    assert.deepEqual(remote.history(), []);
-    remote.save({...settings, enabled: false});
-    await assert.rejects(retained.execute("request", {purpose: "test"}, undefined, undefined,
-        {sessionManager: SessionManager.inMemory(directory)} as unknown as Parameters<typeof retained.execute>[4]), /disabled/);
-    extension.refresh();
-    assert.deepEqual(names, ["read"]);
-    remote.save(settings);
-    extension.refresh();
-    assert.deepEqual(names, ["read", "memory"]);
+function say(session: SessionManager, content: string) {
+    return session.appendMessage({role: "user", timestamp: 1, content});
+}
+
+test("legacy switch is retired, settings retain pins and an unselected model becomes auto", async t => {
+    const {directory, ctx, local, run} = fixture(t);
+    assert.deepEqual(run.settings, {model: "auto", thinking: "medium", maxTurns: 8});
+    local.save({...run.settings, thinking: "high"});
+    const file = path.join(directory, "settings.json");
+    for (const model of ["", "provider/custom"]) {
+        writeFileSync(file, JSON.stringify({enabled: false, model, thinking: "high", maxTurns: 32}));
+        assert.deepEqual(local.settings(), {model: model || "auto", thinking: "high", maxTurns: 32});
+    }
+    await assert.rejects(local.dream(ctx, run), /settings changed/);
+    await assert.rejects(local.dream(ctx, {...run, settings: local.settings()}), /not resolved/);
 });
 
-test("manual dreaming stages a fresh review, publishes evidence once and tracks usage", async t => {
-    const {entryId, ctx, runtime} = fixture(t);
-    const budgets: number[] = [];
-    const editor = new DreamEditor(async options => {
-        budgets.push(options.maxTurns);
-        assert.equal(options.model.id, "dream");
-        assert.deepEqual(options.tools.map(tool => tool.name), ["memory_overview", "memory_search", "memory_fetch"]);
-        options.onUsage?.({kind: "memory", model: "dream", provider: "fake", usage: {
+test("one run covers every main session intact, pins the model and keeps provenance off the wiki", async t => {
+    const {ctx, first, session, editor, local, updates, run, inspect} = fixture(t);
+    const other = session();
+    const entryId = say(first, "Beginning " + "x".repeat(40_000) + " end");
+    for (let i = 0; i < 145; i++) say(other, "message " + i);
+    const seen: string[] = [];
+    const edit = t.mock.method(editor, "propose", async (...args: Parameters<DreamEditor["propose"]>): Promise<Change[]> => {
+        const [, settings, , entries, , , onUsage] = args;
+        assert.equal(settings.model, "fake/dream");
+        assert.equal(settings.maxTurns, 8);
+        assert.equal(new Set(entries.map(e => e.source.sessionId)).size, 1);
+        const id = entries[0].source.sessionId;
+        seen.push(id);
+        onUsage({kind: "memory", model: "dream", provider: "fake", usage: {
             input: 5, output: 1, totalTokens: 6, cacheRead: 0, cacheWrite: 0,
             cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0},
         }});
-        const evidence = JSON.parse(options.prompt).evidence;
-        if (budgets.length === 3) {
-            assert.equal(evidence.length, 0, "previously consumed entries never become fresh evidence");
-            return options.submit.accept({edits: []});
+        if (id === other.getSessionId()) {
+            assert.equal(entries.length, 145);
+            return [];
         }
-        assert.equal(evidence[0].entry, entryId);
-        assert.match(evidence[0].text, /Do not wait/);
-        if (budgets.length === 1) return options.submit.accept(proposal);
-        assert.match(options.prompt, /Finish uploads later/);
-        return options.submit.accept({accept: true});
+        assert.equal(entries.length, 1);
+        assert.match(entries[0].text, /Beginning x{40000} end/);
+        return [{kind: "put", title: "Project / Shutdown", content: "Finish uploads later.", sources: [entries[0].source]},
+            {kind: "landing", content: "See [[Project / Shutdown]]"}];
     });
-    const local = runtime(editor);
-    await assert.rejects(local.dream(ctx, settings), /Enable memory/);
-    local.save(settings);
-    await assert.rejects(local.dream(ctx, {...settings, maxTurns: 8}), /settings changed/);
-    assert.deepEqual(budgets, []);
-    assert.match(await local.dream(ctx, settings), /1 entries.*2 edits.*0 pending.*12 tokens/);
-    assert.deepEqual(budgets, [4, 2]);
+    const result = await local.dream(ctx, run);
+    assert.equal(edit.mock.callCount(), 2);
+    assert.deepEqual(new Set(seen), new Set([first.getSessionId(), other.getSessionId()]));
+    assert.match(result, /2 sessions processed.*2 memory changes.*12 tokens/);
+    assert.match(result, /Created: Project \/ Shutdown/);
+    assert.ok(updates.some(text => text.includes("session 2/2")));
+    const snapshot = inspect();
+    assert.equal(snapshot.landing, "See [[Project / Shutdown]]");
+    assert.equal(JSON.stringify([snapshot, result, local.history(), updates]).includes(first.getSessionId()), false);
     const store = local.open();
     try {
-        const snapshot = store.snapshot();
-        assert.equal(snapshot.landing, "See [[Project / Shutdown]]");
-        const [source] = snapshot.pages[0].sources;
+        const [source] = store.sources(snapshot.pages[0].id);
         assert.equal(source.entryId, entryId);
+        assert.equal(source.sessionId, first.getSessionId());
         assert.ok(store.processed(source));
     } finally { store.close(); }
-    assert.match(await local.dream(ctx, settings), /0 entries.*0 edits/);
+    assert.match(await local.dream(ctx, run), /0 sessions processed/);
+    assert.equal(edit.mock.callCount(), 2, "no new evidence cannot trigger another model pass");
     assert.equal(local.history().length, 2);
 });
 
-test("review rejection and invalid source references do not advance checkpoints", async t => {
-    const {ctx, runtime} = fixture(t);
-    let attempt = 0;
-    const local = runtime(new DreamEditor(async options => {
-        assert.equal(JSON.parse(options.prompt).evidence.length, 1);
-        if (++attempt === 1) return options.submit.accept(proposal);
-        if (attempt === 2) return options.submit.accept({accept: false});
-        if (attempt === 3) return options.submit.accept({edits: [{...proposal.edits[0], evidence: [999]}]});
-        if (attempt === 4) return options.submit.accept({edits: [{kind: "delete", original: "unread"}]});
-        return options.submit.accept({edits: []});
-    }));
-    local.save(settings);
-    await assert.rejects(local.dream(ctx, settings), /rejected/);
-    await assert.rejects(local.dream(ctx, settings), /evidence index/);
-    await assert.rejects(local.dream(ctx, settings), /unread/);
-    assert.match(local.status(), /revision 0/);
-    assert.match(await local.dream(ctx, settings), /1 entries.*0 edits/);
-    assert.match(local.status(), /revision 1/);
+test("resumed evidence keeps its prior conversation and receives only its own lookup hints", async t => {
+    const {ctx, first, editor, local, run} = fixture(t);
+    say(first, "Old decision");
+    const store = local.open();
+    try {
+        for (const id of [first.getSessionId(), "subagent-not-eligible"]) {
+            store.recordLookup({sessionId: id, callId: "call", purpose: "history", fetched: [], cited: [], time: 1, outcome: "unanswered"});
+        }
+    } finally { store.close(); }
+    const edit = t.mock.method(editor, "propose", async () => []);
+    await local.dream(ctx, run);
+    say(first, "Actually that decision changed");
+    await local.dream(ctx, run);
+    assert.equal(edit.mock.callCount(), 2);
+    const [, , , entries, hints] = edit.mock.calls[1].arguments;
+    assert.ok(entries && hints);
+    assert.deepEqual(entries.map(entry => entry.processed), [true, false]);
+    assert.match(entries[0].text, /Old decision/);
+    assert.match(entries[1].text, /decision changed/);
+    assert.deepEqual(hints.map(hint => hint.sessionId), [first.getSessionId()]);
 });
 
-test("another writer cannot dream concurrently, and cancellation releases the lock without publishing", async t => {
-    const {ctx, runtime} = fixture(t);
-    let notify!: () => void;
-    const ready = new Promise<void>((resolve) => { notify = resolve; });
-    const first = runtime(new DreamEditor(async options => {
-        notify();
-        await new Promise<void>(resolve => options.signal.addEventListener("abort", () => resolve(), {once: true}));
-        return options.submit.accept({edits: []});
-    }));
-    const second = runtime(new DreamEditor(async options => options.submit.accept({edits: []})));
-    first.save(settings);
-    const running = first.dream(ctx, settings);
-    await Promise.race([ready, running]);
-    try {
-        await assert.rejects(second.dream(ctx, settings), /already running/);
-    } finally { first.cancel(); }
-    await assert.rejects(running, {name: "AbortError"});
-    assert.match(await second.dream(ctx, settings), /1 entries/);
+test("too-large and rejected sessions stay pending without blocking independent sessions", async t => {
+    const {ctx, first, session, editor, local, run} = fixture(t);
+    for (const saved of [first, session(), session()]) say(saved, "A fact");
+    let calls = 0;
+    t.mock.method(editor, "propose", async () => {
+        if (++calls === 1) throw new SessionTooLarge();
+        if (calls === 2) throw new DreamRejected("Not grounded");
+        return [];
+    });
+    assert.match(await local.dream(ctx, run), /1 session processed.*1 too large.*1 rejected/);
+    assert.match(await local.dream(ctx, run), /2 sessions processed/);
+    assert.equal(calls, 5);
+});
+
+test("a correction during inference and copied private IDs both defer the whole session", async t => {
+    const {ctx, first, editor, local, run, inspect} = fixture(t);
+    say(first, "Choice A");
+    let attempt = 0;
+    t.mock.method(editor, "propose", async (...args: Parameters<DreamEditor["propose"]>): Promise<Change[]> => {
+        if (++attempt === 1) say(first, "Correction: B");
+        else assert.deepEqual(args[3].map(e => e.processed), [false, false]);
+        return [{kind: "put", title: "Decision", content: attempt === 1 ? "A" : attempt === 2 ? first.getSessionId() : "B"}];
+    });
+    assert.match(await local.dream(ctx, run), /1 skipped/);
+    assert.match(await local.dream(ctx, run), /1 rejected/);
+    assert.equal(inspect().pages.length, 0);
+    assert.doesNotMatch(JSON.stringify([local.history(), inspect()]), new RegExp(first.getSessionId()));
+    assert.match(await local.dream(ctx, run), /1 session processed/);
+    assert.equal(inspect().pages[0].content, "B");
+});
+
+test("provider failure stops the run and preserves completed work for the next inventory", async t => {
+    const {ctx, first, session, editor, local, run} = fixture(t);
+    for (const saved of [first, session(), session()]) say(saved, "A fact");
+    let calls = 0;
+    t.mock.method(editor, "propose", async () => {
+        if (++calls === 2) throw new Error("Provider unavailable");
+        return [];
+    });
+    await assert.rejects(local.dream(ctx, run), /Provider unavailable\nStopped.*1 session processed.*2 not reached/);
+    assert.equal(calls, 2);
+    assert.doesNotMatch(local.history()[0], /Provider unavailable/);
+    assert.match(await local.dream(ctx, run), /2 sessions processed/);
+    assert.equal(calls, 4);
+});
+
+test("cancellation retains completed sessions, discards the in-flight proposal and releases the writer lock", async t => {
+    const {directory, ctx, first, session, editor, local, run, inspect} = fixture(t);
+    say(first, "first");
+    say(session(), "second");
+    const second = new MemoryRuntime(directory, undefined, editor);
+    const controller = new AbortController();
+    let calls = 0;
+    t.mock.method(editor, "propose", async (): Promise<Change[]> => {
+        if (++calls === 2) {
+            await assert.rejects(second.dream(ctx, run), /already running/);
+            controller.abort();
+        }
+        return [{kind: "put", title: "Page " + calls, content: "Fact"}];
+    });
+    assert.match(await local.dream(ctx, {...run, signal: controller.signal}), /Cancelled.*1 session processed.*1 not reached/);
+    assert.deepEqual(inspect().pages.map(page => page.title), ["Page 1"]);
+    assert.match(await second.dream(ctx, run), /1 session processed/);
+    assert.deepEqual(inspect().pages.map(page => page.title), ["Page 1", "Page 3"]);
 });

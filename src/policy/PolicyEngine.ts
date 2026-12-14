@@ -1,4 +1,5 @@
 import {policyScopeCovers, resolveUri} from "./PolicyScope.js";
+import {memoryAccessDenial} from "./path/MemoryAccess.js";
 import {
     isPersistedLifetime,
     type Policy,
@@ -18,6 +19,8 @@ export function evaluateStoredPolicies(
     accessType: PolicyAccessType,
     resolutionSource: PolicyResolutionSource,
 ): PolicyResult | null {
+    const denied = memoryAccessDenial(evaluatedUri, accessType);
+    if (denied) return denied;
     let match: {pattern: string; status: PolicyStatus} | undefined;
     for (const policy of policies) {
         const status = policy.info[accessType];

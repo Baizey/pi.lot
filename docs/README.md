@@ -15,13 +15,12 @@ These references ship with the package. Pilot supplies their installation-relati
 | Policy defaults, approvals, sandboxing, networking, credentials, and audit logs | [Policy system](policy.md) |
 | Database, messaging, file/directory, and mail protocol versions and channel limits | [Service protocol admission](network-protocols.md) |
 | Spawn, steer, inspect, or stop children; choose models and capabilities | [Subagents](subagents.md) |
+| Local wiki, librarian, and user-initiated dreaming | [Long-term memory](long-term-memory.md) |
 | Search providers, filters, fallback, and credentials | [Web search](web-search.md) |
 | pi.server connections, archive tools, uploads, configuration sync and recovery | [Server](server.md) |
 | Interactive pane status, policy waits and session resume in Herdr | [Herdr](herdr.md) |
 | Enforcement boundaries and known limitations | [Security](security.md) |
 | Coding conventions and verification | [Development](development.md), [native helper architecture](native-rust-migration.md) |
-
-[Long-term memory](long-term-memory.md) is a design draft for a local wiki, librarian and dreamer. It does not describe shipped functionality.
 
 [Writable-mmap research](transparent-mmap-feasibility.md), the [hardening review](sandbox-hardening-review.md), and the [background archive plan](background-archive-plan.md) distinguish historical investigations from current contracts. They are not evidence that every proposed guarantee is implemented or tested.
 
@@ -51,6 +50,8 @@ Bare commands open their settings only in terminal TUI mode; outside TUI they re
 | `/role` | Select a saved working role for the current conversation, or `none` to clear it. Fresh conversations start with no role. |
 | `/persona` | Select a saved communication style for this conversation. `off` clears it; `save` saves the selection as this device’s default; `reset` reapplies that default. |
 | `/sandboxing` | Session network inspection. Writable mapping defaults are configured separately via `/policy-defaults <mode> fs_mmap_paths`. |
+| `/memory` | Manage the local wiki and opt into read-only agent lookups. Off by default. |
+| `/dreaming` | Select the model and budget, inspect history or confirm one manual update from saved main sessions. No automatic runs. |
 | `/server` | Connection, upload, configuration-sync and recovery actions. Opening the terminal menu sends nothing. **Check connection**, or bare `/server` outside TUI, reports the server URL and status without displaying the API key. |
 
 Policy, subagent, display and persona pickers also provide explicit **Save defaults** and **Reload saved defaults** actions. Saving is not automatic. `/server status` is not a text command; select **Check connection** from the menu.
@@ -116,6 +117,7 @@ Pilot configuration lives in `~/.pilot`, independently of Pi's agent directory:
 
 | Path | Purpose |
 | --- | --- |
+| `memory/` | Local wiki, lookup traces, processing state, settings and dream lock; never synchronized |
 | `pilot.sqlite` | Persistent rules, saved roles, and private configuration-sync bases/pending/recovery/opt-ins |
 | `policy-defaults.json`, `subagent-defaults.json`, `display-defaults.json` | Explicitly saved defaults |
 | `personas.json`, `persona-default.json` | Saved persona library (synced) and local default ID (not synced) |

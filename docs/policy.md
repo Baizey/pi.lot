@@ -19,6 +19,8 @@ Every Bash call includes a short purpose. Bash commands start in Pi's current wo
 
 ## Filesystem mediation
 
+The physical `~/.pilot/memory/` tree is reserved for [long-term memory](long-term-memory.md), even with lookup disabled. Direct tools and Bash deny ordinary agent reads, writes and mapped writeback there before matching grants. Write checks on non-root ancestor directory entries also deny replacement of the tree. Other files alongside it retain normal policy evaluation. Rebuild native helpers and restart Pi after updating: older helpers reject the new protected-tree snapshot record.
+
 The Bash worker sees the host filesystem through a FUSE policy mount. Operations are evaluated as:
 
 - filesystem read;

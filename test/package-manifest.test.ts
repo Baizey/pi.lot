@@ -16,7 +16,7 @@ const herdr = "src/herdr/herdr-extension.ts";
 
 test("host-provided Pi imports require 1.10.0 with matching development copies, never runtime dependencies", () => {
     const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-    for (const name of ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox"]) {
+    for (const name of ["@earendil-works/pi-agent-core", "@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox"]) {
         assert.equal(Object.hasOwn(manifest.dependencies, name), false, `${name} must resolve through Pi's host module mapping`);
         assert.equal(manifest.peerDependencies[name], name === "typebox" ? "*" : "1.10.0");
         assert.match(manifest.devDependencies[name], /^\d+\.\d+\.\d+$/, `${name} stays pinned for local development`);

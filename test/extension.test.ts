@@ -34,10 +34,12 @@ import {initialSubagentDefaults} from "../src/subagents/SubagentDefaults.js";
 import {DisplayDefaultsJsonStore, initialDisplayDefaults, type DisplayDefaultsStore} from "../src/tui/tool/DisplayDefaults.js";
 import {ToolDisplayMode, type ToolDisplayViews} from "../src/tui/tool/ToolDisplayMode.js";
 import {PersonaStore} from "../src/personas/PersonaStore.js";
+import {MemoryRuntime} from "../src/memory/MemoryRuntime.js";
 
 beforeEach(() => {
     mock.method(DisplayDefaultsJsonStore.prototype, "load", () => ({...initialDisplayDefaults}));
     mock.method(PersonaStore.prototype, "defaultId", () => null);
+    mock.method(MemoryRuntime.prototype, "enabled", () => false);
     mock.method(ArchiveBackground.prototype, "initialize", async () => {});
     mock.method(ArchiveBackground.prototype, "wake", async () => {});
 });
@@ -158,6 +160,8 @@ test("the production extension installs built-in overrides immediately but defer
 
     assert.deepEqual(harness.registeredToolNames, expectedToolNames);
     assert.ok(harness.registeredCommandNames.includes("server"));
+    assert.ok(harness.registeredCommandNames.includes("memory"));
+    assert.ok(harness.registeredCommandNames.includes("dreaming"));
     assert.ok(harness.registeredCommandNames.includes("display"));
     assert.ok(harness.registeredCommandNames.includes("sandboxing"));
     assert.ok(harness.registeredCommandNames.includes("persona"));

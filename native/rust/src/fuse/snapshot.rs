@@ -24,6 +24,7 @@ struct Rule {
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(super) struct Snapshot {
     pub revision: u64,
+    protected_tree: Option<Vec<u8>>,
     rules: Vec<Rule>,
     maximum_layer: u32,
 }
@@ -58,21 +59,17 @@ impl Snapshot {
         }
         let mut parsed = Self {
             revision: u64_at(bytes, 8),
+            protected_tree: None,
             rules: Vec::with_capacity(count),
             maximum_layer: 0,
         };
         let mut offset = 20;
-        for _ in 0..count {
+        for index in 0..count {
             if bytes.len() - offset < 12 {
                 return Err(invalid());
             }
             let layer = u32_at(bytes, offset);
-            let access = match bytes[offset + 4] {
-                1 => Access::Read,
-                2 => Access::Write,
-                3 => Access::Mmap,
-                _ => return Err(invalid()),
-            };
+            let access = bytes[offset + 4];
             let decision = match bytes[offset + 5] {
                 1 => Decision::Allow,
                 2 => Decision::Deny,
@@ -87,6 +84,17 @@ impl Snapshot {
             if path[0] != b'/' || path.contains(&0) {
                 return Err(invalid());
             }
+            offset += length;
+            let access = match access {
+                1 => Access::Read,
+                2 => Access::Write,
+                3 => Access::Mmap,
+                0xff if index == 0 && layer == 0 && decision == Decision::Deny => {
+                    parsed.protected_tree = Some(path.to_vec());
+                    continue;
+                }
+                _ => return Err(invalid()),
+            };
             parsed.rules.push(Rule {
                 layer,
                 access,
@@ -94,7 +102,6 @@ impl Snapshot {
                 path: path.to_vec(),
             });
             parsed.maximum_layer = parsed.maximum_layer.max(layer);
-            offset += length;
         }
         if offset != bytes.len() {
             return Err(invalid());
@@ -102,6 +109,15 @@ impl Snapshot {
         Ok(parsed)
     }
     pub fn evaluate(&self, path: &[u8], access: Access) -> Option<Decision> {
+        // A more specific allow cannot reopen a private tree. Also prevent
+        // moving the tree out of its protected path by renaming an ancestor.
+        if let Some(root) = &self.protected_tree {
+            if same_or_child(path, root)
+                || (access == Access::Write && path != b"/" && same_or_child(root, path))
+            {
+                return Some(Decision::Deny);
+            }
+        }
         for layer in 0..=self.maximum_layer {
             let mut best: Option<&Rule> = None;
             for rule in &self.rules {
@@ -185,6 +201,40 @@ mod tests {
         );
         assert_eq!(s.evaluate(b"/ab", Access::Read), None);
         assert_eq!(s.evaluate(b"/a", Access::Write), None);
+    }
+    #[test]
+    fn protected_tree_precedes_grants_and_blocks_ancestor_writes_only() {
+        let snapshot = Snapshot::parse(&encoded(&[
+            (0, 0xff, 2, b"/a/private"),
+            (0, 1, 1, b"/"),
+            (0, 2, 1, b"/"),
+            (0, 2, 1, b"/a/private/db"),
+            (0, 3, 1, b"/"),
+        ]))
+        .unwrap();
+        for access in [Access::Read, Access::Write, Access::Mmap] {
+            assert_eq!(
+                snapshot.evaluate(b"/a/private/db", access),
+                Some(Decision::Deny)
+            );
+            assert_eq!(
+                snapshot.evaluate(b"/a/private2", access),
+                Some(Decision::Allow)
+            );
+        }
+        assert_eq!(
+            snapshot.evaluate(b"/", Access::Write),
+            Some(Decision::Allow)
+        );
+        assert_eq!(
+            snapshot.evaluate(b"/a", Access::Write),
+            Some(Decision::Deny)
+        );
+        assert_eq!(
+            snapshot.evaluate(b"/a", Access::Read),
+            Some(Decision::Allow)
+        );
+        assert!(Snapshot::parse(&encoded(&[(0, 0xff, 1, b"/a")])).is_err());
     }
     #[test]
     fn mmap_rules_are_independent_of_read_and_write() {

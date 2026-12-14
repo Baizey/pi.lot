@@ -80,6 +80,23 @@ test("no pending evidence costs nothing, no observations stop after one response
     assert.equal(f.requests.length, 3);
 });
 
+test("empty wikis offer no navigation; safe reason codes distinguish phases and review decisions", async () => {
+    const f = await fixture([
+        {observations: [{note: "bad", evidence: [0]}]},
+        {observations: false},
+        candidates, {edits: [{kind: "put", title: "A", content: "Fact", evidence: [3]}]}, {accept: false, reason: "stale"},
+        candidates, fetchPage, {edits: [{...put, evidence: [2]}]},
+        candidates, fetchPage, {edits: [{...put, content: "See [[Not found]]"}]},
+    ]);
+    await assert.rejects(f.extract(8), {reason: "read evidence"});
+    await assert.rejects(f.extract(8), {reason: "read schema"});
+    const {write} = await f.extract(8);
+    await assert.rejects(write({revision: 0, landing: "", pages: []}), {reason: "review stale"});
+    assert.deepEqual(getCurrentTools(f.requests[3].messages), []);
+    await assert.rejects(f.propose(8), {reason: "edit evidence"});
+    await assert.rejects(f.propose(8), {reason: "edit validation"});
+});
+
 test("unread, ungrounded, stale, unrelated, broken and review-rejected proposals cannot publish", async () => {
     const f = await fixture([
         {observations: [{note: "already processed", evidence: [0]}]},

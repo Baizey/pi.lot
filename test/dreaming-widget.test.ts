@@ -29,6 +29,13 @@ test("dreaming counts the active session but fills the bar only for finished ses
     assert.doesNotMatch(row(), /░/);
 });
 
+test("dreaming keeps deferred failures visible without adding a second row", () => {
+    const widget = new DreamingWidget(() => ({phase: "Editing wiki", completed: 8, total: 452, failures: 7}), theme);
+    const rows = widget.render(45);
+    assert.equal(rows.length, 1);
+    assert.match(stripVTControlCharacters(rows[0]), /9\/452 · 7 failed · Editing wiki/);
+});
+
 test("dreaming prioritizes a compact remaining time ahead of usage and model", () => {
     const status = {phase: "Read", total: 4, etaSeconds: 15000, tokens: 123, model: "local/one"};
     const widget = new DreamingWidget(() => status, theme);

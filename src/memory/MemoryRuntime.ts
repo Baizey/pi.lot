@@ -5,7 +5,7 @@ import {Check} from "typebox/value";
 import {ArchiveLock} from "../server/ArchiveLock.js";
 import {JsonDefaultsFile} from "../storage/JsonDefaultsFile.js";
 import {DreamEditor} from "./DreamEditor.js";
-import {DreamReaders, dreamDeferral} from "./DreamReaders.js";
+import {DreamReaders, dreamDeferral, type DreamDeferral} from "./DreamReaders.js";
 import {discoverHistory, type HistorySession, readHistorySession, verifyHistorySession} from "./MemoryHistory.js";
 import {memoryDirectory} from "./MemoryPath.js";
 import {AUTO_SUBAGENT_MODEL} from "../subagents/SubagentDefaults.js";
@@ -28,6 +28,7 @@ export type DreamStatus = {
     tokens?: number;
     model?: string;
     etaSeconds?: number;
+    failures?: number;
 };
 
 export type DreamRun = {
@@ -154,12 +155,12 @@ export class MemoryRuntime {
         const started = performance.now();
         let current: DreamStatus = {phase: "Reading"};
         const report = (phase = current.phase) => {
-            current = {...current, phase, tokens: progress.tokens};
+            current = {...current, phase, tokens: progress.tokens, failures: progress.rejected + progress.timedOut};
             run.report?.(current);
         };
         // Count work from every reader without letting a later session replace the writer's phase.
-        const usage = (record: UsageRecord) => {
-            progress.tokens += record.usage.totalTokens;
+        const usage = (session: HistorySession) => (record: UsageRecord) => {
+            progress.charge(session, record.usage.totalTokens);
             this.appendUsage?.(record);
             report();
         };
@@ -168,7 +169,7 @@ export class MemoryRuntime {
             if (!entries.length) return {entries};
             taskSignal.throwIfAborted();
             this.checkSettings(run);
-            return this.editor.extract(ctx, settings, entries, taskSignal, usage);
+            return this.editor.extract(ctx, settings, entries, taskSignal, usage(session));
         });
         try {
             for (const [completed, session] of sessions.entries()) {
@@ -190,19 +191,20 @@ export class MemoryRuntime {
                         const snapshot = store.snapshot();
                         const hints = lookups.filter(lookup => lookup.sessionId === session.sessionId).slice(0, 8);
                         const changes = await this.editor.propose(ctx, settings, snapshot, reading, hints,
-                            readers.signal, usage, report, id => store.sources(id));
+                            readers.signal, usage(session), report, id => store.sources(id));
                         await verifyHistorySession(store, session, readers.signal);
                         this.checkSettings(run);
                         const next = store.publish(snapshot.revision, changes, reading.entries.map(entry => entry.source));
-                        progress.committed(snapshot, next);
+                        progress.committed(session, snapshot, next);
                     }
                 } catch (error) {
                     readers.signal.throwIfAborted();
                     const deferred = dreamDeferral(error);
                     if (!deferred) throw error;
-                    progress[deferred]++;
+                    progress.defer(deferred);
                 }
                 progress.remaining--;
+                if (progress.remaining) progress.checkHealth();
             }
         } finally {
             // No reader may outlive its SQLite handle, session usage sink or exclusive writer lock.
@@ -228,11 +230,49 @@ class DreamProgress {
     unchanged = 0;
     oversized = 0;
     rejected = 0;
+    timedOut = 0;
+    private consecutiveTimeouts = 0;
+    private repeatedSubmission?: {reason: string; count: number};
+    private readonly rejections = new Map<string, number>();
+    private readonly timeouts = new Map<string, number>();
+    private readonly costs = new WeakMap<HistorySession, number>();
+    private committedTokens = 0;
     private learned = 0;
     private changes = 0;
     private readonly titles = new Map<string, string>();
 
-    committed(before: Snapshot, after: Snapshot): void {
+    charge(session: HistorySession, tokens: number): void {
+        this.tokens += tokens;
+        this.costs.set(session, (this.costs.get(session) ?? 0) + tokens);
+    }
+
+    defer(issue: DreamDeferral): void {
+        this[issue.kind]++;
+        this.consecutiveTimeouts = issue.kind === "timedOut" ? this.consecutiveTimeouts + 1 : 0;
+        if (issue.kind === "rejected" && issue.protocol) {
+            if (this.repeatedSubmission?.reason === issue.reason) this.repeatedSubmission.count++;
+            else this.repeatedSubmission = {reason: issue.reason, count: 1};
+        } else this.repeatedSubmission = undefined;
+        if ("reason" in issue) {
+            const counts = issue.kind === "timedOut" ? this.timeouts : this.rejections;
+            counts.set(issue.reason, (counts.get(issue.reason) ?? 0) + 1);
+        }
+    }
+
+    /** A run-wide provider or output problem must not consume the entire backlog. */
+    checkHealth(): void {
+        if (this.consecutiveTimeouts >= 3) {
+            throw new Error("Three sessions timed out in a row. Check the provider before resuming.");
+        }
+        if (this.repeatedSubmission && this.repeatedSubmission.count >= 5) {
+            throw new Error(`Five consecutive invalid model responses (${this.repeatedSubmission.reason}). Check the model and budget before resuming.`);
+        }
+    }
+
+    committed(session: HistorySession, before: Snapshot, after: Snapshot): void {
+        this.consecutiveTimeouts = 0;
+        this.repeatedSubmission = undefined;
+        this.committedTokens += this.costs.get(session) ?? 0;
         this.learned++;
         const old = new Map(before.pages.map(page => [page.id, page]));
         for (const page of after.pages) {
@@ -258,11 +298,15 @@ class DreamProgress {
     }
 
     summary(outcome: string): string {
+        const reasons = (counts: Map<string, number>) => [...counts].map(([reason, n]) => n + " " + reason).join(", ");
+        const uncommitted = this.tokens - this.committedTokens;
         return [outcome, count(this.learned, "session") + " processed", count(this.changes, "memory change"),
             this.unchanged && this.unchanged + " unchanged", this.excluded && this.excluded + " excluded",
             this.skipped && this.skipped + " skipped", this.oversized && this.oversized + " too large",
-            this.rejected && this.rejected + " rejected", this.remaining && this.remaining + " not reached",
-            this.tokens + " tokens"].filter(Boolean).join(" · ");
+            this.rejected && `${this.rejected} rejected (${reasons(this.rejections)})`,
+            this.timedOut && `${this.timedOut} timed out (${reasons(this.timeouts)})`,
+            this.remaining && this.remaining + " unfinished",
+            this.tokens + " tokens" + (uncommitted ? ` (${uncommitted} on uncommitted sessions)` : "")].filter(Boolean).join(" · ");
     }
 }
 

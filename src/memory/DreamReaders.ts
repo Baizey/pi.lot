@@ -1,14 +1,21 @@
 import {DreamRejected, type DreamReading} from "./DreamEditor.js";
-import {SessionTooLarge} from "./MemoryAgent.js";
+import {InvalidMemorySubmission, MemoryAgentTimeout, SessionTooLarge} from "./MemoryAgent.js";
 import {HistoryUnavailable, type HistorySession} from "./MemoryHistory.js";
 import {PrivateSourceError} from "./MemoryStore.js";
 
-type Deferral = "oversized" | "rejected" | "skipped";
+export type DreamDeferral =
+    | {kind: "oversized" | "skipped"}
+    | {kind: "timedOut"; reason: MemoryAgentTimeout["phase"]}
+    | {kind: "rejected"; reason: DreamRejected["reason"] | "private source"; protocol?: boolean};
 
-export function dreamDeferral(error: unknown): Deferral | undefined {
-    if (error instanceof SessionTooLarge || (error instanceof HistoryUnavailable && error.tooLarge)) return "oversized";
-    if (error instanceof DreamRejected || error instanceof PrivateSourceError) return "rejected";
-    if (error instanceof HistoryUnavailable) return "skipped";
+export function dreamDeferral(error: unknown): DreamDeferral | undefined {
+    if (error instanceof MemoryAgentTimeout) return {kind: "timedOut", reason: error.phase};
+    if (error instanceof DreamRejected) {
+        return {kind: "rejected", reason: error.reason, protocol: error.cause instanceof InvalidMemorySubmission};
+    }
+    if (error instanceof PrivateSourceError) return {kind: "rejected", reason: "private source"};
+    if (error instanceof SessionTooLarge || (error instanceof HistoryUnavailable && error.tooLarge)) return {kind: "oversized"};
+    if (error instanceof HistoryUnavailable) return {kind: "skipped"};
 }
 
 /** A bounded lookahead window. Only the chronological writer advances it, after finishing

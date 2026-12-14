@@ -5,7 +5,7 @@ import path from "node:path";
 import test, {type TestContext} from "node:test";
 import {SessionManager, type ExtensionContext} from "@earendil-works/pi-coding-agent";
 import {DreamEditor, DreamRejected} from "../src/memory/DreamEditor.js";
-import {SessionTooLarge} from "../src/memory/MemoryAgent.js";
+import {InvalidMemorySubmission, SessionTooLarge} from "../src/memory/MemoryAgent.js";
 import {MemoryRuntime, type DreamRun, type DreamStatus} from "../src/memory/MemoryRuntime.js";
 import type {Change} from "../src/memory/MemoryStore.js";
 
@@ -184,11 +184,28 @@ test("a correction during inference and copied private IDs both defer the whole 
         return [{kind: "put", title: "Decision", content: attempt === 1 ? "A" : attempt === 2 ? first.getSessionId() : "B"}];
     });
     assert.match(await local.dream(ctx, run), /1 skipped/);
-    assert.match(await local.dream(ctx, run), /1 rejected/);
+    assert.match(await local.dream(ctx, run), /1 rejected \(1 private source\)/);
     assert.equal(inspect().pages.length, 0);
     assert.doesNotMatch(JSON.stringify([local.history(), inspect()]), new RegExp(first.getSessionId()));
     assert.match(await local.dream(ctx, run), /1 session processed/);
     assert.equal(inspect().pages[0].content, "B");
+});
+
+test("repeated format failures stop spending, but rejections on their merits do not trip the guard", async t => {
+    const {ctx, first, session, editor, local, run} = fixture(t);
+    for (const saved of [first, ...Array.from({length: 5}, session)]) say(saved, "A fact");
+    let mode = "protocol";
+    t.mock.method(editor, "propose", async () => {
+        if (mode === "protocol") throw new DreamRejected("private", "edit schema", new InvalidMemorySubmission("schema", "private"));
+        if (mode === "review") throw new DreamRejected("private", "review unsupported");
+        return [];
+    });
+    await assert.rejects(local.dream(ctx, run), /Five consecutive invalid.*edit schema.*\nStopped.*5 rejected.*1 unfinished/);
+    mode = "review";
+    assert.match(await local.dream(ctx, run), /Finished.*6 rejected \(6 review unsupported\)/);
+    mode = "publish";
+    assert.match(await local.dream(ctx, run), /6 sessions processed/);
+    assert.doesNotMatch(local.history().join(" "), /private/);
 });
 
 test("provider failure stops the run and preserves completed work for the next inventory", async t => {
@@ -199,7 +216,7 @@ test("provider failure stops the run and preserves completed work for the next i
         if (++calls === 2) throw new Error("Provider unavailable");
         return [];
     });
-    await assert.rejects(local.dream(ctx, run), /Provider unavailable\nStopped.*1 session processed.*2 not reached/);
+    await assert.rejects(local.dream(ctx, run), /Provider unavailable\nStopped.*1 session processed.*2 unfinished/);
     assert.equal(calls, 2);
     assert.doesNotMatch(local.history()[0], /Provider unavailable/);
     assert.match(await local.dream(ctx, run), /2 sessions processed/);
@@ -220,7 +237,7 @@ test("cancellation retains completed sessions, discards the in-flight proposal a
         }
         return [{kind: "put", title: "Page " + calls, content: "Fact"}];
     });
-    assert.match(await local.dream(ctx, {...run, signal: controller.signal}), /Cancelled.*1 session processed.*1 not reached/);
+    assert.match(await local.dream(ctx, {...run, signal: controller.signal}), /Cancelled.*1 session processed.*1 unfinished/);
     assert.deepEqual(inspect().pages.map(page => page.title), ["Page 1"]);
     assert.match(await second.dream(ctx, run), /1 session processed/);
     assert.deepEqual(inspect().pages.map(page => page.title), ["Page 1", "Page 3"]);

@@ -17,7 +17,7 @@ import {ToolArgumentPlacement, ToolTextDirection} from "../../tui/tool/ToolPrese
 import {ToolDisplayRows} from "../../tui/tool/ToolDisplayRows";
 import {ThemeColor} from "../../tui/Color";
 
-type StatusToolInput = {jobIds?: string[]; waitSeconds?: number; mode?: SubagentStatusMode};
+type StatusToolInput = {jobIds?: string[]; waitSeconds?: number; mode?: SubagentStatusMode; afterJobId?: string};
 type CoordinatorProvider = () => SubagentCoordinator;
 
 const STATUS_PRESENTATION = {
@@ -39,6 +39,7 @@ const STATUS_PRESENTATION = {
             placement: ToolArgumentPlacement.TITLE_SECONDARY,
             format: (value) => ` (wait ${String(value)}s)`,
         },
+        {key: "afterJobId", label: "after"},
     ],
     result: {direction: ToolTextDirection.TAIL, previewLines: 8},
 } satisfies ToolPresentationSpec<StatusToolInput>;
@@ -73,7 +74,7 @@ function createDefinition(
     return {
         name: "subagent_status",
         label: "Subagent status",
-        description: "Inspect subagent conversation jobs and optionally wait until all (default) or the first selected job is idle or terminal. Always returns the full selected snapshot. Omit jobIds to render the invoking agent's scoped descendant tree.",
+        description: "Inspect jobs by ID or omit jobIds for the descendant tree. Optionally wait until all (default) or the first selected job is idle or terminal. Large results return a continuation.",
         ...displayRows.bind(STATUS_PRESENTATION),
         parameters: objectSchema({
             jobIds: arraySchema(
@@ -82,18 +83,19 @@ function createDefinition(
             ),
             waitSeconds: numberSchema("Maximum wall-clock seconds to wait, including policy approvals. Expiry returns a snapshot without stopping jobs.", 0, 3_600, 0),
             mode: enumSchema(["all", "first"], "Wait for all selected jobs or the first idle/terminal job; already settled jobs count immediately", "all"),
+            afterJobId: stringSchema("Continue a status page after this job ID with the same selection"),
         }),
         async execute(_id, params, signal, onUpdate): Promise<AgentToolResult<SubagentToolDetails>> {
             const input = params as StatusToolInput;
-            const tree = !input.jobIds || input.jobIds.length === 0;
+            const page = {tree: !input.jobIds?.length, afterJobId: input.afterJobId};
             const jobs = await coordinator().status(
                 input.jobIds,
                 input.waitSeconds ?? 0,
                 signal,
-                onUpdate ? (updates) => onUpdate(subagentToolResult(updates, {tree})) : undefined,
+                onUpdate ? (updates) => onUpdate(subagentToolResult(updates, page)) : undefined,
                 input.mode ?? "all",
             );
-            return subagentToolResult(jobs, {tree});
+            return subagentToolResult(jobs, page);
         },
     };
 }

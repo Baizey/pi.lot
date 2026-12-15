@@ -690,6 +690,7 @@ test("abort rejection is contained and reported with job context", async () => {
 
 test("synchronous cleanup failures are contained and retained on the terminal snapshot", async (t) => {
     let releaseAttempts = 0;
+    const secondFailure = deferred<void>();
     const principals = new FakePolicyPrincipals();
     t.mock.method(principals, "removePolicyPrincipal", () => {
         releaseAttempts++;
@@ -697,9 +698,10 @@ test("synchronous cleanup failures are contained and retained on the terminal sn
     });
     const coordinator = new SubagentCoordinator(
         {
-            async create() {
+            async create(child) {
                 return new FakeSession(
                     async () => {
+                        if (child.role === "second") await secondFailure.promise;
                         throw new Error("model failed");
                     },
                     undefined,
@@ -724,6 +726,14 @@ test("synchronous cleanup failures are contained and retained on the terminal sn
     assert.match(failed?.error ?? "", /policy-principal release failed: principal registry unavailable/);
     assert.equal(releaseAttempts >= 1, true);
     assert.equal(principals.approvalWaitScopes.size, 0);
+
+    // Releasing the second job retries the first principal in the same cleanup pass.
+    const second = await coordinator.spawn(request({role: "second"}));
+    const both = coordinator.status([spawned.job.id, second.job.id], 2);
+    secondFailure.resolve();
+    const jobs = await both;
+    assert.deepEqual(jobs.map((job) => job.status), [SubagentJobStatus.FAILED, SubagentJobStatus.FAILED]);
+    for (const job of jobs) assert.match(job.error ?? "", /policy-principal release failed: principal registry unavailable/);
     await coordinator.close();
 });
 
@@ -923,7 +933,7 @@ for (const mode of [undefined, "all", "first"] as const) {
     }
 }
 
-test("status first latches settlement before an observer can restart the idle job", async (t) => {
+test("status first returns the completed answer when its observer restarts the idle job", async (t) => {
     const work = deferred<string>();
     const principals = new FakePolicyPrincipals();
     const coordinator = new SubagentCoordinator({
@@ -935,20 +945,24 @@ test("status first latches settlement before an observer can restart the idle jo
     const spawned = await coordinator.spawn(request());
     await flushBudgets();
     let restarted = false;
-    let settled = false;
     const controller = new AbortController();
-    const pending = coordinator.status([spawned.job.id], 3_600, controller.signal, (jobs) => {
+    t.after(() => controller.abort());
+    const pending = observeStatus(coordinator.status([spawned.job.id], 3_600, controller.signal, (jobs) => {
         if (!restarted && jobs[0]?.status === SubagentJobStatus.IDLE) {
             restarted = true;
             void coordinator.message(spawned.job.id, "follow-up after idle");
         }
-    }, "first").then(() => { settled = true; }, () => {});
+    }, "first"));
     work.resolve("answer");
     await flushBudgets();
     assert.equal(restarted, true);
-    assert.equal(settled, true);
-    controller.abort();
-    await pending;
+    assert.equal(pending.settled, true);
+    const [completed] = await pending.promise;
+    assert.equal(completed?.status, SubagentJobStatus.IDLE);
+    assert.equal(completed.task, spawned.job.task);
+    assert.equal(completed.output, "answer");
+    assert.equal(completed.turns, 1);
+    assert.equal(coordinator.list([spawned.job.id])[0]?.task, "follow-up after idle");
 });
 
 test("status first settles even when an update observer throws", async (t) => {

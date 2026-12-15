@@ -175,7 +175,7 @@ export class SubagentCoordinator implements SubagentJobMonitor {
         if (waitSeconds <= 0 || jobs.length === 0 || waitSatisfied()) return jobs.map(snapshot);
         if (signal?.aborted) throw abortError();
 
-        await new Promise<void>((resolve, reject) => {
+        return new Promise<SubagentJobSnapshot[]>((resolve, reject) => {
             let settled = false;
             const finish = (error?: Error) => {
                 if (settled) return;
@@ -183,19 +183,17 @@ export class SubagentCoordinator implements SubagentJobMonitor {
                 timeout.dispose();
                 this.changes.delete(changed);
                 signal?.removeEventListener("abort", aborted);
-                error ? reject(error) : resolve();
+                error ? reject(error) : resolve(jobs.map(snapshot));
             };
             const changed = () => {
                 if (settled) return;
-                // Latch settlement before arbitrary observers: they may synchronously
-                // restart an idle job or throw, and either must not strand this wait.
-                const satisfied = waitSatisfied();
+                // Capture the answer and detach before a presentation callback can start a follow-up.
+                if (waitSatisfied()) finish();
                 try {
                     onUpdate?.(jobs.map(snapshot));
                 } catch {
                     // A presentation callback cannot change or suppress job settlement.
                 }
-                if (satisfied) finish();
             };
             const aborted = () => finish(abortError());
             // Status observes jobs; it does not join any job's approval or execution budget.
@@ -203,7 +201,6 @@ export class SubagentCoordinator implements SubagentJobMonitor {
             this.changes.add(changed);
             signal?.addEventListener("abort", aborted, {once: true});
         });
-        return jobs.map(snapshot);
     }
 
     async message(jobId: string, task: string): Promise<SubagentJobSnapshot> {
@@ -259,7 +256,7 @@ export class SubagentCoordinator implements SubagentJobMonitor {
             .sort((left, right) => right.depth - left.depth);
         for (const job of descendants) await this.stopOne(job);
         await this.stopOne(root);
-        this.releaseTerminalPrincipals();
+        this.releaseTerminalPrincipalsAndNotify();
         return snapshot(root);
     }
 
@@ -268,7 +265,7 @@ export class SubagentCoordinator implements SubagentJobMonitor {
         this.closed = true;
         const jobs = [...this.jobs.values()].sort((left, right) => right.depth - left.depth);
         await Promise.all(jobs.map((job) => this.stopOne(job)));
-        this.releaseTerminalPrincipals();
+        this.releaseTerminalPrincipalsAndNotify();
         this.queue.splice(0);
         this.changes.clear();
     }
@@ -463,8 +460,7 @@ export class SubagentCoordinator implements SubagentJobMonitor {
                 this.clearLifetimeTimeout(job);
                 this.disposeSession(job);
             }
-            this.notify(job);
-            this.releaseTerminalPrincipals();
+            this.releaseTerminalPrincipalsAndNotify(job);
         }
     }
 
@@ -480,8 +476,7 @@ export class SubagentCoordinator implements SubagentJobMonitor {
             job.finishedAt = Date.now();
             job.latestLine = "Cancelled before starting";
             this.disposeSession(job);
-            this.notify(job);
-            this.releaseTerminalPrincipals();
+            this.releaseTerminalPrincipalsAndNotify(job);
             return;
         }
         if (job.status === SubagentJobStatus.RUNNING) {
@@ -500,8 +495,7 @@ export class SubagentCoordinator implements SubagentJobMonitor {
             job.finishedAt = Date.now();
             job.latestLine = "Stopped";
             this.disposeSession(job);
-            this.notify(job);
-            this.releaseTerminalPrincipals();
+            this.releaseTerminalPrincipalsAndNotify(job);
         }
     }
 
@@ -523,15 +517,15 @@ export class SubagentCoordinator implements SubagentJobMonitor {
         job.queuedTasks.splice(0);
         if (job.status === SubagentJobStatus.RUNNING) {
             this.requestAbort(job);
+            this.notify(job);
         } else {
             const index = this.queue.indexOf(job);
             if (index >= 0) this.queue.splice(index, 1);
             job.status = SubagentJobStatus.TIMED_OUT;
             job.finishedAt = Date.now();
             this.disposeSession(job);
-            this.releaseTerminalPrincipals();
+            this.releaseTerminalPrincipalsAndNotify(job);
         }
-        this.notify(job);
         return true;
     }
 
@@ -579,8 +573,10 @@ export class SubagentCoordinator implements SubagentJobMonitor {
         if (this.closed) throw new Error("Subagent coordinator is closed");
     }
 
-    private releaseTerminalPrincipals(): void {
+    private releaseTerminalPrincipalsAndNotify(changedJob?: SubagentJob): void {
         const attempted = new Set<string>();
+        const changes = new Set<SubagentJob>();
+        if (changedJob) changes.add(changedJob);
         let released: boolean;
         do {
             released = false;
@@ -606,10 +602,12 @@ export class SubagentCoordinator implements SubagentJobMonitor {
                         job,
                         lifecycleFailure(job, "policy-principal release", error),
                     );
-                    this.notify(job);
+                    changes.add(job);
                 }
             }
         } while (released);
+        // A waiter may settle on the first update. Include diagnostics from the entire cleanup pass.
+        for (const job of changes) this.notify(job);
     }
 
     private requestAbort(job: SubagentJob): void {
@@ -643,8 +641,7 @@ export class SubagentCoordinator implements SubagentJobMonitor {
         this.appendJobError(job, lifecycleFailure(job, "turn finalization", error));
         this.clearLifetimeTimeout(job);
         this.disposeSession(job);
-        this.notify(job);
-        this.releaseTerminalPrincipals();
+        this.releaseTerminalPrincipalsAndNotify(job);
     }
 
     private appendJobError(job: SubagentJob, message: string): void {

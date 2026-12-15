@@ -59,7 +59,7 @@ test("bounded readers finish out of order while one chronological writer sees ea
         if (n === 2) await firstStarted.ready;
         reads.push(n);
         if (n === 2) secondDone.open();
-        return {entries};
+        return {entries, observations: []};
     });
     t.mock.method(editor, "propose", async (...[, , snapshot, reading]: Parameters<DreamEditor["propose"]>): Promise<Change[]> => {
         const n = number(reading.entries);
@@ -82,7 +82,7 @@ test("queued corrections and reader rejections defer only their own sessions and
         const n = number(entries);
         if (n === 2) secondRead.open();
         if (!retry && n === 3) throw new DreamRejected("No supporting evidence");
-        return {entries};
+        return {entries, observations: []};
     });
     t.mock.method(editor, "propose", async (...[, , , reading]: Parameters<DreamEditor["propose"]>) => {
         const n = number(reading.entries);
@@ -121,7 +121,7 @@ test("a later reader timeout cannot cancel the writer or sibling sessions; it re
             stalled.open();
             throw new MemoryAgentTimeout("read");
         }
-        return {entries};
+        return {entries, observations: []};
     });
     t.mock.method(editor, "propose", async (...[, , , reading, , signal]: Parameters<DreamEditor["propose"]>) => {
         if (number(reading.entries) === 1) {
@@ -144,7 +144,7 @@ test("a later reader timeout cannot cancel the writer or sibling sessions; it re
 
 test("isolated writer deadlines and validation failures have private, phase-specific reasons", async t => {
     const {dream, editor, number, runtime} = fixture(t, 2);
-    t.mock.method(editor, "extract", async (...[, , entries]: Parameters<DreamEditor["extract"]>) => ({entries}));
+    t.mock.method(editor, "extract", async (...[, , entries]: Parameters<DreamEditor["extract"]>) => ({entries, observations: []}));
     t.mock.method(editor, "propose", async (...[, , , reading]: Parameters<DreamEditor["propose"]>) => {
         const n = number(reading.entries);
         if (n === 1) throw new MemoryAgentTimeout("edit");
@@ -169,7 +169,7 @@ test("one reader alternates extraction and writing without lookahead", async t =
     const events: string[] = [];
     t.mock.method(editor, "extract", async (...[, , entries]: Parameters<DreamEditor["extract"]>) => {
         events.push(`read ${number(entries)}`);
-        return {entries};
+        return {entries, observations: []};
     });
     t.mock.method(editor, "propose", async (...[, , , reading]: Parameters<DreamEditor["propose"]>) => {
         events.push(`write ${number(reading.entries)}`);
@@ -204,7 +204,7 @@ for (const stop of ["cancellation", "fatal reader failure"]) {
                 if (stop === "fatal reader failure") throw new Error("Reader offline");
                 controller.abort();
             }
-            return {entries};
+            return {entries, observations: []};
         });
         t.mock.method(editor, "propose", async (...[, , , reading, , signal]: Parameters<DreamEditor["propose"]>) => {
             const n = number(reading.entries);

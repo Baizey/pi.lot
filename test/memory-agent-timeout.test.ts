@@ -32,34 +32,34 @@ test("dream progress renews idle time; navigation starts a fresh response with i
     assert.ok(f.signals.every(signal => !signal.aborted));
 });
 
-test("the last dream response retains navigation history but cannot make or execute another call", async t => {
+test("dream navigation stays available past the former maximum without a forced final turn", async t => {
     const f = await fixture(t);
     const result = f.run("edit");
     await setImmediate();
-    f.finish("toolUse", [overview]);
-    await setImmediate();
-    const [first, last] = f.requests;
-    assert.deepEqual(getCurrentTools(first.context.messages).map(tool => tool.name), [overview.name]);
-    assert.equal(first.toolChoice, undefined);
-    assert.ok(last.context.messages.some(message => message.role === "toolResult" && !message.isError));
-    assert.deepEqual(getCurrentTools(last.context.messages), []);
-    assert.equal(last.toolChoice, "none");
-    assert.match(getCurrentSystemPrompt(last.context.messages), /Submit the final JSON now/);
-    f.finish("toolUse", [{...overview, id: "ignored"}]);
-    await assert.rejects(result, error => error instanceof InvalidMemorySubmission && error.reason === "turn limit");
-    assert.equal(f.executions(), 1);
-    assert.equal(f.requests.length, 2);
-    assert.equal(f.usage.length, 2);
+    for (let i = 0; i < 33; i++) {
+        f.finish("toolUse", [{...overview, id: `lookup-${i}`}]);
+        await setImmediate();
+    }
+    for (const {context, toolChoice} of f.requests) {
+        assert.deepEqual(getCurrentTools(context.messages).map(tool => tool.name), [overview.name]);
+        assert.equal(toolChoice, undefined);
+        assert.doesNotMatch(getCurrentSystemPrompt(context.messages), /Submit the final JSON now|model responses/);
+    }
+    f.finish("stop");
+    assert.equal(await result, true);
+    assert.equal(f.executions(), 33);
+    assert.equal(f.requests.length, 34);
+    assert.equal(f.usage.length, 34);
 });
 
-test("dreams without navigation request final JSON immediately even with unused turns", async t => {
+test("dreams without navigation request final JSON immediately", async t => {
     const f = await fixture(t);
-    const result = f.run("edit", 4, false);
+    const result = f.run("edit", false);
     await setImmediate();
     const {messages} = f.requests[0].context;
     assert.deepEqual(getCurrentTools(messages), []);
     assert.match(getCurrentSystemPrompt(messages), /Submit the final JSON now/);
-    assert.doesNotMatch(getCurrentSystemPrompt(messages), /4 model responses/);
+    assert.doesNotMatch(getCurrentSystemPrompt(messages), /model responses/);
     f.finish("stop");
     assert.equal(await result, true);
 });
@@ -67,7 +67,7 @@ test("dreams without navigation request final JSON immediately even with unused 
 test("signed commentary cannot contaminate the final submission or bypass its schema", async t => {
     const f = await fixture(t);
     for (const text of ["true", "42"]) {
-        const result = f.run("review", 1, false);
+        const result = f.run("review", false);
         await setImmediate();
         f.finish("stop", [
             {type: "text", text: "Checking the evidence", textSignature: JSON.stringify({v: 1, id: "msg_1", phase: "commentary"})},
@@ -147,15 +147,14 @@ test("submission failures report safe categories without echoing model output", 
         ["schema", "stop", {type: "text", text: '"private"'}],
         ["truncated", "length", {type: "text", text: "private"}],
         ["tool", "toolUse", {...overview, name: "private"}],
-        ["turn limit", "toolUse", overview],
     ] as const) {
-        const result = f.run("edit", 1);
+        const result = f.run("edit");
         await setImmediate();
         f.finish(stop, [content]);
         await assert.rejects(result, error => error instanceof InvalidMemorySubmission
             && error.reason === reason && !error.message.includes("private"));
     }
-    assert.equal(f.usage.length, 5);
+    assert.equal(f.usage.length, 4);
 });
 
 async function fixture(t: TestContext) {
@@ -188,10 +187,10 @@ async function fixture(t: TestContext) {
         return stream;
     };
     t.mock.timers.enable({apis: ["setTimeout"]});
-    function run(dreamPhase?: MemoryAgentOptions<boolean>["dreamPhase"], maxTurns = 2, navigation = true) {
+    function run(dreamPhase?: MemoryAgentOptions<boolean>["dreamPhase"], navigation = true) {
         return runMemoryAgent({
             model, registry, signal: controller.signal, thinkingLevel: "medium", system: "Test", prompt: "Fixture",
-            dreamPhase, maxTurns, onUsage: record => usage.push(record),
+            ...(dreamPhase ? {dreamPhase} : {maxTurns: 2}), onUsage: record => usage.push(record),
             tools: navigation ? [{
                 name: "memory_overview", label: "List", description: "List", parameters: Type.Object({}),
                 async execute() {

@@ -24,7 +24,7 @@ function fixture(t: TestContext) {
     const first = session();
     const ctx = {sessionManager: first, modelRegistry: {getAvailable: () => [{provider: "fake", id: "dream"}]}} as unknown as ExtensionContext;
     const editor = new DreamEditor();
-    t.mock.method(editor, "extract", async (...[, , entries]: Parameters<DreamEditor["extract"]>) => ({entries}));
+    t.mock.method(editor, "extract", async (...[, , entries]: Parameters<DreamEditor["extract"]>) => ({entries, observations: []}));
     const local = new MemoryRuntime(directory, undefined, editor);
     const updates: DreamStatus[] = [];
     const run: DreamRun = {settings: local.settings(), model: "fake/dream", report: (status) => updates.push(status)};
@@ -39,20 +39,27 @@ function say(session: SessionManager, content: string) {
     return session.appendMessage({role: "user", timestamp: 1, content});
 }
 
-test("legacy switch is retired, settings retain pins and an unselected model becomes auto", async t => {
+test("legacy settings drop the lookup switch and turn cap while preserving model and reader choices", async t => {
     const {directory, ctx, local, run} = fixture(t);
-    assert.deepEqual(run.settings, {model: "auto", thinking: "medium", maxTurns: 8, readers: 4});
+    assert.deepEqual(run.settings, {model: "auto", thinking: "medium", readers: 4});
     local.save({...run.settings, thinking: "high"});
     const file = path.join(directory, "settings.json");
     writeFileSync(file, JSON.stringify({model: "auto", thinking: "medium", maxTurns: 8}));
     assert.deepEqual(local.settings(), run.settings);
+    const pinned = {model: "provider/custom", thinking: "low", readers: 3};
+    writeFileSync(file, JSON.stringify({...pinned, maxTurns: 2}));
+    assert.deepEqual(local.settings(), pinned);
+    local.save(local.settings());
+    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), pinned);
+    writeFileSync(file, JSON.stringify({...pinned, unknown: true}));
+    assert.throws(() => local.settings(), /Invalid memory settings/);
     for (const readers of [0, -1, 1.5, 9]) assert.throws(() => local.save({...run.settings, readers}), /Invalid/);
     local.save({...run.settings, readers: 1});
     assert.equal(local.settings().readers, 1);
     await assert.rejects(local.dream(ctx, run), /settings changed/);
     for (const model of ["", "provider/custom"]) {
         writeFileSync(file, JSON.stringify({enabled: false, model, thinking: "high", maxTurns: 32}));
-        assert.deepEqual(local.settings(), {model: model || "auto", thinking: "high", maxTurns: 32, readers: 4});
+        assert.deepEqual(local.settings(), {model: model || "auto", thinking: "high", readers: 4});
     }
     await assert.rejects(local.dream(ctx, run), /settings changed/);
     await assert.rejects(local.dream(ctx, {...run, settings: local.settings()}), /not resolved/);
@@ -67,7 +74,7 @@ test("one run covers every main session intact, pins the model and keeps provena
     const edit = t.mock.method(editor, "propose", async (...args: Parameters<DreamEditor["propose"]>): Promise<Change[]> => {
         const [, settings, , {entries}, , , onUsage] = args;
         assert.equal(settings.model, "fake/dream");
-        assert.equal(settings.maxTurns, 8);
+        assert.ok(!("maxTurns" in settings));
         assert.equal(new Set(entries.map(e => e.source.sessionId)).size, 1);
         const id = entries[0].source.sessionId;
         seen.push(id);

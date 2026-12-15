@@ -31,7 +31,11 @@ export type WebSearchResult = {
 
 export type WebSearchProviderResponse = {
     results: WebSearchResult[];
+    /** Some searches within this provider failed. Usable sources can still be returned. */
+    partialResults?: boolean;
     answer?: string;
+    /** The provider explicitly stopped generation at its output token limit. */
+    answerIncomplete?: boolean;
 };
 
 export type WebSearchHttpRequest = {

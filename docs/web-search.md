@@ -19,7 +19,9 @@ Freshness is provider-dependent: API backends pass recency filters, native searc
 
 The default order is `searxng`, `brave`, `tavily`, `serper`, `native`, `duckduckgo`. Unconfigured/unavailable backends are skipped; ordinary errors or empty responses try the next configured backend. Search stops at the first usable response, rather than merging backends. A provider answer without result URLs can count as success only when no domain filters were supplied; do not invent citations for it.
 
-Exhausting the configured backends is an error, not a successful empty result. Cancellation or policy denial of any request/redirect stops search without fallback; do not switch backends to bypass a denial. DuckDuckGo depends on a public HTML format and may fail when it changes.
+If the available providers complete their searches and return no usable matches, the tool returns a normal empty result with `resultCount: 0` and `provider: null`. If no provider is available, or any provider fails and fallback finds nothing, the tool reports an error with each provider's outcome and HTTP status where available. Cancellation and policy denial stop the search immediately.
+
+A provider can return useful sources even when some of its searches fail. The output identifies partial results and native answers cut short by a provider's output limit. If Pi's display limit clips a long answer, the tool marks the cut and gives source URLs priority.
 
 ## Configuration
 

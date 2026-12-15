@@ -55,7 +55,7 @@ export class SerperSearchProvider implements WebSearchProvider {
             signal: request.signal,
             sensitiveHeaders: ["X-API-KEY"],
         });
-        requireSuccessfulProviderResponse(this.id, response, [this.apiKey]);
+        requireSuccessfulProviderResponse(this.id, response);
         const envelope = providerRecord(this.id, parseProviderJson(this.id, response), "response envelope");
         if (!Array.isArray(envelope.organic)) {
             throw new WebSearchProviderRequestError(this.id, "Search backend returned no organic results array");

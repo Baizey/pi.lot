@@ -146,6 +146,41 @@ test("JSON providers preserve row defaults and their distinct envelope requireme
     }
 });
 
+test("SearXNG preserves matching results and flags engine failures even when all rows are filtered", async () => {
+    const provider = new SearXngSearchProvider({baseUrl: "https://search.example"});
+    const row = {url: "https://docs.example/guide", title: "Guide", content: "Matched"};
+    const http = (results: typeof row[], failed: boolean) => fakeHttp(async () => httpResponse(JSON.stringify({
+        results, unresponsive_engines: failed ? [["engine", "timeout"]] : [],
+    })));
+    const request = {query: "guide", maxResults: 1};
+    assert.deepEqual((await searchProviders([provider], request, http([row], true))).results, [
+        {url: row.url, title: row.title, snippet: row.content},
+    ]);
+    assert.deepEqual((await searchProviders([provider], request, http([], false))).results, []);
+    for (const rows of [[row], []]) {
+        await assert.rejects(searchProviders([provider], {...request, domains: ["elsewhere.example"]}, http(rows, true)),
+            (error: unknown) => error instanceof Error && error.message.includes("searxng"));
+    }
+});
+
+test("DuckDuckGo accepts a marked no-results page and rejects unrecognized or challenge pages", async () => {
+    const provider = new DuckDuckGoSearchProvider();
+    const search = (html: string, status = 200) => provider.search({query: "rare phrase", maxResults: 2},
+        fakeHttp(async () => ({...httpResponse(html, "text/html"), status})));
+    const empty = "<div class='no-results__message'>No results found</div>";
+    assert.deepEqual(await search(empty), {results: []});
+    for (const html of [
+        "<div>No results found</div>",
+        "<div data-class='no-results__message'>Unknown layout</div>",
+        "<div class='no-results__message-placeholder'></div>",
+        "<form id='challenge-form'><div class='anomaly-modal__box'></div></form>",
+        `<!-- ${empty} -->`,
+    ]) {
+        await assert.rejects(search(html), /no parseable results/);
+    }
+    await assert.rejects(search(empty, 202), /no parseable results/);
+});
+
 test("DuckDuckGo HTML parsing needs no DOM dependency and resolves redirect URLs", async () => {
     const html = `
         <div class="result results_links">
@@ -277,6 +312,53 @@ test("router hides fallback mechanics while normalizing, filtering, and deduplic
     ]);
 });
 
+test("cancellation wins when a provider finishes after the caller aborts", async () => {
+    const controller = new AbortController();
+    const reason = new Error("cancelled");
+    const provider: WebSearchProvider = {
+        id: WebSearchProviderId.NATIVE,
+        available: () => true,
+        async search() {
+            controller.abort(reason);
+            return {answer: "late answer", results: []};
+        },
+    };
+    await assert.rejects(searchProviders([provider], {
+        query: "question", maxResults: 1, signal: controller.signal,
+    }, () => assert.fail("unexpected HTTP call")), (error) => error === reason);
+});
+
+test("web-search answers longer than 20k characters survive normalization when they fit the tool budget", async () => {
+    const answer = "a".repeat(21_000) + " complete ending";
+    const results = [{title: "Source", url: "https://example.test/source", snippet: "Evidence"}];
+    const response = await searchProviders([{
+        id: WebSearchProviderId.NATIVE,
+        available: () => true,
+        async search() { return {answer, results, answerIncomplete: true, partialResults: true}; },
+    }], {query: "question", maxResults: 1}, () => assert.fail("unexpected HTTP call"));
+    assert.equal(response.answer, answer);
+    const text = formatWebSearchResults("question", response);
+    assert.ok(text.includes(answer));
+    assert.ok(text.includes(results[0]!.url));
+    assert.match(text, /provider reached its output limit/);
+    assert.match(text, /Some searches within the provider failed/);
+    assert.doesNotMatch(text, /Web-search output truncated/);
+});
+
+test("oversized search answers preserve complete citations and a Unicode-safe prefix within Pi's output limits", () => {
+    const source = {title: "Source", url: "https://example.test/evidence", snippet: "Evidence"};
+    for (const answer of ["🙂".repeat(20_000), "line\n".repeat(2_100)]) {
+        const output = formatWebSearchResults("question", {results: [source], answer});
+        assert.ok(output.includes(source.url));
+        assert.ok(output.includes(answer.slice(0, 40)));
+        assert.ok(Buffer.byteLength(output) <= 50 * 1024);
+        assert.ok(output.split("\n").length <= 2_000);
+        assert.ok(!output.includes("\uFFFD"));
+        assert.match(output, /\[Web-search output truncated\]$/);
+        assert.doesNotMatch(output, /provider reached its output limit/);
+    }
+});
+
 test("the public tool has no provider argument and returns provider-neutral citations", async () => {
     const registered: ToolDefinition<any, any>[] = [];
     const runtime = {} as PilotSessionRuntimeInterface;
@@ -292,9 +374,9 @@ test("the public tool has no provider argument and returns provider-neutral cita
     assert.equal(tool.name, "web_search");
     assert.equal(tool.renderShell, "self");
     assert.equal("provider" in tool.parameters.properties, false);
-    const text = formatWebSearchResults("question", [
+    const text = formatWebSearchResults("question", {results: [
         {title: "Result", url: "https://example.test/source", snippet: "Evidence"},
-    ]);
+    ]});
     assert.match(text, /untrusted external content/);
     assert.match(text, /https:\/\/example\.test\/source/);
     assert.doesNotMatch(text, /Brave/i);

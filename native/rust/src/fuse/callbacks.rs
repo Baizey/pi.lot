@@ -200,7 +200,7 @@ unsafe fn dispatch(state: &State, op: Operation, c: &mut Call) -> Result<i32, i3
             cvt(libc::access(p.as_ptr(), c.flags))
         }
         Getattr => {
-            let p = state.node(path)?;
+            let p = state.node_path(path)?;
             cvt(libc::lstat(p.as_ptr(), c.buffer.cast()))
         }
         Readlink => {
@@ -498,6 +498,12 @@ unsafe fn read_directory(state: &State, path: &CStr, c: &Call) -> Result<i32, i3
     } else {
         libc::seekdir(directory, c.offset);
     }
+    let mut child = Vec::with_capacity(path.to_bytes().len() + 1 + libc::NAME_MAX as usize);
+    child.extend_from_slice(path.to_bytes());
+    if child != b"/" {
+        child.push(b'/');
+    }
+    let prefix_len = child.len();
     loop {
         set_errno(0);
         let entry = libc::readdir(directory);
@@ -505,14 +511,11 @@ unsafe fn read_directory(state: &State, path: &CStr, c: &Call) -> Result<i32, i3
             return if errno() != 0 { Err(-errno()) } else { Ok(0) };
         }
         let name = CStr::from_ptr((*entry).d_name.as_ptr());
-        let mut child = path.to_bytes().to_vec();
-        if child != b"/" {
-            child.push(b'/');
-        }
-        child.extend(name.to_bytes());
-        if child.len() >= PATH_MAX {
+        if prefix_len + name.to_bytes().len() >= PATH_MAX {
             return Err(-libc::ENAMETOOLONG);
         }
+        child.truncate(prefix_len);
+        child.extend_from_slice(name.to_bytes());
         if same_or_child(&child, state.hidden_path.to_bytes()) {
             continue;
         }

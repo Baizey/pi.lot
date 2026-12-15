@@ -196,8 +196,8 @@ test("a delayed ADB client is recognized after the silent-client probe", {timeou
 });
 
 test("ADB over inspected TLS without ALPN uses the same protocol policy and verified upstream", {timeout: 5_000}, async (t) => {
-    const upstreamCa = new TlsCertificateAuthority();
-    const interceptionCa = new TlsCertificateAuthority();
+    const upstreamCa = await TlsCertificateAuthority.create();
+    const interceptionCa = await TlsCertificateAuthority.create();
     const f = await fixture(t, {
         ...allowed(), certificateAuthority: interceptionCa, additionalUpstreamCa: upstreamCa.certificatePem,
     }, (socket) => socket.once("data", () => socket.end("OKAY00040029")), upstreamCa);
@@ -228,7 +228,7 @@ async function fixture(t: TestContext, options: TcpGatewayBrokerOptions, onConne
         socket.on("data", (data: Buffer) => chunks.push(data));
         onConnect(socket);
     };
-    const server = ca ? createTlsServer(ca.serverCredentials("adb.test"), accept) : createServer({allowHalfOpen: true}, accept);
+    const server = ca ? createTlsServer(await ca.serverCredentials("adb.test"), accept) : createServer({allowHalfOpen: true}, accept);
     const gateway = new TcpGatewayBroker({...options, onError: (error) => errors.push(error)});
     t.after(async () => {
         for (const socket of sockets) socket.destroy();

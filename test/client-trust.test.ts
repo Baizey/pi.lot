@@ -12,6 +12,7 @@ import {
     applyClientTrustAdapters,
 } from "../src/policy/network/trust/ClientTrustAdapters.js";
 import {ClientTrust} from "../src/policy/network/trust/ClientTrust.js";
+import {TlsCertificateAuthority} from "../src/policy/network/TlsCertificateAuthority.js";
 import {JAVA_TRUST_STORE_PASSWORD} from "../src/policy/network/trust/JavaTrustStore.js";
 
 const JAVA_TRUSTED_KEY_USAGE_OID = "2.16.840.1.113894.746875.1.1";
@@ -126,6 +127,30 @@ test("client trust materializes a read-only PEM bundle and Java trusted-certific
     } finally {
         rmSync(workspace, {recursive: true, force: true});
     }
+});
+
+test("client trust re-reads changed host roots and deduplicates the current command's CAs", async (t) => {
+    const workspace = mkdtempSync(path.join(os.tmpdir(), "pilot-trust-rotation-"));
+    t.after(() => rmSync(workspace, {recursive: true, force: true}));
+    const bundle = path.join(workspace, "roots.pem");
+    const first = await TlsCertificateAuthority.create();
+    const next = await TlsCertificateAuthority.create();
+    const create = (ca: string) => ClientTrust.create({
+        runtimeDirectory: mkdtempSync(path.join(workspace, "command-")),
+        environment: {SSL_CERT_FILE: bundle},
+        additionalCa: ca,
+        interceptionCa: ca,
+    });
+    writeFileSync(bundle, first.certificatePem);
+    const original = await create(first.certificatePem);
+    writeFileSync(bundle, next.certificatePem);
+    const rotated = await create(next.certificatePem);
+    const pem = readFileSync(rotated.combinedPemFile, "utf8");
+    assert.equal(pem.includes(first.certificatePem.trim()), false);
+    assert.equal(pem.split(next.certificatePem.trim()).length, 2);
+    const previousAliases = new Set(original.javaTrustStoreAliases);
+    assert.equal(rotated.javaTrustStoreAliases.length, previousAliases.size);
+    assert.equal(rotated.javaTrustStoreAliases.filter((alias) => !previousAliases.has(alias)).length, 1);
 });
 
 function oidValue(oid: string): Buffer {

@@ -615,9 +615,9 @@ test("the HTTP gateway authorizes actual methods and paths before creating an up
 
 test("the HTTPS gateway terminates TLS and denies a method and path before upstream TLS", async () => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), "pi-network-https-gateway-test-"));
-  const upstreamAuthority = new TlsCertificateAuthority();
+  const upstreamAuthority = await TlsCertificateAuthority.create();
   const server = createHttpsServer(
-    upstreamAuthority.serverCredentials("10.0.2.2"),
+    await upstreamAuthority.serverCredentials("10.0.2.2"),
     (_request, response) => response.end("OK"),
   );
   await new Promise<void>((resolve, reject) => {
@@ -717,9 +717,9 @@ test("the HTTPS gateway provides its interception CA to Java JSSE clients", {ski
   ].join("\n"));
   const compilation = spawnSync("javac", [sourceFile], {encoding: "utf8"});
   assert.equal(compilation.status, 0, `${compilation.stdout}\n${compilation.stderr}`);
-  const upstreamAuthority = new TlsCertificateAuthority();
+  const upstreamAuthority = await TlsCertificateAuthority.create();
   const server = createHttpsServer(
-    upstreamAuthority.serverCredentials("10.0.2.2"),
+    await upstreamAuthority.serverCredentials("10.0.2.2"),
     (_request, response) => response.end("JAVA"),
   );
   await new Promise<void>((resolve, reject) => {
@@ -770,9 +770,9 @@ test("the HTTPS gateway provides its interception CA to Java JSSE clients", {ski
 test("the HTTPS gateway uses SNI when an application supplies its own address mapping", async () => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), "pi-network-https-sni-test-"));
   const hostname = "application-resolved.test";
-  const upstreamAuthority = new TlsCertificateAuthority();
+  const upstreamAuthority = await TlsCertificateAuthority.create();
   const server = createHttpsServer(
-    upstreamAuthority.serverCredentials(hostname),
+    await upstreamAuthority.serverCredentials(hostname),
     (_request, response) => response.end("SNI"),
   );
   await new Promise<void>((resolve, reject) => {
@@ -1062,9 +1062,9 @@ test("coarse network inspection relays plaintext HTTP bytes without request medi
 
 test("TLS remains end-to-end when request-aware HTTPS mediation is not configured", async () => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), "pi-network-opaque-tls-test-"));
-  const upstreamAuthority = new TlsCertificateAuthority();
+  const upstreamAuthority = await TlsCertificateAuthority.create();
   const server = createHttpsServer(
-    upstreamAuthority.serverCredentials("10.0.2.2"),
+    await upstreamAuthority.serverCredentials("10.0.2.2"),
     (_request, response) => response.end("OPAQUE"),
   );
   await new Promise<void>((resolve, reject) => {
@@ -1104,10 +1104,10 @@ test("TLS remains end-to-end when request-aware HTTPS mediation is not configure
 test("the HTTPS gateway observes the exact smart-HTTP URL produced by git fetch", async () => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), "pi-network-https-hostname-test-"));
   const hostname = "secure.service.test";
-  const upstreamAuthority = new TlsCertificateAuthority();
+  const upstreamAuthority = await TlsCertificateAuthority.create();
   const upstreamPaths: string[] = [];
   const server = createHttpsServer(
-    upstreamAuthority.serverCredentials(hostname),
+    await upstreamAuthority.serverCredentials(hostname),
     (request, response) => {
       upstreamPaths.push(request.url ?? "");
       response.writeHead(404);
@@ -1197,10 +1197,10 @@ test("the HTTPS gateway preserves noninteractive Git credentials without allowin
     "",
   ].join("\n"), {mode: 0o700});
   const expectedAuthorization = `Basic ${Buffer.from("pilot:secret").toString("base64")}`;
-  const upstreamAuthority = new TlsCertificateAuthority();
+  const upstreamAuthority = await TlsCertificateAuthority.create();
   const authorizationHeaders: Array<string | undefined> = [];
   const server = createHttpsServer(
-    upstreamAuthority.serverCredentials("10.0.2.2"),
+    await upstreamAuthority.serverCredentials("10.0.2.2"),
     (request, response) => {
       authorizationHeaders.push(request.headers.authorization);
       if (request.headers.authorization !== expectedAuthorization) {
@@ -1268,7 +1268,7 @@ test("the HTTPS gateway preserves end-to-end request and response data", async (
   const requestBody = patternedBuffer(2 * 1024 * 1024, 17);
   const responseBody = patternedBuffer(3 * 1024 * 1024, 91);
   writeFileSync(requestPath, requestBody);
-  const upstreamAuthority = new TlsCertificateAuthority();
+  const upstreamAuthority = await TlsCertificateAuthority.create();
   let receivedMethod = "";
   let receivedTarget = "";
   let receivedHeaders: string[] = [];
@@ -1287,7 +1287,7 @@ test("the HTTPS gateway preserves end-to-end request and response data", async (
       response.end(responseBody);
     });
   };
-  const server = createHttpsServer(upstreamAuthority.serverCredentials("10.0.2.2"));
+  const server = createHttpsServer(await upstreamAuthority.serverCredentials("10.0.2.2"));
   server.on("request", handleRequest);
   server.on("checkContinue", (request, response) => {
     receivedContinue = true;
@@ -1409,11 +1409,11 @@ test("the HTTP gateway preserves long request targets and large header sets", as
 
 test("the HTTPS gateway preserves chunked bodies and trailers", async () => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), "pi-network-https-trailers-test-"));
-  const upstreamAuthority = new TlsCertificateAuthority();
+  const upstreamAuthority = await TlsCertificateAuthority.create();
   let requestBody = "";
   let requestTrailers: Record<string, string | undefined> = {};
   const server = createHttpsServer(
-    upstreamAuthority.serverCredentials("10.0.2.2"),
+    await upstreamAuthority.serverCredentials("10.0.2.2"),
     (request, response) => {
       request.setEncoding("utf8");
       request.on("data", (chunk: string) => {

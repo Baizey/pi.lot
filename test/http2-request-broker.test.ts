@@ -562,8 +562,8 @@ test("HTTP/2 CONNECT cannot turn HTTP allow into a tunnel", {timeout: 20_000}, a
 
 for (const tlsMode of ["trusted", "untrusted", "wrong-name"] as const) {
     test(`HTTP/2 TLS upstream ${tlsMode} uses pinned IP and verifies original identity`, {timeout: 30_000}, async (t) => {
-        const ca = new TlsCertificateAuthority();
-        const upstream = createSecureServer(ca.serverCredentials(tlsMode === "wrong-name" ? "other.invalid" : "policy.invalid"));
+        const ca = await TlsCertificateAuthority.create();
+        const upstream = createSecureServer(await ca.serverCredentials(tlsMode === "wrong-name" ? "other.invalid" : "policy.invalid"));
         const f = await fixture(t, {
             authorize: () => true,
             authorizeProtocol: (event) => {

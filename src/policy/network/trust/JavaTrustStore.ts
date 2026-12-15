@@ -1,4 +1,4 @@
-import {createHash} from "node:crypto";
+import {createHash, createHmac} from "node:crypto";
 import forge from "node-forge";
 
 const CERTIFICATE_PATTERN = /-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/g;
@@ -134,9 +134,9 @@ function createMacData(authenticatedSafe: string, password: string): forge.asn1.
         MAC_ITERATIONS,
         20,
     );
-    const mac = forge.hmac.create();
-    mac.start(forge.md.sha1.create(), key);
-    mac.update(authenticatedSafe);
+    const mac = createHmac("sha1", Buffer.from(key.getBytes(), "binary"))
+        .update(authenticatedSafe, "binary")
+        .digest("binary");
     return forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SEQUENCE, true, [
         forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SEQUENCE, true, [
             forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SEQUENCE, true, [
@@ -147,7 +147,7 @@ function createMacData(authenticatedSafe: string, password: string): forge.asn1.
                 forge.asn1.Class.UNIVERSAL,
                 forge.asn1.Type.OCTETSTRING,
                 false,
-                mac.getMac().getBytes(),
+                mac,
             ),
         ]),
         forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.OCTETSTRING, false, saltBytes),

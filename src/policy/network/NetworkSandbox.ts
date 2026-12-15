@@ -77,6 +77,7 @@ const NSENTER_PATH = "/usr/bin/nsenter";
 const SLIRP4NETNS_PATH = "/usr/bin/slirp4netns";
 const SYSCTL_PATH = "/usr/sbin/sysctl";
 const UNSHARE_PATH = "/usr/bin/unshare";
+const MAX_DIAGNOSTIC_CHARS = 8_192;
 
 const GATEWAY_LINK = "pi-gate0";
 const WORKER_LINK = "pi-work0";
@@ -130,17 +131,31 @@ type BubblewrapStatus = {
 };
 
 export async function runNetworkSandboxedCommand(options: NetworkRunOptions): Promise<NetworkRunResult> {
-  const runner = new NetworkSandboxRunner(options);
-  return runner.run();
+  if (options.command.length === 0) throw new Error("network sandbox command is required");
+  if (
+    options.timeoutSeconds !== undefined
+    && (!Number.isFinite(options.timeoutSeconds) || options.timeoutSeconds <= 0)
+  ) {
+    throw new Error("timeout must be a positive finite number of seconds");
+  }
+  if (options.signal?.aborted) throw new Error("aborted");
+  const [cwd, mediatedHostRoot, authority] = await Promise.all([
+    realpath(options.cwd),
+    realpath(options.mediatedHostRoot ?? "/"),
+    options.authorizeHttpRequest ? TlsCertificateAuthority.create() : undefined,
+  ]);
+  if (options.signal?.aborted) throw new Error("aborted");
+  return new NetworkSandboxRunner(options, authority).run(cwd, mediatedHostRoot);
 }
 
 class NetworkSandboxRunner {
   private readonly options: NetworkRunOptions;
   private readonly decisionAbort = new AbortController();
+  private readonly namespaceCommands = new Set<ManagedChildProcess>();
 
   private outerProcess: ManagedChildProcess | undefined;
   private outerExit: Promise<NetworkRunResult> | undefined;
-  private outerStderr = "";
+  private startupStderr: string | undefined = "";
   private workerNamespacePid: number | undefined;
   private queueHelper: ManagedChildProcess | undefined;
   private queueLines: ReturnType<typeof createInterface> | undefined;
@@ -168,7 +183,7 @@ class NetworkSandboxRunner {
   private nsswitchDestination: string | undefined;
   private workerResources: WorkerRuntimeResource[] = [];
 
-  constructor(options: NetworkRunOptions) {
+  constructor(options: NetworkRunOptions, authority: TlsCertificateAuthority | undefined) {
     this.options = options;
     this.dnsLeases = new SyntheticDnsLeaseTable({
       refresh: (hostname, family, signal) => {
@@ -180,12 +195,13 @@ class NetworkSandboxRunner {
       leases: this.dnsLeases,
       decide: options.decide,
       updateUdp: (flow, binding, replace) => this.runWorkerNft(syntheticUdpMapUpdate(flow, binding, replace)),
-      clearUdp: () => this.runWorkerNft("flush map inet pi_network synthetic_udp4\nflush map inet pi_network synthetic_udp6\n"),
+      clearUdp: () => this.runWorkerNft(
+        "flush map inet pi_network synthetic_udp4\nflush map inet pi_network synthetic_udp6\n",
+        "cleanup",
+      ),
       approveTcp: (event) => this.tcpBroker.approve(this.tcpGatewayApproval(event)),
     });
-    this.tlsCertificateAuthority = options.authorizeHttpRequest
-      ? new TlsCertificateAuthority()
-      : undefined;
+    this.tlsCertificateAuthority = authority;
     this.tcpBroker = new TcpGatewayBroker({
       authorizeHttpRequest: options.authorizeHttpRequest,
       authorizeProtocol: options.authorizeProtocol,
@@ -196,16 +212,10 @@ class NetworkSandboxRunner {
     });
   }
 
-  async run(): Promise<NetworkRunResult> {
-    this.validateOptions();
-    if (this.options.signal?.aborted) throw new Error("aborted");
-
-    const [cwd, mediatedHostRoot] = await Promise.all([
-      realpath(this.options.cwd),
-      realpath(this.options.mediatedHostRoot ?? "/"),
-    ]);
+  async run(cwd: string, mediatedHostRoot: string): Promise<NetworkRunResult> {
     try {
       await this.prepareRuntimeFiles();
+      if (this.options.signal?.aborted) throw new Error("aborted");
       if (this.fatalError) throw this.fatalError;
       this.startOuterProcess(cwd, mediatedHostRoot);
       this.installCancellation();
@@ -237,16 +247,6 @@ class NetworkSandboxRunner {
       throw error;
     } finally {
       await this.cleanup();
-    }
-  }
-
-  private validateOptions(): void {
-    if (this.options.command.length === 0) throw new Error("network sandbox command is required");
-    if (
-      this.options.timeoutSeconds !== undefined
-      && (!Number.isFinite(this.options.timeoutSeconds) || this.options.timeoutSeconds <= 0)
-    ) {
-      throw new Error("timeout must be a positive finite number of seconds");
     }
   }
 
@@ -365,7 +365,7 @@ class NetworkSandboxRunner {
     this.outerProcess = child;
     child.stdout?.on("data", (data: Buffer) => this.options.onStdout?.(data));
     child.stderr?.on("data", (data: Buffer) => {
-      this.outerStderr += data.toString();
+      if (this.startupStderr !== undefined) this.startupStderr = diagnosticTail(this.startupStderr, data);
       this.options.onStderr?.(data);
     });
     this.outerExit = child.wait();
@@ -404,7 +404,7 @@ class NetworkSandboxRunner {
     return Promise.race([
       step,
       this.outerExit.then((result) => {
-        const detail = this.outerStderr.trim();
+        const detail = this.startupStderr?.trim();
         throw new Error(
           `network sandbox exited during ${description}: ${formatExit(result)}${detail ? `: ${detail}` : ""}`,
         );
@@ -412,22 +412,31 @@ class NetworkSandboxRunner {
     ]);
   }
 
+  private async runIpBatch(
+    namespacePid: number,
+    description: string,
+    commands: readonly string[],
+    family?: "-4" | "-6",
+  ): Promise<void> {
+    // ip selects the family for the whole batch. Without -force it stops on
+    // the first failed line and the worker stays blocked on its startup fd.
+    await this.runNamespaceCommand(
+      namespacePid,
+      IP_PATH,
+      family ? [family, "-batch", "-"] : ["-batch", "-"],
+      description,
+      `${commands.join("\n")}\n`,
+    );
+  }
+
   private async configureNamespaceTopology(): Promise<void> {
     const gatewayPid = this.gatewayPid();
     const workerPid = this.workerPid();
-    await this.runNamespaceCommand(
-      gatewayPid,
-      IP_PATH,
-      ["link", "add", GATEWAY_LINK, "type", "veth", "peer", "name", WORKER_LINK, "netns", String(workerPid)],
-      "create workload gateway link",
-    );
-    await this.runNamespaceCommand(gatewayPid, IP_PATH, ["link", "set", "lo", "up"], "enable gateway loopback");
-    await this.runNamespaceCommand(
-      gatewayPid,
-      IP_PATH,
-      ["address", "add", GATEWAY_IPV4_CIDR, "dev", GATEWAY_LINK],
-      "configure gateway IPv4 address",
-    );
+    await this.runIpBatch(gatewayPid, "configure gateway links and IPv4 address", [
+      `link add ${GATEWAY_LINK} type veth peer name ${WORKER_LINK} netns ${workerPid}`,
+      "link set lo up",
+      `address add ${GATEWAY_IPV4_CIDR} dev ${GATEWAY_LINK}`,
+    ]);
     await this.runNamespaceCommand(
       gatewayPid,
       IP_PATH,
@@ -441,26 +450,20 @@ class NetworkSandboxRunner {
       "enable gateway link",
     );
 
-    await this.runNamespaceCommand(workerPid, IP_PATH, ["link", "set", "lo", "up"], "enable worker loopback");
-    await this.runNamespaceCommand(
-      workerPid,
-      IP_PATH,
-      ["address", "add", WORKER_IPV4_CIDR, "dev", WORKER_LINK],
-      "configure worker IPv4 address",
-    );
+    await this.runIpBatch(workerPid, "configure worker loopback and IPv4 address", [
+      "link set lo up",
+      `address add ${WORKER_IPV4_CIDR} dev ${WORKER_LINK}`,
+    ]);
     await this.runNamespaceCommand(
       workerPid,
       IP_PATH,
       ["-6", "address", "add", WORKER_IPV6_CIDR, "dev", WORKER_LINK, "nodad"],
       "configure worker IPv6 address",
     );
-    await this.runNamespaceCommand(workerPid, IP_PATH, ["link", "set", WORKER_LINK, "up"], "enable worker link");
-    await this.runNamespaceCommand(
-      workerPid,
-      IP_PATH,
-      ["route", "add", "default", "via", GATEWAY_IPV4, "dev", WORKER_LINK],
-      "configure worker IPv4 route",
-    );
+    await this.runIpBatch(workerPid, "enable worker link and configure IPv4 route", [
+      `link set ${WORKER_LINK} up`,
+      `route add default via ${GATEWAY_IPV4} dev ${WORKER_LINK}`,
+    ]);
     await this.runNamespaceCommand(
       workerPid,
       IP_PATH,
@@ -490,30 +493,15 @@ class NetworkSandboxRunner {
       ],
       "enable gateway forwarding",
     );
-    await this.runNamespaceCommand(
-      this.gatewayPid(),
-      IP_PATH,
-      ["rule", "add", "priority", "100", "fwmark", TCP_GATEWAY_MARK, "table", POLICY_ROUTE_TABLE],
-      "configure gateway IPv4 policy rule",
-    );
-    await this.runNamespaceCommand(
-      this.gatewayPid(),
-      IP_PATH,
-      ["route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", POLICY_ROUTE_TABLE],
-      "configure gateway IPv4 local route",
-    );
-    await this.runNamespaceCommand(
-      this.gatewayPid(),
-      IP_PATH,
-      ["-6", "rule", "add", "priority", "100", "fwmark", TCP_GATEWAY_MARK, "table", POLICY_ROUTE_TABLE],
-      "configure gateway IPv6 policy rule",
-    );
-    await this.runNamespaceCommand(
-      this.gatewayPid(),
-      IP_PATH,
-      ["-6", "route", "add", "local", "::/0", "dev", "lo", "table", POLICY_ROUTE_TABLE],
-      "configure gateway IPv6 local route",
-    );
+    const policyRule = `rule add priority 100 fwmark ${TCP_GATEWAY_MARK} table ${POLICY_ROUTE_TABLE}`;
+    await this.runIpBatch(this.gatewayPid(), "configure gateway IPv4 policy routing", [
+      policyRule,
+      `route add local 0.0.0.0/0 dev lo table ${POLICY_ROUTE_TABLE}`,
+    ], "-4");
+    await this.runIpBatch(this.gatewayPid(), "configure gateway IPv6 policy routing", [
+      policyRule,
+      `route add local ::/0 dev lo table ${POLICY_ROUTE_TABLE}`,
+    ], "-6");
     await this.runGatewayNft(gatewayRuleset(tcpIngressPort));
   }
 
@@ -545,7 +533,7 @@ class NetworkSandboxRunner {
 
     let stderr = "";
     child.stderr?.on("data", (data: Buffer) => {
-      stderr += data.toString();
+      stderr = diagnosticTail(stderr, data);
     });
     void child.waitForExit().then(({exitCode, signal}) => {
       if (this.stopping || this.aborted || this.timedOut || child.failure) return;
@@ -595,7 +583,7 @@ class NetworkSandboxRunner {
 
     let stderr = "";
     child.stderr?.on("data", (data: Buffer) => {
-      stderr += data.toString();
+      stderr = diagnosticTail(stderr, data);
     });
     void child.waitForExit().then(({exitCode, signal}) => {
       if (this.stopping || this.aborted || this.timedOut || child.failure) return;
@@ -647,7 +635,7 @@ class NetworkSandboxRunner {
 
     let stderr = "";
     child.stderr?.on("data", (data: Buffer) => {
-      stderr += data.toString();
+      stderr = diagnosticTail(stderr, data);
     });
     void child.waitForExit().then(({exitCode, signal}) => {
       if (!this.stopping && !this.aborted && !this.timedOut && !child.failure) {
@@ -680,6 +668,9 @@ class NetworkSandboxRunner {
   private async unblockWorker(): Promise<void> {
     const worker = this.outerProcess;
     if (!worker?.writable(4)) throw new Error("bubblewrap block pipe was not created");
+    // From here stderr belongs to the command. Forward it without copying
+    // potentially unbounded output into sandbox diagnostics.
+    this.startupStderr = undefined;
     await worker.write(4, Buffer.from([1]));
     worker.end(4);
   }
@@ -789,13 +780,14 @@ class NetworkSandboxRunner {
     return this.dnsProxy.port;
   }
 
-  private async runWorkerNft(input: string): Promise<void> {
+  private async runWorkerNft(input: string, phase: "active" | "cleanup" = "active"): Promise<void> {
     await this.runNamespaceCommand(
       this.workerPid(),
       NFT_PATH,
       ["-f", "-"],
       "worker nftables configuration",
       input,
+      phase,
     );
   }
 
@@ -815,7 +807,9 @@ class NetworkSandboxRunner {
     arguments_: string[],
     description: string,
     input?: string,
+    phase: "active" | "cleanup" = "active",
   ): Promise<string> {
+    if (phase === "active") this.decisionAbort.signal.throwIfAborted();
     const child = ManagedChildProcess.spawn({
       name: description,
       command: NSENTER_PATH,
@@ -827,6 +821,10 @@ class NetworkSandboxRunner {
       spawnOptions: {stdio: ["pipe", "pipe", "pipe"]},
       onFailure: (error) => this.fail(error),
     });
+    // The outer process can exit while a setup batch is still running.
+    // Retain ownership until the helper's stdio and process have closed.
+    this.namespaceCommands.add(child);
+    void child.waitForExit().then(() => this.namespaceCommands.delete(child));
 
     let stdout = "";
     let stderr = "";
@@ -834,15 +832,27 @@ class NetworkSandboxRunner {
       stdout += data.toString();
     });
     child.stderr?.on("data", (data: Buffer) => {
-      stderr += data.toString();
+      stderr = diagnosticTail(stderr, data);
     });
-    child.end(0, input);
+    // Both ip and nft accept an empty stdin as an empty batch. Require
+    // successful delivery of the configuration as well as a clean exit.
+    if (input !== undefined) {
+      try {
+        await child.write(0, input);
+      } catch (error) {
+        child.terminate();
+        await child.waitForExit();
+        throw error;
+      }
+    }
+    child.end(0);
 
     const result = await child.wait();
+    if (phase === "active") this.decisionAbort.signal.throwIfAborted();
     if (result.exitCode !== 0 || result.signal) {
       await new Promise((resolve) => setTimeout(resolve, 20));
       const detail = stderr.trim() || stdout.trim();
-      const outerDetail = this.outerStderr.trim();
+      const outerDetail = this.startupStderr?.trim();
       const namespaces = await this.namespaceDiagnostics(namespacePid);
       throw new Error(
         `${description} failed: ${formatExit(result)}`
@@ -881,6 +891,7 @@ class NetworkSandboxRunner {
   }
 
   private terminate(): void {
+    for (const command of this.namespaceCommands) command.terminate();
     this.outerProcess?.terminate();
     this.queueHelper?.terminate();
     this.tcpIngress?.terminate();
@@ -898,6 +909,8 @@ class NetworkSandboxRunner {
     this.queueLines = undefined;
     this.tcpIngressLines?.close();
     this.tcpIngressLines = undefined;
+    // Admission shutdown awaits in-flight updates before flushing its UDP maps.
+    for (const command of this.namespaceCommands) command.terminate();
     await Promise.allSettled([
       this.flowAdmission.close(),
       this.dnsLeases.close(),
@@ -907,6 +920,7 @@ class NetworkSandboxRunner {
     const workerResources = this.workerResources;
     this.workerResources = [];
     await Promise.allSettled([
+      ...[...this.namespaceCommands].map(settleChild),
       settleChild(this.queueHelper),
       settleChild(this.tcpIngress),
       settleChild(this.slirp),
@@ -1010,6 +1024,10 @@ function parseTcpIngressReady(line: string): number {
     throw new Error("TCP gateway ingress sent an invalid readiness port");
   }
   return port;
+}
+
+function diagnosticTail(previous: string, chunk: Buffer): string {
+  return (previous + chunk.subarray(-MAX_DIAGNOSTIC_CHARS).toString()).slice(-MAX_DIAGNOSTIC_CHARS);
 }
 
 function hostAddressForGateway(address: string): string {

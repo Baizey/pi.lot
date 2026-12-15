@@ -3,19 +3,22 @@ import {createHash} from "node:crypto";
 import {once} from "node:events";
 import {createConnection, createServer, type Server, type Socket} from "node:net";
 import {connect as connectTls, createServer as createTlsServer, type TLSSocket} from "node:tls";
-import test, {type TestContext} from "node:test";
+import test, {before, type TestContext} from "node:test";
 import {NetworkApplicationProtocol, type NetworkProtocolEvent} from "../src/policy/network/NetworkProtocol.js";
 import {NetworkAddressFamily} from "../src/policy/network/network-queue-protocol.js";
 import {TcpGatewayBroker, type TcpGatewayBrokerOptions} from "../src/policy/network/TcpGatewayBroker.js";
-import {TlsCertificateAuthority} from "../src/policy/network/TlsCertificateAuthority.js";
+import {TlsCertificateAuthority, type TlsServerCredentials} from "../src/policy/network/TlsCertificateAuthority.js";
 
 const SSH_CLIENT = "SSH-2.0-fixture-client\r\n";
 const SSH_SERVER = "Authorized access only\r\nSSH-2.0-fixture-server\r\n";
 const SMTP_SERVER = "220-fixture ESMTP\r\n220 mail service ready\r\n";
-let upstreamAuthority: TlsCertificateAuthority | undefined;
-let interceptionAuthority: TlsCertificateAuthority | undefined;
-const upstreamCa = () => upstreamAuthority ??= new TlsCertificateAuthority();
-const interceptionCa = () => interceptionAuthority ??= new TlsCertificateAuthority();
+let upstreamCa: TlsCertificateAuthority;
+let interceptionCa: TlsCertificateAuthority;
+
+before(async () => {
+    upstreamCa = await TlsCertificateAuthority.create();
+    interceptionCa = await TlsCertificateAuthority.create();
+});
 
 for (const application of [NetworkApplicationProtocol.SSH, NetworkApplicationProtocol.SMTP]) {
     test(`${application} denial blocks client-first bytes before even opening upstream`, {timeout: 8_000}, async (t) => {
@@ -161,6 +164,29 @@ test("broker shutdown cancels pending approval and late completion has no effect
     assert.equal(fixture.connections, 0);
 });
 
+test("broker shutdown during TLS key generation prevents a late handshake", {timeout: 8_000}, async (t) => {
+    const requested = deferred<void>();
+    const release = deferred<void>();
+    const context = await interceptionCa.secureContext("service.test");
+    t.mock.method(interceptionCa, "secureContext", async () => {
+        requested.resolve();
+        await release.promise;
+        return context;
+    });
+    const fixture = await GatewayFixture.create(t, {
+        certificateAuthority: interceptionCa,
+        authorizeHttpRequest: () => true,
+        authorizeProtocol: () => true,
+    });
+    const closed = assert.rejects(fixture.connectSecure(["http/1.1"]), /disconnect|reset|closed/i);
+    await requested.promise;
+    await fixture.gateway.close();
+    release.resolve();
+    await closed;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(fixture.connections, 0);
+});
+
 test("an ambiguous 220 greeting does not become a protocol permission", {timeout: 8_000}, async (t) => {
     let reviews = 0;
     const fixture = await GatewayFixture.create(t, {
@@ -190,8 +216,8 @@ test("implicit TLS SMTP uses a verified pinned upstream before approving and rel
     const requested = deferred<NetworkProtocolEvent>();
     const fixture = await GatewayFixture.create(t, {
         authorizeHttpRequest: () => true,
-        certificateAuthority: interceptionCa(),
-        additionalUpstreamCa: upstreamCa().certificatePem,
+        certificateAuthority: interceptionCa,
+        additionalUpstreamCa: upstreamCa.certificatePem,
         authorizeProtocol: (event) => { requested.resolve(event); return decision.promise; },
     }, SMTP_SERVER, "service.test");
     const client = await fixture.connectSecure();
@@ -211,8 +237,8 @@ for (const trusted of [true, false]) {
         let reviews = 0;
         const fixture = await GatewayFixture.create(t, {
             authorizeHttpRequest: () => true,
-            certificateAuthority: interceptionCa(),
-            additionalUpstreamCa: trusted ? upstreamCa().certificatePem : undefined,
+            certificateAuthority: interceptionCa,
+            additionalUpstreamCa: trusted ? upstreamCa.certificatePem : undefined,
             authorizeProtocol: () => { reviews++; return true; },
         }, SMTP_SERVER, trusted ? "other.test" : "service.test");
         const client = await fixture.connectSecure();
@@ -228,8 +254,8 @@ test("TLS negotiated HTTP1 cannot switch to an SMTP channel", {timeout: 12_000},
     let reviews = 0;
     const fixture = await GatewayFixture.create(t, {
         authorizeHttpRequest: () => true,
-        certificateAuthority: interceptionCa(),
-        additionalUpstreamCa: upstreamCa().certificatePem,
+        certificateAuthority: interceptionCa,
+        additionalUpstreamCa: upstreamCa.certificatePem,
         authorizeProtocol: () => { reviews++; return true; },
     }, SMTP_SERVER, "service.test");
     const client = await fixture.connectSecure(["http/1.1"]);
@@ -335,8 +361,8 @@ test("literal-IP implicit TLS retains the accepted SNI without changing the prot
     let servername: string | false | null | undefined;
     const fixture = await GatewayFixture.create(t, {
         authorizeHttpRequest: () => true,
-        certificateAuthority: interceptionCa(),
-        additionalUpstreamCa: upstreamCa().certificatePem,
+        certificateAuthority: interceptionCa,
+        additionalUpstreamCa: upstreamCa.certificatePem,
         authorizeProtocol: (event) => {
             assert.equal(event.protocol, NetworkApplicationProtocol.SMTP);
             assert.equal(event.uri, "198.18.0.1:2222");
@@ -353,8 +379,8 @@ test("a delayed TLS ClientHello is handed back to TLS inspection, not raw forwar
     let reviews = 0;
     const fixture = await GatewayFixture.create(t, {
         authorizeHttpRequest: () => true,
-        certificateAuthority: interceptionCa(),
-        additionalUpstreamCa: upstreamCa().certificatePem,
+        certificateAuthority: interceptionCa,
+        additionalUpstreamCa: upstreamCa.certificatePem,
         authorizeProtocol: (event) => { reviews++; return event.protocol === NetworkApplicationProtocol.SMTP; },
     }, SMTP_SERVER, "service.test");
     const client = await fixture.connectSecure(undefined, true);
@@ -406,7 +432,7 @@ class GatewayFixture {
     private sourcePort = 40_000;
     connections = 0;
 
-    private constructor(options: TcpGatewayBrokerOptions, greeting: string | undefined, tlsIdentity: string | undefined,
+    private constructor(options: TcpGatewayBrokerOptions, greeting: string | undefined, credentials: TlsServerCredentials | undefined,
         settings: GatewaySettings) {
         this.flowHostname = settings.hostname === null ? undefined : settings.hostname ?? "service.test";
         this.gateway = new TcpGatewayBroker({...options, onError: (error) => this.errors.push(error)});
@@ -421,8 +447,8 @@ class GatewayFixture {
                 } else socket.write(greeting);
             }
         };
-        this.upstream = tlsIdentity
-            ? createTlsServer({...upstreamCa().serverCredentials(tlsIdentity), allowHalfOpen: true}, accept)
+        this.upstream = credentials
+            ? createTlsServer({...credentials, allowHalfOpen: true}, accept)
             : createServer({allowHalfOpen: true}, accept);
         this.upstream.on("tlsClientError", () => {});
         this.upstream.on("connection", (socket: Socket) => {
@@ -435,7 +461,8 @@ class GatewayFixture {
 
     static async create(t: TestContext, options: TcpGatewayBrokerOptions, greeting?: string, tlsIdentity?: string,
         settings: GatewaySettings = {}): Promise<GatewayFixture> {
-        const fixture = new GatewayFixture(options, greeting, tlsIdentity, settings);
+        const credentials = tlsIdentity ? await upstreamCa.serverCredentials(tlsIdentity) : undefined;
+        const fixture = new GatewayFixture(options, greeting, credentials, settings);
         t.after(async () => {
             for (const socket of fixture.clients) socket.destroy();
             for (const socket of fixture.upstreamSockets) socket.destroy();
@@ -466,7 +493,7 @@ class GatewayFixture {
         const socket: TLSSocket = connectTls({
             socket: transport,
             servername: "service.test",
-            ca: interceptionCa().certificatePem,
+            ca: interceptionCa.certificatePem,
             ALPNProtocols: alpn,
         });
         this.clients.add(socket);

@@ -132,6 +132,85 @@ fn pipe() -> (Fd, Fd) {
 }
 
 #[test]
+fn path_getattr_reports_the_leaf_and_hides_resolved_private_paths() {
+    let mut fixture = PolicyOpenFixture::new(Decision::Allow, None, Decision::Allow);
+    fixture.state.hidden_path = fixture.state.snapshot_path.clone();
+    let mut getattr = |path: &CStr| {
+        let mut attributes: libc::stat = unsafe { std::mem::zeroed() };
+        let mut call = Call {
+            path: path.as_ptr(),
+            buffer: std::ptr::addr_of_mut!(attributes).cast(),
+            ..Call::default()
+        };
+        let result = unsafe { pilot_fuse_call(&mut fixture.state, Operation::Getattr, &mut call) };
+        (result, attributes)
+    };
+
+    let (result, file) = getattr(&fixture.file);
+    assert_eq!(result, 0);
+    assert_eq!(file.st_size, 8);
+    assert_eq!(getattr(&fixture.created).0, -libc::ENOENT);
+    std::os::unix::fs::symlink(".", std::ffi::OsStr::from_bytes(fixture.created.to_bytes()))
+        .unwrap();
+    let (result, link) = getattr(&fixture.created);
+    assert_eq!(result, 0);
+    assert_eq!(link.st_mode & libc::S_IFMT, libc::S_IFLNK);
+    let private = cstring(&[fixture.created.to_bytes(), b"/snapshot"].concat());
+    assert_eq!(getattr(&private).0, -libc::ENOENT);
+}
+
+#[test]
+fn readdir_filters_only_the_hidden_child_across_different_name_lengths() {
+    unsafe extern "C" fn collect(
+        buffer: *mut c_void,
+        name: *const c_char,
+        _: *const libc::stat,
+        _: libc::off_t,
+        _: bindings::fuse_fill_dir_flags,
+    ) -> i32 {
+        (*buffer.cast::<Vec<Vec<u8>>>()).push(CStr::from_ptr(name).to_bytes().to_vec());
+        0
+    }
+
+    let mut fixture = PolicyOpenFixture::new(Decision::Allow, None, Decision::Allow);
+    fixture.state.hidden_path = fixture.file.clone();
+    let directory = std::path::Path::new(std::ffi::OsStr::from_bytes(fixture.directory.to_bytes()));
+    for name in [b"file-visible".as_slice(), b"\xff"] {
+        std::fs::write(directory.join(std::ffi::OsStr::from_bytes(name)), b"").unwrap();
+    }
+    let mut names = Vec::<Vec<u8>>::new();
+    let mut call = Call {
+        path: fixture.directory.as_ptr(),
+        buffer: std::ptr::addr_of_mut!(names).cast(),
+        filler: Some(collect),
+        ..Call::default()
+    };
+    unsafe {
+        assert_eq!(
+            pilot_fuse_call(&mut fixture.state, Operation::Opendir, &mut call),
+            0
+        );
+        let result = pilot_fuse_call(&mut fixture.state, Operation::Readdir, &mut call);
+        assert_eq!(
+            pilot_fuse_call(&mut fixture.state, Operation::Releasedir, &mut call),
+            0
+        );
+        assert_eq!(result, 0);
+    }
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            b".".as_slice(),
+            b"..",
+            b"file-visible",
+            b"snapshot",
+            b"\xff"
+        ]
+    );
+}
+
+#[test]
 fn ordinary_open_create_and_write_do_not_consult_mmap_policy() {
     use Decision::{Allow, Deny};
     for mmap in [Allow, Deny] {

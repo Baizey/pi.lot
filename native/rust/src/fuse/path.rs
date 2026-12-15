@@ -93,7 +93,9 @@ impl State {
         }
         Ok(cstring(&resolved))
     }
-    pub fn node(&self, path: &CStr) -> Result<CString, i32> {
+    // Validate the parent without following the final component. Getattr
+    // performs its own lstat directly into the caller's output buffer.
+    pub(super) fn node_path(&self, path: &CStr) -> Result<CString, i32> {
         self.visible(path)?;
         let resolved = if path.to_bytes() == b"/" {
             cstring(b"/")
@@ -101,6 +103,10 @@ impl State {
             self.parent_resolved(path)?
         };
         self.not_hidden(&resolved)?;
+        Ok(resolved)
+    }
+    pub fn node(&self, path: &CStr) -> Result<CString, i32> {
+        let resolved = self.node_path(path)?;
         let mut st = unsafe { std::mem::zeroed() };
         cvt(unsafe { libc::lstat(resolved.as_ptr(), &mut st) })?;
         Ok(resolved)

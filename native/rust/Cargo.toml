@@ -19,5 +19,7 @@ clang-sys = { version = "=1.9.1", features = ["runtime"] }
 
 [profile.release]
 opt-level = 2
-debug = true
+# Every launch verifies the complete helper against its build receipt.
+# Leave debug info in development builds, outside the release hash path.
+strip = "debuginfo"
 # Callbacks catch unwinding before it reaches C. Do not use panic=abort here.

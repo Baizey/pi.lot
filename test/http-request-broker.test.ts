@@ -370,8 +370,8 @@ for (const direction of ["download", "upload"] as const) {
 }
 
 test("HTTPS WebSocket verifies original hostname while dialing pinned address", {timeout: 10_000}, async (t) => {
-    const ca = new TlsCertificateAuthority();
-    const upstream = createHttpsServer(ca.serverCredentials("policy.invalid"));
+    const ca = await TlsCertificateAuthority.create();
+    const upstream = createHttpsServer(await ca.serverCredentials("policy.invalid"));
     const f = await fixture(t, {authorizeProtocol: () => true, additionalUpstreamCa: ca.certificatePem}, upstream, "https");
     webSocketUpstream(upstream);
     const result = await rawCall(f.port, `${UPGRADE}\r\n`, (data) => data.includes("server-head"));
@@ -379,8 +379,8 @@ test("HTTPS WebSocket verifies original hostname while dialing pinned address", 
 });
 
 test("HTTPS WebSocket rejects untrusted upstream TLS", {timeout: 10_000}, async (t) => {
-    const ca = new TlsCertificateAuthority();
-    const upstream = createHttpsServer(ca.serverCredentials("policy.invalid"));
+    const ca = await TlsCertificateAuthority.create();
+    const upstream = createHttpsServer(await ca.serverCredentials("policy.invalid"));
     const f = await fixture(t, {authorizeProtocol: () => true}, upstream, "https");
     let upgrades = 0;
     upstream.on("upgrade", () => upgrades++);

@@ -48,7 +48,7 @@ test("a resumed session's correction reaches a cited answer without exposing its
     const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
     const memory = new MemoryRuntime(path.join(root, "wiki"));
     const run = {settings: memory.settings(), model: `${model.provider}/${model.id}`};
-    await memory.dream(ctx, run);
+    assert.doesNotMatch(await memory.dream(ctx, run), /excluded|child-canary/);
     assert.equal(requests.length, 1);
     const entryId = main.appendMessage({role: "user", timestamp: 3, content: `Correction: ${fact}`});
     await memory.dream(ctx, run);

@@ -3,6 +3,8 @@ import {createHash} from "node:crypto";
 import {
     appendFileSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync,
 } from "node:fs";
+import fsPromises from "node:fs/promises";
+import {syncBuiltinESMExports} from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test, {type TestContext} from "node:test";
@@ -29,6 +31,10 @@ function fixture(t: TestContext) {
     const read = (saved: HistorySession, signal = new AbortController().signal) => readHistorySession(store, saved, signal);
     const session = (id: string, dir = custom) => SessionManager.create(root, dir, {id});
     return {root, custom, store, discover, read, session};
+}
+
+function cachedIds(store: MemoryStore) {
+    return store.db.prepare("SELECT sessionId FROM memory_history_cache ORDER BY sessionId").pluck().all();
 }
 
 function user(manager: SessionManager, content: string) {
@@ -59,7 +65,7 @@ test("inventories default projects and known directories oldest first without re
     const dirs = [custom, first.getSessionDir(), path.join(custom, "."), children, path.join(root, "missing")];
     const result = await discover(dirs);
     assert.deepEqual(result.sessions.map(s => s.sessionId), ["zzz", "aaa", "first", "second"]);
-    assert.equal(result.excluded, 0, "an unvisited directory is not a counted child");
+    assert.equal("excluded" in result, false);
     assert.equal(result.skipped, 0);
     assert.doesNotMatch(JSON.stringify(result), /unique private content/);
     assert.doesNotMatch(JSON.stringify(store.db.prepare("SELECT * FROM memory_history_cache").all()), /unique private content/);
@@ -86,25 +92,57 @@ test("ignores symlinked transcripts and de-duplicates physical aliases", async t
     assert.deepEqual(result.sessions.map(s => s.sessionId), ["main"]);
 });
 
-test("deduplicates byte-identical copies but defers conflicting histories under one identity", async t => {
-    const {custom, discover, session} = fixture(t);
+test("same-named copies across directories share one cache row until their histories diverge", async t => {
+    const {root, custom, store, discover, session} = fixture(t);
     const main = session("main");
     user(main, "only once");
-    const copy = path.join(custom, "copy.jsonl");
+    const other = path.join(root, "other");
+    mkdirSync(other);
+    const copy = path.join(other, path.basename(main.getSessionFile()!));
     copyFileSync(main.getSessionFile()!, copy);
-    assert.deepEqual((await discover()).sessions.map(s => s.sessionId), ["main"]);
+    assert.deepEqual((await discover([custom, other])).sessions.map(s => s.sessionId), ["main"]);
+    assert.deepEqual(cachedIds(store), ["main"]);
     appendFileSync(copy, jsonl(message("extra", null, "user", "divergent")));
-    const ambiguous = await discover();
+    const ambiguous = await discover([custom, other]);
     assert.equal(ambiguous.skipped, 1);
     assert.equal(ambiguous.sessions.length, 0);
+    assert.deepEqual(cachedIds(store), []);
+    writeFileSync(copy, jsonl({type: "session", id: "distinct"}, message("u", null, "user", "different header")));
+    assert.deepEqual((await discover([custom, other])).sessions.map(s => s.sessionId).sort(), ["distinct", "main"]);
+    assert.deepEqual(cachedIds(store), ["distinct", "main"]);
 });
 
-test("verified flat child IDs and bound reviewers exit early; late markers, conflicts and forks stay distinct", async t => {
-    const {root, custom, discover, session} = fixture(t);
+test("native child filenames are discarded before stat or open, even with invalid headers", async t => {
+    const {store, discover, session} = fixture(t);
+    const children = ["subagent-legacy", "policy-approver-legacy"].map(id => {
+        const file = session(id).getSessionFile()!;
+        writeFileSync(file, "not a session");
+        return path.basename(file);
+    });
+    const calls = [
+        t.mock.method(fsPromises, "lstat"), t.mock.method(fsPromises, "stat"), t.mock.method(fsPromises, "open"),
+    ];
+    syncBuiltinESMExports();
+    t.after(() => {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+    });
+    const result = await discover();
+    for (const method of calls) {
+        for (const call of method.mock.calls) {
+            const name = path.basename(String(call.arguments[0]));
+            assert.ok(!children.includes(name), `unexpected filesystem access to ${name}`);
+        }
+    }
+    assert.equal(result.skipped, 0);
+    assert.deepEqual(result.sessions, []);
+    assert.deepEqual(cachedIds(store), []);
+});
+
+test("ordinary filenames still require header and marker checks; conflicts and forks stay distinct", async t => {
+    const {root, custom, store, discover, session} = fixture(t);
     for (const id of ["subagent-legacy", "policy-approver-legacy"]) {
-        const child = session(id);
-        user(child, "hidden");
-        appendFileSync(child.getSessionFile()!, Buffer.from([0xff])); // a full transcript scan would reject it
+        writeFileSync(path.join(custom, `renamed-${id}.jsonl`), jsonl({type: "session", id}) + "invalid tail");
     }
     const unbound = session("old-id");
     user(unbound, "hidden");
@@ -129,9 +167,54 @@ test("verified flat child IDs and bound reviewers exit early; late markers, conf
         message("u", null, "user", "not a child")));
     const result = await discover();
     assert.equal(result.skipped, 1);
-    assert.equal(result.excluded, 6);
     assert.deepEqual(result.sessions.map(s => s.sessionId).sort(), ["fork", "ordinary"]);
     assert.deepEqual(await discover(), result);
+    assert.deepEqual(cachedIds(store), ["fork", "ordinary"]);
+    assert.ok(!JSON.stringify(store.db.prepare("SELECT * FROM memory_history_cache").all()).includes(path.basename(root)));
+});
+
+test("a later child marker evicts a previously unmarked session without checkpointing it", async t => {
+    const {store, discover, session, read} = fixture(t);
+    const manager = session("initially-unmarked");
+    user(manager, "must not be learned");
+    const [first] = (await discover()).sessions;
+    const [entry] = await read(first);
+    assert.deepEqual(cachedIds(store), [manager.getSessionId()]);
+    recordChildSessionIdentity(manager, {parentAgentIdentifier: "parent"});
+    assert.deepEqual((await discover()).sessions, []);
+    assert.deepEqual(cachedIds(store), []);
+    assert.equal(store.processed(entry.source), false);
+    await assert.rejects(read(first), HistoryUnavailable);
+});
+
+test("discovery rebuilds the legacy path cache without losing wiki pages or checkpoints", async t => {
+    const {root, store, discover, read, session} = fixture(t);
+    const main = session("resumed");
+    user(main, "learned");
+    const [saved] = (await discover()).sessions;
+    const [entry] = await read(saved);
+    store.publish(0, [{kind: "put", title: "Decision", content: "Keep this"}], [entry.source]);
+    const wiki = store.snapshot();
+    store.db.exec(`DROP TABLE memory_history_cache;
+        CREATE TABLE memory_history_cache(file TEXT PRIMARY KEY,stamp TEXT NOT NULL,remaining TEXT NOT NULL) WITHOUT ROWID`);
+    store.db.prepare("INSERT INTO memory_history_cache VALUES (?,?,?)").run(saved.file, saved.stamp, "null");
+    const reopened = new MemoryStore(path.join(root, "wiki"));
+    try {
+        assert.equal(reopened.db.prepare("SELECT file FROM memory_history_cache").pluck().get(), saved.file);
+    } finally {
+        reopened.close();
+    }
+    assert.equal((await discover()).unchanged, 1);
+    const columns = store.db.prepare("PRAGMA table_info(memory_history_cache)").all() as {name: string; pk: number}[];
+    assert.deepEqual(columns.filter(c => c.pk).map(c => c.name), ["sessionId"]);
+    assert.ok(!columns.some(c => c.name === "file"));
+    assert.deepEqual(cachedIds(store), ["resumed"]);
+    assert.deepEqual(store.snapshot(), wiki);
+    assert.ok(store.processed(entry.source));
+    user(main, "new");
+    const [resumed] = (await discover()).sessions;
+    assert.deepEqual((await read(resumed)).map(e => e.processed), [true, false]);
+    assert.deepEqual(cachedIds(store), ["resumed"]);
 });
 
 test("native forks reuse verified parent checkpoints, never just a matching entry ID", async t => {
@@ -141,6 +224,7 @@ test("native forks reuse verified parent checkpoints, never just a matching entr
     const fork = SessionManager.forkFrom(main.getSessionFile()!, root, custom, {id: "fork"});
     user(fork, "New decision");
     const {sessions} = await discover();
+    assert.deepEqual((await discover()).sessions, sessions);
     const parent = sessions.find(s => s.sessionId === "original")!;
     const child = sessions.find(s => s.sessionId === "fork")!;
     assert.deepEqual((await read(child)).map(e => e.processed), [false, false]);
@@ -218,8 +302,11 @@ test("an observed prefix survives usage appends but not a rewritten prefix, trun
     store.publish(store.snapshot().revision, [], [entries[0].source]);
     const [next] = (await discover()).sessions;
     assert.deepEqual((await read(next)).map(e => e.processed), [true, false]);
+    assert.deepEqual(cachedIds(store), ["active"]);
     recordChildSessionIdentity(manager, {parentAgentIdentifier: "parent"});
     await assert.rejects(read(next), HistoryUnavailable);
+    assert.deepEqual((await discover()).sessions, []);
+    assert.deepEqual(cachedIds(store), []);
     truncateSync(next.file, next.size);
     writeFileSync(next.file, readFileSync(next.file, "utf8").replace("before", "edited"));
     await assert.rejects(read(next), HistoryUnavailable);

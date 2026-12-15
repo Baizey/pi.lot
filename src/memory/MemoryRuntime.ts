@@ -192,11 +192,13 @@ export class MemoryRuntime {
                         this.checkSettings(run);
                         const snapshot = store.snapshot();
                         const hints = lookups.filter(lookup => lookup.sessionId === session.sessionId).slice(0, 8);
+                        const sources = reading.entries.map(entry => entry.source);
                         const changes = await this.editor.propose(ctx, settings, snapshot, reading, hints,
-                            readers.signal, usage(session), report, id => store.sources(id));
+                            readers.signal, usage(session), report, id => store.sources(id),
+                            draft => store.checkPrivateIds(draft, sources));
                         await verifyHistorySession(store, session, readers.signal);
                         this.checkSettings(run);
-                        const next = store.publish(snapshot.revision, changes, reading.entries.map(entry => entry.source));
+                        const next = store.publish(snapshot.revision, changes, sources);
                         progress.committed(session, snapshot, next);
                     }
                 } catch (error) {

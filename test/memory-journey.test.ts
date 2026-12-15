@@ -86,6 +86,62 @@ test("a resumed session's correction reaches a cited answer without exposing its
     for (const value of Object.values(source)) assert.ok(!exposed.includes(value));
 });
 
+test("private-source and review feedback stay local; only the corrected draft is committed", async t => {
+    const {root, main} = fixture(t);
+    main.appendMessage({role: "user", timestamp: 1, content: "Kestrel uses mica."});
+    const put = {kind: "put", title: "Kestrel", content: "Kestrel uses mica.", evidence: [0]};
+    const landing = {kind: "landing", content: "[[Kestrel]]"};
+    const feedback = "Remove the unsupported cost estimate.";
+    const {registry, model, requests} = await scriptedRegistry([
+        final({observations: [{note: put.content, evidence: [0]}]}),
+        final({edits: [{...put, content: main.getSessionId()}, landing]}),
+        final({edits: [{...put, content: "Kestrel uses mica costing $99."}, landing]}),
+        final({accept: false, reason: "unsupported", feedback}),
+        final({edits: [put, landing]}), final({accept: true}),
+    ]);
+    const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+    const memory = new MemoryRuntime(path.join(root, "memory"));
+    const run = {settings: memory.settings(), model: "offline/fixture"};
+    const result = await memory.dream(ctx, run);
+    assert.match(result, /1 session processed.*2 memory changes.*12 tokens/);
+    assert.equal(prompt(requests[2]).revision.reason, "private source");
+    assert.equal(prompt(requests[4]).revision.feedback, feedback);
+    assert.doesNotMatch(JSON.stringify([requests[3], requests[5], result, memory.history()]), /private-main-session|cost estimate/);
+    assert.doesNotMatch(result, /rejected|failed/);
+    const {wiki} = published(memory);
+    assert.equal(wiki.revision, 1);
+    assert.equal(wiki.landing, landing.content);
+    assert.equal(wiki.pages[0].content, put.content);
+    assert.match(await memory.dream(ctx, run), /1 unchanged/);
+    assert.equal(requests.length, 6);
+});
+
+for (const outcome of ["unchanged veto", "cancellation"]) {
+    test(outcome + " during revision leaves the session pending for the next manual dream", async t => {
+        const {root, main} = fixture(t);
+        main.appendMessage({role: "user", timestamp: 1, content: "Kestrel uses mica."});
+        const reading = final({observations: [{note: "Mica", evidence: [0]}]});
+        const draft = final({edits: [{kind: "put", title: "Kestrel", content: "Silver", evidence: [0]}]});
+        const {registry, model, requests} = await scriptedRegistry([
+            reading, draft, final({accept: false, reason: "correction", feedback: "private critique"}),
+            ...(outcome === "cancellation" ? [] : [draft]),
+            reading, final({edits: [{kind: "put", title: "Kestrel", content: "Mica", evidence: [0]}]}), final({accept: true}),
+        ]);
+        const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+        const memory = new MemoryRuntime(path.join(root, "memory"));
+        const run = {settings: memory.settings(), model: "offline/fixture"};
+        const controller = new AbortController();
+        const result = await memory.dream(ctx, {...run, signal: controller.signal, report: ({phase}) => {
+            if (outcome === "cancellation" && phase === "Revising edits") controller.abort();
+        }});
+        assert.match(result, outcome === "cancellation" ? /Cancelled.*1 unfinished/ : /1 rejected \(1 review correction\)/);
+        assert.doesNotMatch(JSON.stringify([result, memory.history()]), /private critique/);
+        assert.equal(requests.length, outcome === "cancellation" ? 3 : 4);
+        assert.match(await memory.dream(ctx, run), /1 session processed/);
+        assert.equal(published(memory).wiki.pages[0].content, "Mica");
+    });
+}
+
 test("the editor advertises 2000 characters but a 2500-character page reaches review and publication intact", async t => {
     const {root, main} = fixture(t);
     const content = "Kestrel uses a mica gate.".padEnd(2500, "x");

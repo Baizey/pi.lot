@@ -130,7 +130,6 @@ export class MemoryRuntime {
             signal.throwIfAborted();
             scan("Scanning saved sessions");
             const inventory = await discoverHistory(store, journal.sessionDirectories(ctx), signal, scan);
-            progress.excluded = inventory.excluded;
             progress.skipped = inventory.skipped - inventory.oversized;
             progress.oversized = inventory.oversized;
             progress.unchanged = inventory.unchanged;
@@ -255,7 +254,6 @@ function wikiSummary(snapshot: Snapshot): string {
 class DreamProgress {
     tokens = 0;
     remaining = 0;
-    excluded = 0;
     skipped = 0;
     unchanged = 0;
     oversized = 0;
@@ -331,7 +329,7 @@ class DreamProgress {
         const reasons = (counts: Map<string, number>) => [...counts].map(([reason, n]) => n + " " + reason).join(", ");
         const uncommitted = this.tokens - this.committedTokens;
         return [outcome, count(this.learned, "session") + " processed", count(this.changes, "memory change"),
-            this.unchanged && this.unchanged + " unchanged", this.excluded && this.excluded + " excluded",
+            this.unchanged && this.unchanged + " unchanged",
             this.skipped && this.skipped + " skipped", this.oversized && this.oversized + " too large",
             this.rejected && `${this.rejected} rejected (${reasons(this.rejections)})`,
             this.failed && `${this.failed} failed (${reasons(this.failureReasons)})`,

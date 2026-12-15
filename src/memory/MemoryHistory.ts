@@ -8,12 +8,12 @@ import {isNativeSessionId, SessionIdentity} from "../sessions/SessionIdentity.js
 import type {MemoryStore, Source} from "./MemoryStore.js";
 
 export type Evidence = {source: Source; text: string; processed: boolean};
-type SessionMetadata = {sessionId: string; started: number; digest: string; parentFile?: string};
+type SessionMetadata = {sessionId: string; started: number; digest: string; parentRef?: string};
 export type HistorySession = SessionMetadata & {
     file: string; inode: string; size: number; stamp: string; parentId?: string;
 };
-type Inventory = {sessions: HistorySession[]; excluded: number; skipped: number; oversized: number; unchanged: number};
-type Index = SessionMetadata & {remaining: Source[]};
+type Inventory = {sessions: HistorySession[]; skipped: number; oversized: number; unchanged: number};
+type Index = SessionMetadata & {remaining: Omit<Source, "sessionId">[]};
 
 export class HistoryUnavailable extends Error {
     constructor(message = "Invalid or ambiguous session.", readonly tooLarge = false) {
@@ -26,7 +26,7 @@ export async function discoverHistory(
     store: MemoryStore, directories: string[], signal: AbortSignal, report?: (message: string) => void,
 ): Promise<Inventory> {
     signal.throwIfAborted();
-    const result: Inventory = {sessions: [], excluded: 0, skipped: 0, oversized: 0, unchanged: 0};
+    const result: Inventory = {sessions: [], skipped: 0, oversized: 0, unchanged: 0};
     const root = path.resolve(getAgentDir(), "sessions");
     const locations = new Set<string>();
     for (const directory of directories) {
@@ -45,17 +45,17 @@ export async function discoverHistory(
 
     const cache = new HistoryCache(store);
     const seen = new Set<string>();
-    const candidates = new Map<string, {session: HistorySession; pending: boolean} | null>();
+    const candidates = new Map<string, {session: HistorySession; pending: boolean; cacheable: boolean} | null>();
     let lastReport = Date.now();
     for (const directory of locations) {
         signal.throwIfAborted();
         if (childDirectory(directory)) continue;
         for (const entry of await list(directory)) {
             signal.throwIfAborted();
-            if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+            if (!entry.isFile() || !entry.name.endsWith(".jsonl") || childFilename(entry.name)) continue;
             const file = path.join(directory, entry.name);
             if (report && Date.now() - lastReport >= 250) {
-                report(`Scanning history · ${seen.size} files · ${result.excluded} children excluded`);
+                report(`Scanning history · ${seen.size} files`);
                 lastReport = Date.now();
             }
             try {
@@ -64,23 +64,21 @@ export async function discoverHistory(
                 if (seen.has(inode)) continue;
                 seen.add(inode);
                 const stamp = fileStamp(stat);
-                let index = cache.get(file, stamp);
-                if (index === undefined) {
-                    const scan = await scanSession(store, file, stat, signal);
-                    index = scan?.index ?? null;
-                    // New checkpoints are whole entries. Do not cache a still-pending legacy slice
-                    // decision: another publication can complete its coverage without that whole key.
-                    if (!scan || scan.cacheable) cache.save(file, stamp, index);
-                }
+                let index = cache.get(stamp);
+                let cacheable = true;
                 if (!index) {
-                    result.excluded++;
-                    continue;
+                    const scan = await scanSession(store, file, stat, signal);
+                    if (!scan) continue;
+                    index = scan.index;
+                    // A publication can complete legacy slice coverage without a whole-entry checkpoint.
+                    cacheable = scan.cacheable;
+                    if (cacheable) cache.put(stamp, index);
                 }
                 const {remaining, ...metadata} = index;
                 const session = {...metadata, file, inode, stamp, size: Number(stat.size)};
                 const previous = candidates.get(session.sessionId);
                 if (previous === undefined) {
-                    candidates.set(session.sessionId, {session, pending: remaining.length > 0});
+                    candidates.set(session.sessionId, {session, pending: remaining.length > 0, cacheable});
                 } else if (previous?.session.digest !== session.digest) {
                     // Byte-identical copies are one session; divergent histories under one ID are ambiguous.
                     candidates.set(session.sessionId, null);
@@ -97,7 +95,7 @@ export async function discoverHistory(
         }
     }
     signal.throwIfAborted();
-    cache.flush();
+    const active: string[] = [];
     // Resolve fork headers only against inventoried mains. Never open a path supplied by a transcript.
     const byFile = new Map<string, string>();
     for (const candidate of candidates.values()) {
@@ -105,12 +103,14 @@ export async function discoverHistory(
             result.skipped++;
             continue;
         }
-        byFile.set(candidate.session.file, candidate.session.sessionId);
+        if (candidate.cacheable) active.push(candidate.session.sessionId);
+        byFile.set(fileReference(candidate.session.file), candidate.session.sessionId);
         if (!candidate.pending) result.unchanged++;
         else result.sessions.push(candidate.session);
     }
+    cache.finish(active);
     for (const session of result.sessions) {
-        if (session.parentFile) session.parentId = byFile.get(session.parentFile);
+        if (session.parentRef) session.parentId = byFile.get(session.parentRef);
     }
     result.sessions.sort((a, b) => a.started - b.started || a.sessionId.localeCompare(b.sessionId));
     return result;
@@ -171,14 +171,14 @@ async function scanSession(store: MemoryStore, file: string, stat: BigIntStats, 
         if (fileIdentity(initial) !== fileIdentity(stat) || initial.size < size) throw changed();
         const hash = createHash("sha256");
         const entries: Evidence[] = [];
-        const remaining: Source[] = [];
+        const remaining: Index["remaining"] = [];
         let cacheable = true;
         let identity: SessionIdentity | undefined;
         let legacyChild = false;
         let version = 1;
         let started = Number(stat.mtimeMs);
         let project = "";
-        let parentFile: string | undefined;
+        let parentRef: string | undefined;
         let leaf: string | null = null;
         const nearest = new Map<string, string | null>();
         const parents = new Map<string, string | null>();
@@ -199,7 +199,7 @@ async function scanSession(store: MemoryStore, file: string, stat: BigIntStats, 
                 identity = new SessionIdentity(row.id);
                 if (identity.childKind) return null;
                 if (typeof row.cwd === "string") project = row.cwd.slice(0, 256);
-                if (typeof row.parentSession === "string" && path.isAbsolute(row.parentSession)) parentFile = row.parentSession;
+                if (typeof row.parentSession === "string" && path.isAbsolute(row.parentSession)) parentRef = fileReference(row.parentSession);
                 const time = typeof row.timestamp === "string" ? Date.parse(row.timestamp) : NaN;
                 if (Number.isFinite(time)) started = time;
                 continue;
@@ -235,7 +235,7 @@ async function scanSession(store: MemoryStore, file: string, stat: BigIntStats, 
                         if (room < 0) throw oversized();
                         const evidence = identify(store, identity.sessionId, id, message.role, context, text, signal);
                         if (!evidence.processed) {
-                            remaining.push(evidence.source);
+                            remaining.push({entryId: id, fingerprint: evidence.source.fingerprint});
                             if (text.length > LEGACY_SLICE) cacheable = false;
                         }
                         if (observed) {
@@ -269,7 +269,7 @@ async function scanSession(store: MemoryStore, file: string, stat: BigIntStats, 
             }
             for (const entry of entries) entry.text = (active.has(entry.source.entryId) ? "[active] " : "[alternate] ") + entry.text;
         }
-        return {entries, cacheable, index: {sessionId: identity.sessionId, started, digest, ...(parentFile ? {parentFile} : {}), remaining}};
+        return {entries, cacheable, index: {sessionId: identity.sessionId, started, digest, ...(parentRef ? {parentRef} : {}), remaining}};
     } finally {
         await handle.close();
     }
@@ -301,7 +301,7 @@ async function* lines(handle: FileHandle, size: number, hash: Hash | undefined, 
     let line = "";
     while (offset < size) {
         signal.throwIfAborted();
-        // Most flat legacy child sessions can be excluded from a single header-sized read.
+        // A renamed child can still be excluded from its header alone.
         if (offset && buffer.length === 1024) buffer = Buffer.allocUnsafe(64 * 1024);
         const count = Math.min(buffer.length, size - offset);
         const {bytesRead} = await handle.read(buffer, 0, count, offset);
@@ -329,48 +329,70 @@ async function* lines(handle: FileHandle, size: number, hash: Hash | undefined, 
     if (line) yield line;
 }
 
-/** Reuse the disposable table, with a new stamp version. A null index means a verified exclusion.
- * Batch writes so a directory full of old children does not issue thousands of durable commits. */
+/** Only verified mains are cached. The file stamp allows a lookup even for custom names;
+ * the session ID always comes from a verified header, never from a filename. */
 class HistoryCache {
     private readonly lookup;
-    private readonly saveRows;
-    private readonly rows: [string, string, string][] = [];
+    private readonly save;
+    private readonly pending: [string, string, string][] = [];
 
     constructor(private readonly store: MemoryStore) {
-        store.db.exec(`CREATE TABLE IF NOT EXISTS memory_history_cache(
-            file TEXT PRIMARY KEY, stamp TEXT NOT NULL, remaining TEXT NOT NULL
-        ) WITHOUT ROWID`);
-        this.lookup = store.db.prepare("SELECT remaining FROM memory_history_cache WHERE file=? AND stamp=?").pluck();
-        const save = store.db.prepare("INSERT OR REPLACE INTO memory_history_cache(file,stamp,remaining) VALUES (?,?,?)");
-        this.saveRows = store.db.transaction(() => {
-            for (const row of this.rows) save.run(...row);
-        });
+        const {db} = store;
+        db.transaction(() => {
+            // Old path keys include child exclusions. Rebuild only this disposable index on discovery.
+            if (db.prepare("SELECT 1 FROM pragma_table_info('memory_history_cache') WHERE name='file'").get()) {
+                db.exec("DROP TABLE memory_history_cache");
+            }
+            db.exec(`CREATE TABLE IF NOT EXISTS memory_history_cache(
+                sessionId TEXT PRIMARY KEY, stamp TEXT NOT NULL UNIQUE, metadata TEXT NOT NULL
+            ) WITHOUT ROWID`);
+        }).immediate();
+        this.lookup = db.prepare("SELECT sessionId,metadata FROM memory_history_cache WHERE stamp=?");
+        this.save = db.prepare("INSERT OR REPLACE INTO memory_history_cache(sessionId,stamp,metadata) VALUES (?,?,?)");
     }
 
-    get(file: string, stamp: string): Index | null | undefined {
-        const raw = this.lookup.get(file, stamp);
-        if (typeof raw !== "string") return undefined;
-        const index = JSON.parse(raw) as Index | null;
-        if (index?.remaining.length) {
-            const remaining = index.remaining.filter(source => !this.store.processed(source));
-            if (remaining.length !== index.remaining.length) {
-                index.remaining = remaining;
-                this.save(file, stamp, index);
-            }
+    get(stamp: string): Index | undefined {
+        const row = this.lookup.get(stamp) as {sessionId: string; metadata: string} | undefined;
+        if (!row) return;
+        const {sessionId} = row;
+        const index: Index = {...JSON.parse(row.metadata), sessionId};
+        const remaining = index.remaining.filter(source => !this.store.processed({...source, sessionId}));
+        if (remaining.length !== index.remaining.length) {
+            index.remaining = remaining;
+            this.put(stamp, index);
         }
         return index;
     }
 
-    save(file: string, stamp: string, index: Index | null): void {
-        this.rows.push([file, stamp, JSON.stringify(index)]);
-        if (index || this.rows.length >= 512) this.flush();
+    put(stamp: string, {sessionId, ...metadata}: Index): void {
+        const json = JSON.stringify(metadata);
+        this.pending.push([sessionId, stamp, json]);
+        if (this.pending.length >= 128 || json.length >= 64 * 1024) this.flush();
     }
 
-    flush(): void {
-        if (!this.rows.length) return;
-        this.saveRows();
-        this.rows.length = 0;
+    finish(active: string[]): void {
+        this.flush();
+        this.store.db.prepare(`DELETE FROM memory_history_cache
+            WHERE sessionId NOT IN (SELECT value FROM json_each(?))`).run(JSON.stringify(active));
     }
+
+    private flush(): void {
+        if (!this.pending.length) return;
+        this.store.db.transaction(() => {
+            for (const row of this.pending) this.save.run(...row);
+        })();
+        this.pending.length = 0;
+    }
+}
+
+// Only Pi's timestamped filenames reserve child prefixes. Explicit and renamed files need a header check.
+function childFilename(name: string): boolean {
+    const id = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_(.+)\.jsonl$/.exec(name)?.[1];
+    return !!id && !!new SessionIdentity(id).childKind;
+}
+
+function fileReference(file: string): string {
+    return createHash("sha256").update(file).digest("base64url");
 }
 
 function dialogue(content: unknown): string {

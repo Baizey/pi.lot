@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import path from "node:path";
 import type {ExtensionContext, UsageRecord} from "@earendil-works/pi-coding-agent";
 import {Type, type Static} from "typebox";
@@ -6,6 +5,7 @@ import {Check} from "typebox/value";
 import {ArchiveLock} from "../server/ArchiveLock.js";
 import {JsonDefaultsFile} from "../storage/JsonDefaultsFile.js";
 import {DreamEditor} from "./DreamEditor.js";
+import {DreamSessionLog, type SessionOutcome} from "./DreamSessionLog.js";
 import {DreamReaders, dreamDeferral, type DreamDeferral} from "./DreamReaders.js";
 import {discoverHistory, type HistorySession, readHistorySession, verifyHistorySession} from "./MemoryHistory.js";
 import {memoryDirectory} from "./MemoryPath.js";
@@ -122,7 +122,6 @@ export class MemoryRuntime {
 
     private async processHistory(ctx: ExtensionContext, store: MemoryStore, run: DreamRun, signal: AbortSignal): Promise<string> {
         const journal = new DreamJournal(store);
-        const started = Date.now();
         const progress = new DreamProgress();
         const scan = (phase: string) => run.report?.({phase});
         let failure: unknown;
@@ -140,7 +139,7 @@ export class MemoryRuntime {
         }
         const outcome = signal.aborted ? "Cancelled" : failure ? "Stopped" : "Finished";
         const summary = progress.summary(outcome);
-        journal.record(started, summary);
+        journal.record(progress.started, summary);
         if (failure) {
             const reason = failure instanceof Error ? failure.message : "Unable to finish dreaming.";
             throw new Error(reason + "\n" + summary, {cause: failure});
@@ -180,10 +179,14 @@ export class MemoryRuntime {
                     : (performance.now() - started) / 1000 / completed * progress.remaining;
                 current = {phase: "Reading", completed, total: sessions.length, etaSeconds};
                 report();
+                const log = new DreamSessionLog(this.directory, progress.started, settings.model, completed + 1,
+                    () => settings.maxTurns - progress.turns(session));
+                let outcome: SessionOutcome = "stopped";
                 try {
                     const reading = await readers.take(session);
                     if (!reading.entries.length) {
                         progress.unchanged++;
+                        outcome = "unchanged";
                     } else {
                         // A queued observation is not a wiki edit. Only this writer sees the latest
                         // snapshot and its private sources, after every earlier session has settled.
@@ -193,11 +196,15 @@ export class MemoryRuntime {
                         const hints = lookups.filter(lookup => lookup.sessionId === session.sessionId).slice(0, 8);
                         const sources = reading.entries.map(entry => entry.source);
                         const changes = await this.editor.propose(ctx, settings, snapshot, reading, hints,
-                            readers.signal, usage(session), report, id => store.sources(id),
-                            draft => store.checkPrivateIds(draft, sources));
+                            readers.signal, usage(session), {
+                                report, sourcesFor: id => store.sources(id),
+                                checkPrivateIds: draft => store.checkPrivateIds(draft, sources),
+                                onDraft: event => log.draft(event),
+                            });
                         await verifyHistorySession(store, session, readers.signal);
                         this.checkSettings(run);
                         const next = store.publish(snapshot.revision, changes, sources);
+                        outcome = "committed";
                         progress.committed(session, snapshot, next);
                     }
                 } catch (error) {
@@ -205,7 +212,9 @@ export class MemoryRuntime {
                     const deferred = dreamDeferral(error);
                     if (!deferred) throw error;
                     progress.defer(deferred);
-                    if (deferred.kind === "failed") this.logFailure(run.model, completed + 1, deferred);
+                    outcome = deferred;
+                } finally {
+                    log.finish(outcome === "stopped" && signal.aborted ? "cancelled" : outcome);
                 }
                 progress.remaining--;
                 if (progress.remaining) progress.checkHealth();
@@ -213,31 +222,6 @@ export class MemoryRuntime {
         } finally {
             // No reader may outlive its SQLite handle, session usage sink or exclusive writer lock.
             await readers.close();
-        }
-    }
-
-    private logFailure(model: string, position: number, failure: Extract<DreamDeferral, {kind: "failed"}>): void {
-        const directory = path.join(path.dirname(this.directory), "logs");
-        const record = {
-            time: new Date().toISOString(), model, position, reason: failure.reason,
-            issues: failure.failure === "submission" ? failure.issues : undefined,
-        };
-        try {
-            fs.mkdirSync(directory, {recursive: true, mode: 0o700});
-            const dir = fs.openSync(directory, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
-            try {
-                const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND
-                    | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
-                const file = fs.openSync(`/proc/self/fd/${dir}/dream-errors.log`, flags, 0o600);
-                try {
-                    const stat = fs.fstatSync(file);
-                    if (!stat.isFile() || stat.nlink !== 1) return;
-                    if (stat.mode & 0o077) fs.fchmodSync(file, 0o600);
-                    fs.writeSync(file, JSON.stringify(record) + "\n");
-                } finally { fs.closeSync(file); }
-            } finally { fs.closeSync(dir); }
-        } catch {
-            // A missing log must not interrupt the writer or change whether a session is retried.
         }
     }
 }
@@ -252,6 +236,7 @@ function wikiSummary(snapshot: Snapshot): string {
 
 /** Report committed effects only. A long run keeps no transcript or unbounded changelog. */
 class DreamProgress {
+    readonly started = Date.now();
     tokens = 0;
     remaining = 0;
     skipped = 0;
@@ -263,7 +248,7 @@ class DreamProgress {
     private repeatedSubmission?: {reason: string; count: number};
     private readonly rejections = new Map<string, number>();
     private readonly failureReasons = new Map<string, number>();
-    private readonly costs = new WeakMap<HistorySession, number>();
+    private readonly costs = new WeakMap<HistorySession, {tokens: number; turns: number}>();
     private committedTokens = 0;
     private learned = 0;
     private changes = 0;
@@ -271,7 +256,14 @@ class DreamProgress {
 
     charge(session: HistorySession, tokens: number): void {
         this.tokens += tokens;
-        this.costs.set(session, (this.costs.get(session) ?? 0) + tokens);
+        const cost = this.costs.get(session) ?? {tokens: 0, turns: 0};
+        cost.tokens += tokens;
+        cost.turns++;
+        this.costs.set(session, cost);
+    }
+
+    turns(session: HistorySession): number {
+        return this.costs.get(session)?.turns ?? 0;
     }
 
     defer(issue: DreamDeferral): void {
@@ -300,7 +292,7 @@ class DreamProgress {
     committed(session: HistorySession, before: Snapshot, after: Snapshot): void {
         this.consecutiveTimeouts = 0;
         this.repeatedSubmission = undefined;
-        this.committedTokens += this.costs.get(session) ?? 0;
+        this.committedTokens += this.costs.get(session)?.tokens ?? 0;
         this.learned++;
         const old = new Map(before.pages.map(page => [page.id, page]));
         for (const page of after.pages) {

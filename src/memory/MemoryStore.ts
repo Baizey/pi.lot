@@ -16,6 +16,16 @@ export type Lookup = {
     outcome: "answered" | "partial" | "unanswered" | "failed";
 };
 
+type WikiValidationRule =
+    | "unknown page" | "page count" | "invalid title" | "duplicate title"
+    | "malformed link" | "broken link" | "invalid text" | "content length" | "wiki length";
+
+export class WikiValidationError extends Error {
+    constructor(readonly rule: WikiValidationRule, message: string) {
+        super(message);
+    }
+}
+
 export class PrivateSourceError extends Error {
     constructor() {
         super("Source session IDs are private.");
@@ -45,7 +55,7 @@ function stageChanges(snapshot: Snapshot, changes: Change[]) {
             continue;
         }
         const existing = change.id === undefined ? undefined : pages.get(change.id);
-        if (change.id !== undefined && !existing) throw new Error(`Unknown memory page ID: ${change.id}`);
+        if (change.id !== undefined && !existing) throw new WikiValidationError("unknown page", `Unknown memory page ID: ${change.id}`);
         if (change.kind === "delete") {
             pages.delete(change.id);
             replacements.set(change.id, []);
@@ -57,15 +67,15 @@ function stageChanges(snapshot: Snapshot, changes: Change[]) {
         if (change.sources !== undefined) replacements.set(id, change.sources.map(checkedSource));
     }
 
-    if (pages.size > MAX_PAGES) throw new Error(`Memory is limited to ${MAX_PAGES} pages; consolidate pages first.`);
+    if (pages.size > MAX_PAGES) throw new WikiValidationError("page count", `Memory is limited to ${MAX_PAGES} pages; consolidate pages first.`);
     const titles = new Set<string>();
     const renames = new Map<string, string>();
     for (const page of pages.values()) {
         const {title} = page;
         if (!title || title !== title.trim() || /[\[\]\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(title) || [...title].length > PAGE_LIMITS.title) {
-            throw new Error(`Use a nonempty, trimmed title of at most ${PAGE_LIMITS.title} characters without brackets or control characters.`);
+            throw new WikiValidationError("invalid title", `Use a nonempty, trimmed title of at most ${PAGE_LIMITS.title} characters without brackets or control characters.`);
         }
-        if (titles.has(title)) throw new Error(`Duplicate memory title: ${title}`);
+        if (titles.has(title)) throw new WikiValidationError("duplicate title", `Duplicate memory title: ${title}`);
         titles.add(title);
         const before = original.get(page.id);
         if (before && before.title !== title) renames.set(before.title, title);
@@ -74,14 +84,14 @@ function stageChanges(snapshot: Snapshot, changes: Change[]) {
     let total = 0;
     function linked(text: string, label: string, limit: number): string {
         const content = text.replace(/\[\[([^\[\]]*)\]\]|\[\[|\]\]/g, (_, target: string | undefined) => {
-            if (!target) throw new Error(`Malformed link in ${label}; use [[Page title]].`);
+            if (!target) throw new WikiValidationError("malformed link", `Malformed link in ${label}; use [[Page title]].`);
             const title = renames.get(target) ?? target;
-            if (!titles.has(title)) throw new Error(`Broken link in ${label}: [[${title}]]`);
+            if (!titles.has(title)) throw new WikiValidationError("broken link", `Broken link in ${label}: [[${title}]]`);
             return `[[${title}]]`;
         });
-        if (/[\0\p{Cs}]/u.test(content)) throw new Error(`Invalid text in ${label}.`);
+        if (/[\0\p{Cs}]/u.test(content)) throw new WikiValidationError("invalid text", `Invalid text in ${label}.`);
         const size = [...content].length;
-        if (size > limit) throw new Error(`${label} exceeds ${limit} characters; shorten the content or links.`);
+        if (size > limit) throw new WikiValidationError("content length", `${label} exceeds ${limit} characters; shorten the content or links.`);
         total += size;
         return content;
     }
@@ -95,7 +105,7 @@ function stageChanges(snapshot: Snapshot, changes: Change[]) {
         const unchanged = before && before.title === page.title && before.content === content;
         return {id: page.id, title: page.title, content, revision: unchanged ? page.revision : page.revision + 1};
     });
-    if (total > 500_000) throw new Error("Published memory exceeds 500000 characters including titles and landing page; consolidate pages first.");
+    if (total > 500_000) throw new WikiValidationError("wiki length", "Published memory exceeds 500000 characters including titles and landing page; consolidate pages first.");
     return {wiki: {revision, landing, pages: result}, replacements};
 }
 

@@ -7,7 +7,7 @@ export type DreamDeferral =
     | {kind: "oversized" | "skipped"}
     | {kind: "failed"; failure: "timeout"; reason: `${MemoryAgentTimeout["phase"]} timeout`}
     | {kind: "failed"; failure: "submission"; reason: DreamSubmissionFailure["reason"]; issues?: string[]}
-    | {kind: "rejected"; reason: DreamRejected["reason"] | "private source"};
+    | {kind: "rejected"; reason: DreamRejected["reason"]};
 
 export function dreamDeferral(error: unknown): DreamDeferral | undefined {
     if (error instanceof MemoryAgentTimeout) return {kind: "failed", failure: "timeout", reason: `${error.phase} timeout`};

@@ -90,18 +90,18 @@ test("empty wikis offer no navigation; safe reason codes distinguish phases and 
     ]);
     await assert.rejects(f.extract(8), {reason: "read evidence"});
     await assert.rejects(f.extract(8), {reason: "read schema"});
-    const {write} = await f.extract(8);
+    const {write} = await f.extract(4);
     await assert.rejects(write({revision: 0, landing: "", pages: []}), {reason: "review stale"});
     assert.deepEqual(getCurrentTools(f.requests[3].messages), []);
-    await assert.rejects(f.propose(8), {reason: "edit evidence"});
-    await assert.rejects(f.propose(8), {reason: "edit validation"});
+    await assert.rejects(f.propose(4), {reason: "edit evidence"});
+    await assert.rejects(f.propose(4), {reason: "edit validation"});
 });
 
 test("unread, ungrounded, stale, unrelated, broken and review-rejected proposals cannot publish", async () => {
     const f = await fixture([
         {observations: [{note: "already processed", evidence: [0]}]},
         {observations: [{note: "missing", evidence: [99]}]},
-        candidates, edit,
+        {...fetchPage, name: "memory_overview", arguments: {}}, edit,
         candidates, fetchPage, {edits: [{...put, evidence: []}]},
         candidates, fetchPage, {edits: [{...put, evidence: [1]}]},
         candidates, fetchPage, {edits: [{...put, evidence: [2]}]},
@@ -110,11 +110,101 @@ test("unread, ungrounded, stale, unrelated, broken and review-rejected proposals
         fetchPage, {edits: [{...put, evidence: [0]}]},
     ]);
     for (let i = 0; i < 2; i++) await assert.rejects(f.extract(8), DreamRejected);
-    await assert.rejects(f.propose(8), DreamRejected);
-    await assert.rejects(f.propose(8), DreamSubmissionFailure); // Empty evidence violates the response schema.
-    for (let i = 0; i < 4; i++) await assert.rejects(f.propose(8), DreamRejected);
+    await assert.rejects(f.propose(3), {reason: "edit unread page"});
+    await assert.rejects(f.propose(4), DreamSubmissionFailure); // Empty evidence violates the response schema.
+    for (let i = 0; i < 4; i++) await assert.rejects(f.propose(4), DreamRejected);
     await assert.rejects(f.propose(2), DreamRejected);
     assert.equal(f.requests.length, 22);
+});
+
+test("a broken link goes back to the editor with validation details before independent review", async () => {
+    const broken = {edits: [{...put, content: "See [[Missing uploads]]"}]};
+    const f = await fixture([candidates, fetchPage, broken, edit, {accept: true}]);
+    assert.deepEqual(await f.propose(5), [
+        {kind: "put", id: page.id, title: page.title, content: put.content, sources: [prior, entries[3].source]},
+    ]);
+    assert.equal(f.usage.length, 5);
+    const retry = f.requests[3];
+    const {revision} = prompt(retry);
+    assert.deepEqual(revision.edits, broken.edits);
+    assert.equal(revision.reason, "edit validation");
+    assert.match(revision.feedback, /broken link.*Missing uploads/i);
+    assert.doesNotMatch(JSON.stringify(retry.messages.filter(message => message.role === "system")), /Missing uploads/);
+    assert.deepEqual(getCurrentTools(retry.messages), []);
+    assert.deepEqual(prompt(f.requests[4]).edits, edit.edits);
+});
+
+test("review feedback revises a once-fetched page and a fresh reviewer checks the original evidence", async () => {
+    const unsupported = {edits: [{...put, content: "Always queue uploads across all projects."}]};
+    const feedback = "Remove the unsupported cross-project claim.";
+    const f = await fixture([candidates, fetchPage, unsupported, {accept: false, reason: "unsupported", feedback},
+        edit, {accept: true}]);
+    assert.deepEqual(await f.propose(6), [
+        {kind: "put", id: page.id, title: page.title, content: put.content, sources: [prior, entries[3].source]},
+    ]);
+    assert.equal(f.usage.length, 6);
+    const [read, , , firstReview, retry, secondReview] = f.requests;
+    const pages = [{title: page.title, content: page.content}];
+    assert.deepEqual(prompt(retry).revision, {edits: unsupported.edits, reason: "review unsupported", feedback, pages});
+    assert.deepEqual(prompt(retry).observations, candidates.observations);
+    assert.deepEqual(getCurrentTools(retry.messages), []);
+    assert.doesNotMatch(JSON.stringify(retry.messages.filter(message => message.role !== "user")), /cross-project claim|private-/);
+    for (const [review, proposal] of [[firstReview, unsupported], [secondReview, edit]] as const) {
+        assert.deepEqual(getCurrentTools(review.messages), []);
+        assert.deepEqual(prompt(review), {evidence: prompt(read).evidence, edits: proposal.edits,
+            priorLanding: snapshot.landing, priorPages: pages});
+        assert.doesNotMatch(JSON.stringify(review.messages), /cross-project claim|private-|Prefer queued/);
+    }
+    assert.doesNotMatch(JSON.stringify(secondReview.messages), /Always queue uploads/);
+    assert.doesNotMatch(f.progress.join(" "), /cross-project claim/);
+});
+
+test("an unread page must be fetched on revision before the editor can resubmit it", async () => {
+    const f = await fixture([candidates, edit, fetchPage, edit, {accept: true}]);
+    assert.deepEqual(await f.propose(5), [
+        {kind: "put", id: page.id, title: page.title, content: put.content, sources: [prior, entries[3].source]},
+    ]);
+    const retry = f.requests[2];
+    assert.equal(prompt(retry).revision.reason, "edit unread page");
+    assert.deepEqual(prompt(retry).revision.pages, []);
+    assert.ok(getCurrentTools(retry.messages).some(tool => tool.name === "memory_fetch"));
+    assert.match(JSON.stringify(f.requests[3].messages), /private-past-session/);
+    assert.deepEqual(prompt(f.requests[4]).edits, edit.edits);
+});
+
+test("one remaining response cannot bypass independent re-review after a veto", async () => {
+    const f = await fixture([candidates, fetchPage, edit, {accept: false, reason: "unsupported"}]);
+    await assert.rejects(f.propose(5), {reason: "review unsupported"});
+    assert.equal(f.requests.length, 4);
+});
+
+test("a veto on the last response rejects even a revised proposal", async () => {
+    const f = await fixture([candidates, fetchPage, {edits: [{...put, content: "See [[Missing]]"}]},
+        edit, {accept: false, reason: "stale"}]);
+    await assert.rejects(f.propose(5), {reason: "review stale"});
+    assert.equal(f.requests.length, 5);
+    assert.deepEqual(prompt(f.requests[4]).edits, edit.edits);
+});
+
+test("empty edits after a rejection cannot turn it into a successful no-change checkpoint", async () => {
+    const f = await fixture([candidates, fetchPage, edit, {accept: false, reason: "loss"}, {edits: []}]);
+    await assert.rejects(f.propose(6), DreamRejected);
+    assert.equal(f.requests.length, 5);
+    assert.equal(prompt(f.requests[4]).revision.reason, "review loss");
+});
+
+test("a two-response budget can repair a host rejection without review", async () => {
+    const fresh = {kind: "put", title: "Project / Uploads", content: put.content, evidence: [3]};
+    const f = await fixture([{edits: [{...fresh, content: "See [[Missing]]"}]}, {edits: [fresh]}]);
+    const changes = await f.propose(2);
+    assert.equal(changes.length, 1);
+    assert.ok(changes[0].kind === "put");
+    assert.equal(changes[0].title, fresh.title);
+    assert.equal(changes[0].content, fresh.content);
+    assert.deepEqual(changes[0].sources, [entries[3].source]);
+    assert.equal(f.requests.length, 2);
+    assert.equal(prompt(f.requests[1]).revision.reason, "edit validation");
+    assert.deepEqual(prompt(f.requests[1]).evidence, prompt(f.requests[0]).evidence);
 });
 
 test("small budgets defer all model work to the writer, which respects cancellation after reading", async () => {

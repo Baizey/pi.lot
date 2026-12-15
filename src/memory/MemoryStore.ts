@@ -249,7 +249,8 @@ export class MemoryStore {
         return new Set([...ids, ...extra.map(source => source.sessionId)]);
     }
 
-    private checkPrivateIds(changes: Change[], processed: Source[]): void {
+    /** Preflight drafts before review; publish repeats this check inside the write transaction. */
+    checkPrivateIds(changes: Change[], processed: Source[]): void {
         const ids = this.privateIds(processed);
         const fields: string[] = [];
         for (const change of changes) {

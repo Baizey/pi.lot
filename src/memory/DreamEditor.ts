@@ -61,9 +61,11 @@ export class DreamRejected extends Error {
 
 export class DreamSubmissionFailure extends Error {
     readonly reason: `${Phase} ${InvalidMemorySubmission["reason"]}`;
+    readonly issues?: string[];
 
     constructor(phase: Phase, cause: InvalidMemorySubmission) {
         super(cause.message, {cause});
+        this.issues = cause.issues;
         this.reason = `${phase} ${cause.reason}`;
     }
 }

@@ -6,12 +6,14 @@ import {PrivateSourceError} from "./MemoryStore.js";
 export type DreamDeferral =
     | {kind: "oversized" | "skipped"}
     | {kind: "failed"; failure: "timeout"; reason: `${MemoryAgentTimeout["phase"]} timeout`}
-    | {kind: "failed"; failure: "submission"; reason: DreamSubmissionFailure["reason"]}
+    | {kind: "failed"; failure: "submission"; reason: DreamSubmissionFailure["reason"]; issues?: string[]}
     | {kind: "rejected"; reason: DreamRejected["reason"] | "private source"};
 
 export function dreamDeferral(error: unknown): DreamDeferral | undefined {
     if (error instanceof MemoryAgentTimeout) return {kind: "failed", failure: "timeout", reason: `${error.phase} timeout`};
-    if (error instanceof DreamSubmissionFailure) return {kind: "failed", failure: "submission", reason: error.reason};
+    if (error instanceof DreamSubmissionFailure) {
+        return {kind: "failed", failure: "submission", reason: error.reason, issues: error.issues};
+    }
     if (error instanceof DreamRejected) return {kind: "rejected", reason: error.reason};
     if (error instanceof PrivateSourceError) return {kind: "rejected", reason: "private source"};
     if (error instanceof SessionTooLarge || (error instanceof HistoryUnavailable && error.tooLarge)) return {kind: "oversized"};

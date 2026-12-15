@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {mkdtempSync, readFileSync, rmSync, statSync} from "node:fs";
+import {existsSync, mkdtempSync, readFileSync, rmSync, statSync} from "node:fs";
 import {tmpdir} from "node:os";
 import path from "node:path";
 import test, {type TestContext} from "node:test";
@@ -22,6 +22,14 @@ function fixture(t: TestContext) {
     });
     const main = SessionManager.create(root, undefined, {id: "private-main-session"});
     return {root, main};
+}
+
+function rejectionLog(root: string) {
+    const file = path.join(root, "logs", "dream-rejections.log");
+    const text = readFileSync(file, "utf8");
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.doesNotMatch(text, /private-main-session|private critique|Kestrel|mica|cost estimate|Silver|missing title/i);
+    return text.trim().split("\n").map(line => JSON.parse(line));
 }
 
 test("a resumed session's correction reaches a cited answer without exposing its private sources", async t => {
@@ -108,6 +116,14 @@ test("private-source and review feedback stay local; only the corrected draft is
     assert.equal(prompt(requests[4]).revision.feedback, feedback);
     assert.doesNotMatch(JSON.stringify([requests[3], requests[5], result, memory.history()]), /private-main-session|cost estimate/);
     assert.doesNotMatch(result, /rejected|failed/);
+    const records = rejectionLog(root);
+    assert.deepEqual(records.map(r => [r.event, r.reason, r.revisions, r.remainingTurns]), [
+        ["rejected", "private source", 0, 6], ["revision", undefined, 1, 6],
+        ["rejected", "review unsupported", 1, 4], ["revision", undefined, 2, 4],
+        ["committed", undefined, 2, 2],
+    ]);
+    assert.ok(records.every(r => r.position === 1 && r.runStarted === records[0].runStarted && r.model === run.model));
+    assert.equal(existsSync(path.join(root, "logs", "dream-errors.log")), false);
     const {wiki} = published(memory);
     assert.equal(wiki.revision, 1);
     assert.equal(wiki.landing, landing.content);
@@ -116,7 +132,7 @@ test("private-source and review feedback stay local; only the corrected draft is
     assert.equal(requests.length, 6);
 });
 
-for (const outcome of ["unchanged veto", "cancellation"]) {
+for (const outcome of ["repeated veto", "empty revision", "cancellation"]) {
     test(outcome + " during revision leaves the session pending for the next manual dream", async t => {
         const {root, main} = fixture(t);
         main.appendMessage({role: "user", timestamp: 1, content: "Kestrel uses mica."});
@@ -124,7 +140,7 @@ for (const outcome of ["unchanged veto", "cancellation"]) {
         const draft = final({edits: [{kind: "put", title: "Kestrel", content: "Silver", evidence: [0]}]});
         const {registry, model, requests} = await scriptedRegistry([
             reading, draft, final({accept: false, reason: "correction", feedback: "private critique"}),
-            ...(outcome === "cancellation" ? [] : [draft]),
+            ...(outcome === "cancellation" ? [] : [outcome === "empty revision" ? final({edits: []}) : draft]),
             reading, final({edits: [{kind: "put", title: "Kestrel", content: "Mica", evidence: [0]}]}), final({accept: true}),
         ]);
         const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
@@ -132,15 +148,73 @@ for (const outcome of ["unchanged veto", "cancellation"]) {
         const run = {settings: memory.settings(), model: "offline/fixture"};
         const controller = new AbortController();
         const result = await memory.dream(ctx, {...run, signal: controller.signal, report: ({phase}) => {
-            if (outcome === "cancellation" && phase === "Revising edits") controller.abort();
+            if (outcome === "cancellation" && phase === "Revising edits") {
+                assert.equal(rejectionLog(root)[0].decision, "revise");
+                controller.abort();
+            }
         }});
         assert.match(result, outcome === "cancellation" ? /Cancelled.*1 unfinished/ : /1 rejected \(1 review correction\)/);
         assert.doesNotMatch(JSON.stringify([result, memory.history()]), /private critique/);
         assert.equal(requests.length, outcome === "cancellation" ? 3 : 4);
+        const log = rejectionLog(root);
+        assert.equal(log.at(-1).event, "pending");
+        if (outcome === "cancellation") {
+            assert.equal(log.at(-1).status, "cancelled");
+            assert.equal(log.at(-1).revisions, 0);
+        } else {
+            assert.equal(log.at(-2).decision, outcome);
+            assert.equal(log.at(-1).status, "rejected");
+            assert.equal(log.at(-1).revisions, 1);
+        }
         assert.match(await memory.dream(ctx, run), /1 session processed/);
         assert.equal(published(memory).wiki.pages[0].content, "Mica");
     });
 }
+
+test("budget-limited validation names the rule without exposing page titles or inventing a revision", async t => {
+    const {root, main} = fixture(t);
+    main.appendMessage({role: "user", timestamp: 1, content: "Kestrel uses mica."});
+    const {registry, model} = await scriptedRegistry([
+        final({observations: [{note: "Mica", evidence: [0]}]}),
+        final({edits: [{kind: "put", title: "Kestrel", content: "[[missing title]]", evidence: [0]}]}),
+        final({edits: [{kind: "put", title: "Kestrel", content: "[[missing title 2]]", evidence: [0]}]}),
+    ]);
+    const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+    const memory = new MemoryRuntime(path.join(root, "memory"));
+    const settings = {...memory.settings(), maxTurns: 4};
+    memory.save(settings);
+    assert.match(await memory.dream(ctx, {settings, model: "offline/fixture"}), /1 rejected/);
+    const log = rejectionLog(root);
+    assert.deepEqual(log.map(r => [r.event, r.decision, r.rule, r.remainingTurns]), [
+        ["rejected", "revise", "broken link", 2], ["revision", undefined, undefined, 2],
+        ["rejected", "insufficient budget", "broken link", 1], ["pending", undefined, undefined, 1],
+    ]);
+    assert.equal(log.at(-1).reason, "edit validation");
+});
+
+test("reader rejections and a failed revision have distinct pending outcomes", async t => {
+    const {root, main} = fixture(t);
+    main.appendMessage({role: "user", timestamp: 1, content: "Kestrel uses mica."});
+    const {registry, model} = await scriptedRegistry([
+        final({observations: [{note: "Mica", evidence: [99]}]}),
+        final({observations: [{note: "Mica", evidence: [0]}]}),
+        final({edits: [{kind: "put", title: "Kestrel", content: "Silver", evidence: [0]}]}),
+        final({accept: false, reason: "correction", feedback: "private critique"}),
+        final({edits: false}),
+    ]);
+    const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+    const memory = new MemoryRuntime(path.join(root, "memory"));
+    const run = {settings: memory.settings(), model: "offline/fixture"};
+    assert.match(await memory.dream(ctx, run), /1 rejected/);
+    assert.match(await memory.dream(ctx, run), /1 failed/);
+    const pending = rejectionLog(root).filter(r => r.event === "pending");
+    assert.deepEqual(pending.map(r => [r.status, r.reason, r.revisions, r.remainingTurns]), [
+        ["rejected", "read evidence", 0, 7], ["failed", "edit schema", 1, 4],
+    ]);
+    const failure = JSON.parse(readFileSync(path.join(root, "logs", "dream-errors.log"), "utf8"));
+    assert.equal(failure.reason, "edit schema");
+    assert.equal(failure.runStarted, pending[1].runStarted);
+});
 
 test("the editor sees lower limits while full-sized pages and landing text reach review and publication intact", async t => {
     const {root, main} = fixture(t);
@@ -180,6 +254,7 @@ test("a failed edit logs the violated constraint, not the dialogue, generated co
     const memory = new MemoryRuntime(path.join(root, "memory"));
     const run = {settings: memory.settings(), model: "offline/fixture"};
     assert.match(await memory.dream(ctx, run), /1 failed \(1 edit schema\)/);
+    assert.equal(existsSync(path.join(root, "logs", "dream-rejections.log")), false);
     const file = path.join(root, "logs", "dream-errors.log");
     const line = readFileSync(file, "utf8");
     assert.equal(statSync(file).mode & 0o777, 0o600);

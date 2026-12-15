@@ -4,7 +4,7 @@ import {
     createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type Context,
 } from "@earendil-works/pi-ai";
 import {ModelRegistry, ModelRuntime, type ExtensionContext, type UsageRecord} from "@earendil-works/pi-coding-agent";
-import {DreamEditor, DreamRejected, DreamSubmissionFailure} from "../src/memory/DreamEditor.js";
+import {DreamEditor, DreamRejected, DreamSubmissionFailure, type DraftEvent} from "../src/memory/DreamEditor.js";
 import {SessionTooLarge} from "../src/memory/MemoryAgent.js";
 import type {Evidence} from "../src/memory/MemoryHistory.js";
 import type {Lookup, Snapshot, Source} from "../src/memory/MemoryStore.js";
@@ -193,6 +193,17 @@ test("empty edits after a rejection cannot turn it into a successful no-change c
     assert.equal(prompt(f.requests[4]).revision.reason, "review loss");
 });
 
+test("an unchanged invalid draft is diagnosed separately from running out of turns", async () => {
+    const invalid = {edits: [{...put, content: "See [[Missing]]"}]};
+    const f = await fixture([candidates, fetchPage, invalid, invalid]);
+    await assert.rejects(f.propose(8), {reason: "edit validation"});
+    assert.deepEqual(f.events, [
+        {event: "rejected", reason: "edit validation", rule: "broken link", decision: "revise"},
+        {event: "revision"},
+        {event: "rejected", reason: "edit validation", rule: "broken link", decision: "unchanged draft"},
+    ]);
+});
+
 test("a two-response budget can repair a host rejection without review", async () => {
     const fresh = {kind: "put", title: "Project / Uploads", content: put.content, evidence: [3]};
     const f = await fixture([{edits: [{...fresh, content: "See [[Missing]]"}]}, {edits: [fresh]}]);
@@ -273,6 +284,7 @@ async function fixture(script: object[], contextWindow = 32_768) {
     const requests: Context[] = [];
     const usage: UsageRecord[] = [];
     const progress: string[] = [];
+    const events: DraftEvent[] = [];
     registry.streamSimple = (selected, context, options) => {
         assert.equal(selected, model);
         assert.equal(options?.reasoning, "medium");
@@ -299,9 +311,11 @@ async function fixture(script: object[], contextWindow = 32_768) {
         const settings = {model: "offline/dream", thinking: "medium", maxTurns, readers: 4} as const;
         const reading = await editor.extract(ctx, settings, dialogue, signal, onUsage);
         const write = (wiki: Snapshot = snapshot, hints: Lookup[] = [], sourcesFor: (id: string) => Source[] = () => [prior]) =>
-            editor.propose(ctx, settings, wiki, reading, hints, signal, onUsage, phase => progress.push(phase), sourcesFor);
+            editor.propose(ctx, settings, wiki, reading, hints, signal, onUsage, {
+                report: phase => progress.push(phase), sourcesFor, onDraft: event => events.push(event),
+            });
         return {reading, write};
     };
     const propose = async (maxTurns: number, dialogue = entries) => (await extract(maxTurns, dialogue)).write();
-    return {extract, propose, requests, usage, progress};
+    return {extract, propose, requests, usage, progress, events};
 }

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {test, type TestContext} from "node:test";
-import {applyChanges, MemoryStore, PrivateSourceError, type Change, type Lookup, type Source} from "../src/memory/MemoryStore.js";
+import {applyChanges, MemoryStore, PrivateSourceError, WikiValidationError, type Change, type Lookup, type Source} from "../src/memory/MemoryStore.js";
 import {SqliteDatabase} from "../src/storage/sqlite.js";
 import {mockIsolatedDatabaseOpens} from "./fixtures/IsolatedTestDatabase.js";
 
@@ -285,6 +285,23 @@ test("checkpoint-only batches persist exact fingerprints and roll back all progr
     assert.equal(reopened.processed(changed), true);
     assert.equal(reopened.processed(source), true, "different versions of one entry retain independent checkpoints");
     assert.deepEqual(reopened.snapshot().pages, []);
+});
+
+test("wiki validation rules identify failures without including submitted text", () => {
+    const base = {revision: 0, landing: "", pages: []};
+    const cases: [string, WikiValidationError["rule"]][] = [
+        ["[[Missing title]]", "broken link"],
+        ["[[Incomplete", "malformed link"],
+        ["invalid\0text", "invalid text"],
+        ["x".repeat(2501), "content length"],
+    ];
+    for (const [content, rule] of cases) {
+        assert.throws(() => applyChanges(base, [{kind: "put", title: "Submitted title", content}]), (error: unknown) => {
+            assert.ok(error instanceof WikiValidationError);
+            assert.equal(error.rule, rule);
+            return true;
+        });
+    }
 });
 
 test("bad references or size violations never partially publish edits or checkpoints", t => {

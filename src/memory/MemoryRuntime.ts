@@ -17,7 +17,6 @@ const DEFAULT_READERS = 4;
 const settingsSchema = Type.Object({
     model: Type.String({maxLength: 512}),
     thinking: Type.Union([Type.Literal("low"), Type.Literal("medium"), Type.Literal("high")]),
-    maxTurns: Type.Integer({minimum: 2, maximum: 32}),
     readers: Type.Integer({minimum: 1, maximum: MAX_DREAM_READERS}),
 }, {additionalProperties: false});
 export type MemorySettings = Static<typeof settingsSchema>;
@@ -41,12 +40,13 @@ export type DreamRun = {
 };
 
 function decode(value: unknown): MemorySettings {
-    // Older files stored a lookup switch and used an empty model until a user picked one.
-    if (value && typeof value === "object" && "enabled" in value && typeof value.enabled === "boolean") {
-        const {enabled, ...settings} = value;
+    // Drop retired settings on read so existing model and reader choices survive the upgrade.
+    if (value && typeof value === "object") {
+        const settings: Record<string, unknown> = {readers: DEFAULT_READERS, ...value};
+        if (typeof settings.enabled === "boolean") delete settings.enabled;
+        delete settings.maxTurns;
         value = settings;
     }
-    if (value && typeof value === "object" && !("readers" in value)) value = {...value, readers: DEFAULT_READERS};
     if (!Check(settingsSchema, value)) throw new Error("Invalid dream settings.");
     return {...value, model: value.model || AUTO_SUBAGENT_MODEL};
 }
@@ -61,7 +61,7 @@ export class MemoryRuntime {
         private readonly editor = new DreamEditor(),
     ) {
         this.file = new JsonDefaultsFile<MemorySettings>(path.join(directory, "settings.json"), "memory settings", decode,
-            () => ({model: AUTO_SUBAGENT_MODEL, thinking: "medium", maxTurns: 8, readers: DEFAULT_READERS}));
+            () => ({model: AUTO_SUBAGENT_MODEL, thinking: "medium", readers: DEFAULT_READERS}));
     }
 
     settings(): MemorySettings {
@@ -114,8 +114,7 @@ export class MemoryRuntime {
         if (!model || model === AUTO_SUBAGENT_MODEL || (settings.model !== AUTO_SUBAGENT_MODEL && settings.model !== model)) {
             throw new Error("Dream model not resolved.");
         }
-        if (current.model !== settings.model || current.thinking !== settings.thinking || current.maxTurns !== settings.maxTurns
-            || current.readers !== settings.readers) {
+        if (current.model !== settings.model || current.thinking !== settings.thinking || current.readers !== settings.readers) {
             throw new Error("Dream settings changed. Run again to use the new settings.");
         }
     }
@@ -166,7 +165,7 @@ export class MemoryRuntime {
         };
         const readers = new DreamReaders(sessions, settings.readers, signal, async (session, taskSignal) => {
             const entries = await readHistorySession(store, session, taskSignal);
-            if (!entries.length) return {entries};
+            if (!entries.length) return {entries, observations: []};
             taskSignal.throwIfAborted();
             this.checkSettings(run);
             return this.editor.extract(ctx, settings, entries, taskSignal, usage(session));
@@ -180,7 +179,7 @@ export class MemoryRuntime {
                 current = {phase: "Reading", completed, total: sessions.length, etaSeconds};
                 report();
                 const log = new DreamSessionLog(this.directory, progress.started, settings.model, completed + 1,
-                    () => settings.maxTurns - progress.turns(session));
+                    () => progress.responses(session));
                 let outcome: SessionOutcome = "stopped";
                 try {
                     const reading = await readers.take(session);
@@ -248,7 +247,7 @@ class DreamProgress {
     private repeatedSubmission?: {reason: string; count: number};
     private readonly rejections = new Map<string, number>();
     private readonly failureReasons = new Map<string, number>();
-    private readonly costs = new WeakMap<HistorySession, {tokens: number; turns: number}>();
+    private readonly costs = new WeakMap<HistorySession, {tokens: number; responses: number}>();
     private committedTokens = 0;
     private learned = 0;
     private changes = 0;
@@ -256,14 +255,14 @@ class DreamProgress {
 
     charge(session: HistorySession, tokens: number): void {
         this.tokens += tokens;
-        const cost = this.costs.get(session) ?? {tokens: 0, turns: 0};
+        const cost = this.costs.get(session) ?? {tokens: 0, responses: 0};
         cost.tokens += tokens;
-        cost.turns++;
+        cost.responses++;
         this.costs.set(session, cost);
     }
 
-    turns(session: HistorySession): number {
-        return this.costs.get(session)?.turns ?? 0;
+    responses(session: HistorySession): number {
+        return this.costs.get(session)?.responses ?? 0;
     }
 
     defer(issue: DreamDeferral): void {
@@ -285,7 +284,7 @@ class DreamProgress {
             throw new Error("Three sessions timed out in a row. Check the provider before resuming.");
         }
         if (this.repeatedSubmission && this.repeatedSubmission.count >= 5) {
-            throw new Error(`Five consecutive invalid model responses (${this.repeatedSubmission.reason}). Check the model and budget before resuming.`);
+            throw new Error(`Five consecutive invalid model responses (${this.repeatedSubmission.reason}). Check the model before resuming.`);
         }
     }
 

@@ -9,12 +9,11 @@ import {chooseFromCatalog} from "../tui/SettingsChoice.js";
 
 const WIDGET = "pi.lot-dreaming";
 const ACTIONS = ["dream", "cancel", "config", "status", "history"];
-const CONFIG = ["model", "level", "budget", "readers"];
+const CONFIG = ["model", "level", "readers"];
 const LEVELS: MemorySettings["thinking"][] = ["low", "medium", "high"];
-const BUDGETS = Array.from({length: 31}, (_, index) => String(index + 2));
 const READERS = Array.from({length: MAX_DREAM_READERS}, (_, index) => String(index + 1));
 const USAGE = "Usage: /memory [dream|cancel|config|status|history]\n"
-    + `       /memory config [model [auto|provider/model]|level [low|medium|high]|budget [2–32]|readers [1–${MAX_DREAM_READERS}]]`;
+    + `       /memory config [model [auto|provider/model]|level [low|medium|high]|readers [1–${MAX_DREAM_READERS}]]`;
 
 export class MemoryCommand {
     private registered = false;
@@ -91,7 +90,6 @@ export class MemoryCommand {
         return chooseFromCatalog(ctx, "Memory · Config", [
             {value: "model", label: "Model", description: plain(settings.model)},
             {value: "level", label: "Reasoning level", description: settings.thinking},
-            {value: "budget", label: "Budget", description: `${settings.maxTurns} turns per session`},
             {value: "readers", label: "Readers", description: `${settings.readers} in parallel`},
         ]);
     }
@@ -112,11 +110,6 @@ export class MemoryCommand {
             const thinking = LEVELS.find((option) => option === level);
             if (!thinking) throw new Error("Choose low, medium or high.");
             next.thinking = thinking;
-        } else if (action === "budget") {
-            const budget = value || await chooseFromCatalog(ctx, "Maximum turns per session", BUDGETS, String(settings.maxTurns));
-            if (!budget) return;
-            if (!BUDGETS.includes(budget)) throw new Error("Choose 2–32 turns per session.");
-            next.maxTurns = Number(budget);
         } else if (action === "readers") {
             const readers = value || await chooseFromCatalog(ctx, "Parallel readers", READERS, String(settings.readers));
             if (!readers) return;
@@ -196,7 +189,7 @@ export class MemoryCommand {
         const rest = prefix.slice(action.length).trimStart();
         if (rest === setting) return matches(CONFIG, rest, "config ");
         const values = setting === "model" ? [AUTO_SUBAGENT_MODEL, ...this.models()]
-            : setting === "level" ? LEVELS : setting === "budget" ? BUDGETS : setting === "readers" ? READERS : [];
+            : setting === "level" ? LEVELS : setting === "readers" ? READERS : [];
         return matches(values, rest.slice(setting.length).trimStart(), `config ${setting} `);
     }
 }
@@ -206,7 +199,7 @@ function matches(values: string[], prefix: string, start = "") {
 }
 
 function describe(settings: MemorySettings): string {
-    return `${settings.model} · ${settings.thinking} reasoning · ${settings.maxTurns} turns per session`
+    return `${settings.model} · ${settings.thinking} reasoning`
         + ` · ${settings.readers} ${settings.readers === 1 ? "reader" : "readers"}`;
 }
 

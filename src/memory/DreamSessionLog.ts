@@ -15,7 +15,7 @@ export class DreamSessionLog {
         private readonly started: number,
         private readonly model: string,
         private readonly position: number,
-        private readonly remaining: () => number,
+        private readonly responses: () => number,
     ) {}
 
     draft(event: DraftEvent): void {
@@ -49,7 +49,7 @@ export class DreamSessionLog {
         const directory = path.join(path.dirname(this.directory), "logs");
         const record = {
             time: new Date().toISOString(), runStarted: new Date(this.started).toISOString(),
-            model: this.model, position: this.position, remainingTurns: this.remaining(), revisions: this.revisions,
+            model: this.model, position: this.position, responses: this.responses(), revisions: this.revisions,
             ...detail,
         };
         try {

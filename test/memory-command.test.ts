@@ -23,7 +23,7 @@ async function harness(t: TestContext) {
     const pi = await createNativeExtensionApi();
     const register = t.mock.method(pi, "registerCommand");
     const runtime = new MemoryRuntime("unused");
-    let settings: MemorySettings = {model: "auto", thinking: "medium", maxTurns: 8, readers: 4};
+    let settings: MemorySettings = {model: "auto", thinking: "medium", readers: 4};
     t.mock.method(runtime, "settings", () => ({...settings}));
     const save = t.mock.method(runtime, "save", (next: MemorySettings) => { settings = next; });
     t.mock.method(runtime, "overview", () => ({memory: "Memory · 4 pages", last: "Latest dream"}));
@@ -77,13 +77,12 @@ test("/memory status, history and nested completions never start work", async (t
     const complete = async (prefix: string) => (await h.command.getArgumentCompletions!(prefix))?.map(({value}) => value);
     assert.deepEqual(await complete(""), ["dream", "cancel", "config", "status", "history"]);
     assert.deepEqual(await complete("d"), ["dream"]);
-    assert.deepEqual(await complete("config "), ["config model", "config level", "config budget", "config readers"]);
+    assert.deepEqual(await complete("config "), ["config model", "config level", "config readers"]);
     assert.deepEqual(await complete("config re"), ["config readers"]);
     assert.deepEqual(await complete("config model "), ["config model auto", "config model local/one", "config model other/org/two"]);
     assert.deepEqual(await complete("config level m"), ["config level medium"]);
-    assert.deepEqual(await complete("config budget 32"), ["config budget 32"]);
     assert.deepEqual(await complete("config readers "), Array.from({length: 8}, (_, i) => `config readers ${i + 1}`));
-    for (const prefix of ["r", "model ", "dream ", "config dream ", "config readers 9", "config level high "]) {
+    for (const prefix of ["r", "model ", "dream ", "config dream ", "config budget ", "config readers 9", "config level high "]) {
         assert.deepEqual(await complete(prefix), [], prefix);
     }
     const browsing = h.invoke();
@@ -99,7 +98,7 @@ test("/memory status, history and nested completions never start work", async (t
     await h.invoke("history");
     assert.equal(h.notifications.at(-1)?.message, "Latest dream\nEarlier dream");
     await h.invoke("status");
-    assert.match(h.notifications.at(-1)!.message, /4 pages\nauto · medium reasoning · 8 turns per session · 4 readers\nLatest dream/);
+    assert.match(h.notifications.at(-1)!.message, /4 pages\nauto · medium reasoning · 4 readers\nLatest dream/);
     h.ctx.mode = "rpc";
     await h.invoke();
     assert.deepEqual(h.notifications.at(-1), h.notifications.at(-2));
@@ -113,7 +112,8 @@ test("searchable catalogs save on Enter, not on highlight, Escape or a stale sel
     const selecting = h.invoke();
     type(await h.picker(), "config" + enter);
     const config = await h.picker();
-    assert.match(text(config), /Model.*auto.*Reasoning level.*medium.*Budget.*8 turns per session.*Readers.*4 in parallel/s);
+    assert.match(text(config), /Model.*auto.*Reasoning level.*medium.*Readers.*4 in parallel/s);
+    assert.doesNotMatch(text(config), /Budget|turns per session/);
     type(config, "model" + enter);
     const models = await h.picker();
     assert.match(text(models), /→ ✓ auto/);
@@ -134,26 +134,21 @@ test("searchable catalogs save on Enter, not on highlight, Escape or a stale sel
     assert.match(text(levels), /→ ✓ medium/);
     type(levels, "high" + enter);
     await level;
-    const budget = h.invoke("config budget");
-    const budgets = await h.picker();
-    assert.match(text(budgets), /→ ✓ 8/);
-    type(budgets, "32" + enter);
-    await budget;
     const readers = h.invoke("config");
     type(await h.picker(), "readers" + enter);
     const counts = await h.picker();
     assert.match(text(counts), /→ ✓ 4/);
     type(counts, "8" + enter);
     await readers;
-    assert.deepEqual(h.runtime.settings(), {model: "other/org/two", thinking: "high", maxTurns: 32, readers: 8});
+    assert.deepEqual(h.runtime.settings(), {model: "other/org/two", thinking: "high", readers: 8});
     assert.match(h.notifications.at(-1)!.message, /Saved .*8 readers/);
-    const stale = h.invoke("config budget");
+    const stale = h.invoke("config readers");
     const picker = await h.picker();
     await h.invoke("config model auto");
-    type(picker, "16" + enter);
+    type(picker, "6" + enter);
     await stale;
     assert.match(h.notifications.at(-1)!.message, /settings changed/i);
-    assert.deepEqual(h.runtime.settings(), {model: "auto", thinking: "high", maxTurns: 32, readers: 8});
+    assert.deepEqual(h.runtime.settings(), {model: "auto", thinking: "high", readers: 8});
     assert.equal(h.resolve.mock.callCount(), 0);
     assert.equal(h.dream.mock.callCount(), 0);
 });
@@ -166,7 +161,7 @@ test("/memory dream immediately resolves MAX once and passes the unchanged setti
     const [ctx, run] = h.dream.mock.calls[0].arguments;
     assert.equal(ctx, h.ctx);
     assert.equal(run.model, "local/one");
-    assert.deepEqual(run.settings, {model: "auto", thinking: "medium", maxTurns: 8, readers: 4});
+    assert.deepEqual(run.settings, {model: "auto", thinking: "medium", readers: 4});
     assert.equal(h.screens.length, 0);
     await setImmediate();
     assert.deepEqual(h.widgets, ["pi.lot-dreaming", undefined]);
@@ -197,7 +192,6 @@ test("menu Dream updates one bottom widget, leaving the editor free; Cancel keep
     const h = await harness(t);
     await h.invoke("config model other/org/two");
     await h.invoke("config level low");
-    await h.invoke("config budget 2");
     await h.invoke("config readers 1");
     h.notifications.length = 0;
     let finish!: (summary: string) => void;
@@ -212,7 +206,7 @@ test("menu Dream updates one bottom widget, leaving the editor free; Cancel keep
     assert.equal(h.dream.mock.callCount(), 1);
     const [, run] = h.dream.mock.calls[0].arguments;
     assert.equal(run.model, "other/org/two");
-    assert.deepEqual(run.settings, {model: "other/org/two", thinking: "low", maxTurns: 2, readers: 1});
+    assert.deepEqual(run.settings, {model: "other/org/two", thinking: "low", readers: 1});
     assert.match(h.row(), /Dreaming.*2\/5.*Editing.*other\/org\/two/);
     assert.equal(h.screens.length, 0);
     const renders = h.renders();
@@ -286,7 +280,7 @@ test("shutdown aborts and drains the run before teardown without notifying the n
 test("invalid arguments, non-terminal runs and unavailable pins fail without automatic fallback", async (t) => {
     const h = await harness(t);
     for (const arg of ["run", "dream yes", "model local/one", "level high", "budget 7", "readers 1", "config dream",
-        "config model local", "config level max", "config budget 1", "config budget 33", "config budget 2.5",
+        "config model local", "config level max", "config budget 8",
         "config readers 0", "config readers 9", "config readers 1.5", "config readers 2 extra"]) {
         await h.invoke(arg);
         assert.equal(h.notifications.pop()?.severity, "error", arg);

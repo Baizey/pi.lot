@@ -37,11 +37,9 @@ export type MemoryAgentOptions<T> = {
     prompt: string;
     tools: ToolDefinition<any, any>[];
     signal: AbortSignal;
-    maxTurns: number;
-    dreamPhase?: DreamPhase;
     onUsage?: (record: UsageRecord) => void;
     submit: {description: string; parameters: TSchema; promptParameters?: TSchema; accept: (input: any) => T};
-};
+} & ({dreamPhase: DreamPhase; maxTurns?: never} | {dreamPhase?: never; maxTurns: number});
 
 const TIMEOUT_MS = 120_000;
 const MAX_DREAM_RESPONSE_MS = 10 * 60_000;
@@ -52,7 +50,7 @@ const NAVIGATION = new Set(["memory_overview", "memory_search", "memory_fetch"])
 export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T> {
     const {model, registry, thinkingLevel, maxTurns, dreamPhase, submit} = opts;
     opts.signal.throwIfAborted();
-    if (!Number.isSafeInteger(maxTurns) || maxTurns < 1) throw new Error("Invalid memory agent turn limit");
+    if (!dreamPhase && (!Number.isSafeInteger(maxTurns) || maxTurns < 1)) throw new Error("Invalid lookup turn limit");
     if (!registry.find(model.provider, model.id)) {
         throw new Error(`Memory model unavailable: ${model.provider}/${model.id}`);
     }
@@ -63,11 +61,11 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
         // Navigation uses host-bound reads, never a worker session. Agent-core omits the fifth (session) argument.
         return {name, label, description, parameters, execute: execute as AgentTool<any>["execute"]};
     });
-    let turns = 0;
-    const finalOnly = () => dreamPhase !== undefined && (!tools.length || turns + 1 === maxTurns);
+    let lookupTurns = 0;
     const system = [
         opts.system,
-        finalOnly() ? FINAL_ONLY : `You have at most ${maxTurns} model responses, including the final response.`,
+        ...(!tools.length ? [FINAL_ONLY] : []),
+        ...(!dreamPhase ? [`You have at most ${maxTurns} model responses, including the final response.`] : []),
         submit.description,
         "Finish with only a JSON value matching this schema. No markdown, commentary or tool calls in the final response.",
         JSON.stringify(submit.promptParameters ?? submit.parameters),
@@ -100,18 +98,10 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
         const run = runAgentLoop([
             {role: "system", content: system, timestamp: Date.now()},
             {role: "user", content: opts.prompt, timestamp: Date.now()},
-        ], {messages: [], tools: finalOnly() ? [] : tools}, {
+        ], {messages: [], tools}, {
             model, convertToLlm, toolExecution: "sequential",
             reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
             cacheRetention: "none", maxRetries: 0,
-            prepareNextTurn({context}) {
-                if (!finalOnly()) return undefined;
-                // Pi declares removals on the new system message, preserving historical calls and results.
-                return {
-                    context: {...context, tools: []},
-                    messages: [{role: "system", content: FINAL_ONLY, timestamp: Date.now()}],
-                };
-            },
         }, (event) => {
             if (event.type === "turn_start" || event.type === "tool_execution_start") signal.throwIfAborted();
             if (dreamPhase && event.type === "message_update" && !signal.aborted) {
@@ -132,7 +122,9 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
             const calls = content.filter((part) => part.type === "toolCall");
             if (calls.some((call) => !allowed.has(call.name))) throw new InvalidMemorySubmission("tool", "Memory tool not allowed");
             if (calls.length > 8) throw new InvalidMemorySubmission("tool", "Too many memory tool calls in one response");
-            if (++turns >= maxTurns && calls.length) throw new InvalidMemorySubmission("turn limit", "Memory agent turn limit reached");
+            if (!dreamPhase && ++lookupTurns >= maxTurns && calls.length) {
+                throw new InvalidMemorySubmission("turn limit", "Memory lookup turn limit reached");
+            }
         }, signal, (selected, context, options) => {
             signal.throwIfAborted();
             // Check the actual transcript, including tool schemas, fetched pages and prior usage, on every turn.
@@ -149,9 +141,7 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
                 resetIdle();
                 cap = setTimeout(expire, MAX_DREAM_RESPONSE_MS);
             }
-            // Some adapters retain historical declarations even after a tool removal.
-            const toolChoice = finalOnly() && tools.length ? "none" : undefined;
-            return registry.streamSimple(selected, context, {...options, maxTokens, toolChoice});
+            return registry.streamSimple(selected, context, {...options, maxTokens});
         });
         const messages = await Promise.race([run, cancelled]).catch(error => {
             // Some providers reject the stream with their own AbortError before our fallback.

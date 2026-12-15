@@ -29,6 +29,7 @@ function rejectionLog(root: string) {
     const text = readFileSync(file, "utf8");
     assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.doesNotMatch(text, /private-main-session|private critique|Kestrel|mica|cost estimate|Silver|missing title/i);
+    assert.doesNotMatch(text, /remainingTurns|insufficient budget/);
     return text.trim().split("\n").map(line => JSON.parse(line));
 }
 
@@ -117,10 +118,10 @@ test("private-source and review feedback stay local; only the corrected draft is
     assert.doesNotMatch(JSON.stringify([requests[3], requests[5], result, memory.history()]), /private-main-session|cost estimate/);
     assert.doesNotMatch(result, /rejected|failed/);
     const records = rejectionLog(root);
-    assert.deepEqual(records.map(r => [r.event, r.reason, r.revisions, r.remainingTurns]), [
-        ["rejected", "private source", 0, 6], ["revision", undefined, 1, 6],
+    assert.deepEqual(records.map(r => [r.event, r.reason, r.revisions, r.responses]), [
+        ["rejected", "private source", 0, 2], ["revision", undefined, 1, 2],
         ["rejected", "review unsupported", 1, 4], ["revision", undefined, 2, 4],
-        ["committed", undefined, 2, 2],
+        ["committed", undefined, 2, 6],
     ]);
     assert.ok(records.every(r => r.position === 1 && r.runStarted === records[0].runStarted && r.model === run.model));
     assert.equal(existsSync(path.join(root, "logs", "dream-errors.log")), false);
@@ -171,25 +172,42 @@ for (const outcome of ["repeated veto", "empty revision", "cancellation"]) {
     });
 }
 
-test("budget-limited validation names the rule without exposing page titles or inventing a revision", async t => {
+test("a seventh-response veto still gets a revised draft and independent review before publication", async t => {
     const {root, main} = fixture(t);
     main.appendMessage({role: "user", timestamp: 1, content: "Kestrel uses mica."});
-    const {registry, model} = await scriptedRegistry([
-        final({observations: [{note: "Mica", evidence: [0]}]}),
-        final({edits: [{kind: "put", title: "Kestrel", content: "[[missing title]]", evidence: [0]}]}),
-        final({edits: [{kind: "put", title: "Kestrel", content: "[[missing title 2]]", evidence: [0]}]}),
+    const put = {kind: "put", title: "Kestrel", content: "Kestrel uses mica.", evidence: [0]};
+    const draft = (content: string) => final({edits: [{...put, content}]});
+    const feedback = "Remove the unsupported cost estimate.";
+    const {registry, model, requests} = await scriptedRegistry([
+        final({observations: [{note: put.content, evidence: [0]}]}),
+        draft("Kestrel uses [[missing title]]."), draft("Kestrel uses [[missing title 2]]."),
+        draft("Kestrel uses silver."), final({accept: false, reason: "correction"}),
+        draft("Kestrel uses mica costing $99."), final({accept: false, reason: "unsupported", feedback}),
+        draft(put.content), final({accept: true}),
     ]);
     const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
     const memory = new MemoryRuntime(path.join(root, "memory"));
-    const settings = {...memory.settings(), maxTurns: 4};
-    memory.save(settings);
-    assert.match(await memory.dream(ctx, {settings, model: "offline/fixture"}), /1 rejected/);
+    const result = await memory.dream(ctx, {settings: memory.settings(), model: "offline/fixture"});
+    assert.match(result, /1 session processed.*1 memory change.*18 tokens/);
+    assert.doesNotMatch(result, /rejected|failed/);
+    assert.equal(requests.length, 9);
+    assert.equal(prompt(requests[7]).revision.feedback, feedback);
+    assert.deepEqual(prompt(requests[8]).evidence, prompt(requests[0]).evidence);
+    assert.deepEqual(prompt(requests[8]).edits, [put]);
+    assert.doesNotMatch(JSON.stringify(requests[8]), /cost estimate|\$99|missing title|silver/i);
+    const {wiki} = published(memory);
+    assert.equal(wiki.revision, 1);
+    assert.equal(wiki.pages[0].content, put.content);
     const log = rejectionLog(root);
-    assert.deepEqual(log.map(r => [r.event, r.decision, r.rule, r.remainingTurns]), [
+    assert.deepEqual(log.map(r => [r.event, r.decision, r.rule, r.responses]), [
         ["rejected", "revise", "broken link", 2], ["revision", undefined, undefined, 2],
-        ["rejected", "insufficient budget", "broken link", 1], ["pending", undefined, undefined, 1],
+        ["rejected", "revise", "broken link", 3], ["revision", undefined, undefined, 3],
+        ["rejected", "revise", undefined, 5], ["revision", undefined, undefined, 5],
+        ["rejected", "revise", undefined, 7], ["revision", undefined, undefined, 7],
+        ["committed", undefined, undefined, 9],
     ]);
-    assert.equal(log.at(-1).reason, "edit validation");
+    assert.equal(log.at(-3).reason, "review unsupported");
+    assert.equal(log.at(-1).revisions, 4);
 });
 
 test("reader rejections and a failed revision have distinct pending outcomes", async t => {
@@ -208,11 +226,13 @@ test("reader rejections and a failed revision have distinct pending outcomes", a
     assert.match(await memory.dream(ctx, run), /1 rejected/);
     assert.match(await memory.dream(ctx, run), /1 failed/);
     const pending = rejectionLog(root).filter(r => r.event === "pending");
-    assert.deepEqual(pending.map(r => [r.status, r.reason, r.revisions, r.remainingTurns]), [
-        ["rejected", "read evidence", 0, 7], ["failed", "edit schema", 1, 4],
+    assert.deepEqual(pending.map(r => [r.status, r.reason, r.revisions, r.responses]), [
+        ["rejected", "read evidence", 0, 1], ["failed", "edit schema", 1, 4],
     ]);
     const failure = JSON.parse(readFileSync(path.join(root, "logs", "dream-errors.log"), "utf8"));
     assert.equal(failure.reason, "edit schema");
+    assert.equal(failure.responses, 4);
+    assert.ok(!("remainingTurns" in failure));
     assert.equal(failure.runStarted, pending[1].runStarted);
 });
 

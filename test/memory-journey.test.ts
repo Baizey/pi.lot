@@ -86,12 +86,32 @@ test("a resumed session's correction reaches a cited answer without exposing its
     for (const value of Object.values(source)) assert.ok(!exposed.includes(value));
 });
 
+test("the editor advertises 2000 characters but a 2500-character page reaches review and publication intact", async t => {
+    const {root, main} = fixture(t);
+    const content = "Kestrel uses a mica gate.".padEnd(2500, "x");
+    main.appendMessage({role: "user", timestamp: 1, content});
+    const edits = [{kind: "put", title: "Kestrel", content, evidence: [0]}];
+    const {registry, model, requests} = await scriptedRegistry([
+        final({observations: [{note: "Kestrel uses a mica gate.", evidence: [0]}]}),
+        final({edits}), final({accept: true}),
+    ]);
+    const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+    const memory = new MemoryRuntime(path.join(root, "memory"));
+    await memory.dream(ctx, {settings: memory.settings(), model: "offline/fixture"});
+
+    const system = getCurrentSystemPrompt(requests[1].messages);
+    assert.match(system, /\b2000\b/);
+    assert.doesNotMatch(system, /\b2500\b/);
+    assert.deepEqual(prompt(requests[2]).edits, edits);
+    assert.equal(published(memory).wiki.pages[0].content, content);
+});
+
 test("a failed edit logs the violated constraint, not the dialogue, generated content or private source", async t => {
     const {root, main} = fixture(t);
     main.appendMessage({role: "user", timestamp: 1, content: "private dialogue"});
     const {registry, model} = await scriptedRegistry([
         final({observations: [{note: "private note", evidence: [0]}]}),
-        final({edits: [{kind: "put", title: "private title", content: "private".padEnd(2001, "x"), evidence: [0]}]}),
+        final({edits: [{kind: "put", title: "private title", content: "private".padEnd(2501, "x"), evidence: [0]}]}),
     ]);
     const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
     const memory = new MemoryRuntime(path.join(root, "memory"));
@@ -105,7 +125,7 @@ test("a failed edit logs the violated constraint, not the dialogue, generated co
     assert.equal(record.reason, "edit schema");
     assert.equal(record.position, 1);
     assert.equal(record.model, run.model);
-    assert.deepEqual(record.issues, ["/edits/0/content maxLength 2000 (got 2001)"]);
+    assert.deepEqual(record.issues, ["/edits/0/content maxLength 2500 (got 2501)"]);
 });
 
 function published(memory: MemoryRuntime) {

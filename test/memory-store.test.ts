@@ -291,7 +291,7 @@ test("bad references or size violations never partially publish edits or checkpo
     const store = fixture(t).open();
     store.publish(0, [
         {kind: "put", title: "A", content: "ok"},
-        {kind: "put", title: "B", content: "[[A]]".repeat(400)},
+        {kind: "put", title: "B", content: "[[A]]".repeat(500)},
         {kind: "landing", content: "[[A]]"},
     ]);
     const base = store.snapshot();
@@ -306,8 +306,8 @@ test("bad references or size violations never partially publish edits or checkpo
         [{kind: "put", title: "C", content: "[[A"}, /Malformed/],
         [{kind: "put", title: " ", content: "bad title"}, /title/],
         [{kind: "put", title: "x".repeat(101), content: ""}, /100/],
-        [{kind: "put", title: "C", content: "x".repeat(2001)}, /2000/],
-        [{kind: "put", id, title: "Longer", content: "ok"}, /2000/],
+        [{kind: "put", title: "C", content: "x".repeat(2501)}, /2500/],
+        [{kind: "put", id, title: "Longer", content: "ok"}, /2500/],
         [{kind: "landing", content: "x".repeat(4001)}, /4000/],
     ];
     for (const [change, error] of invalid) {

@@ -40,7 +40,7 @@ export type MemoryAgentOptions<T> = {
     maxTurns: number;
     dreamPhase?: DreamPhase;
     onUsage?: (record: UsageRecord) => void;
-    submit: {description: string; parameters: TSchema; accept: (input: any) => T};
+    submit: {description: string; parameters: TSchema; promptParameters?: TSchema; accept: (input: any) => T};
 };
 
 const TIMEOUT_MS = 120_000;
@@ -70,7 +70,7 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
         finalOnly() ? FINAL_ONLY : `You have at most ${maxTurns} model responses, including the final response.`,
         submit.description,
         "Finish with only a JSON value matching this schema. No markdown, commentary or tool calls in the final response.",
-        JSON.stringify(submit.parameters),
+        JSON.stringify(submit.promptParameters ?? submit.parameters),
     ].join("\n");
 
     const deadline = new AbortController();

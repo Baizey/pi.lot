@@ -22,7 +22,7 @@ export class PrivateSourceError extends Error {
     }
 }
 
-export const PAGE_LIMITS = {title: 100, body: 2_000, landing: 4_000} as const;
+export const PAGE_LIMITS = {title: 100, body: 2_500, landing: 4_000} as const;
 const MAX_PAGES = 500;
 const MAX_LOOKUPS = 500;
 const MAX_PURPOSE = 500;

@@ -142,11 +142,12 @@ for (const outcome of ["unchanged veto", "cancellation"]) {
     });
 }
 
-test("the editor advertises 2000 characters but a 2500-character page reaches review and publication intact", async t => {
+test("the editor sees lower limits while full-sized pages and landing text reach review and publication intact", async t => {
     const {root, main} = fixture(t);
     const content = "Kestrel uses a mica gate.".padEnd(2500, "x");
     main.appendMessage({role: "user", timestamp: 1, content});
-    const edits = [{kind: "put", title: "Kestrel", content, evidence: [0]}];
+    const landing = "[[Kestrel]]".padEnd(5000, "x");
+    const edits = [{kind: "put", title: "Kestrel", content, evidence: [0]}, {kind: "landing", content: landing}];
     const {registry, model, requests} = await scriptedRegistry([
         final({observations: [{note: "Kestrel uses a mica gate.", evidence: [0]}]}),
         final({edits}), final({accept: true}),
@@ -157,9 +158,12 @@ test("the editor advertises 2000 characters but a 2500-character page reaches re
 
     const system = getCurrentSystemPrompt(requests[1].messages);
     assert.match(system, /\b2000\b/);
-    assert.doesNotMatch(system, /\b2500\b/);
+    assert.match(system, /\b4000\b/);
+    assert.doesNotMatch(system, /\b(2500|5000)\b/);
     assert.deepEqual(prompt(requests[2]).edits, edits);
-    assert.equal(published(memory).wiki.pages[0].content, content);
+    const {wiki} = published(memory);
+    assert.equal(wiki.pages[0].content, content);
+    assert.equal(wiki.landing, landing);
 });
 
 test("a failed edit logs the violated constraint, not the dialogue, generated content or private source", async t => {
@@ -167,7 +171,10 @@ test("a failed edit logs the violated constraint, not the dialogue, generated co
     main.appendMessage({role: "user", timestamp: 1, content: "private dialogue"});
     const {registry, model} = await scriptedRegistry([
         final({observations: [{note: "private note", evidence: [0]}]}),
-        final({edits: [{kind: "put", title: "private title", content: "private".padEnd(2501, "x"), evidence: [0]}]}),
+        final({edits: [
+            {kind: "put", title: "private title", content: "private".padEnd(2501, "x"), evidence: [0]},
+            {kind: "landing", content: "private".padEnd(5001, "x")},
+        ]}),
     ]);
     const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
     const memory = new MemoryRuntime(path.join(root, "memory"));
@@ -181,7 +188,10 @@ test("a failed edit logs the violated constraint, not the dialogue, generated co
     assert.equal(record.reason, "edit schema");
     assert.equal(record.position, 1);
     assert.equal(record.model, run.model);
-    assert.deepEqual(record.issues, ["/edits/0/content maxLength 2500 (got 2501)"]);
+    assert.deepEqual(record.issues, [
+        "/edits/0/content maxLength 2500 (got 2501)",
+        "/edits/1/content maxLength 5000 (got 5001)",
+    ]);
 });
 
 function published(memory: MemoryRuntime) {

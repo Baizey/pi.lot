@@ -57,6 +57,7 @@ The host checks citations against fetched pages. The librarian and dreamer canno
 - Each dream response may take up to ten minutes, but two minutes without streamed text, reasoning or tool-call progress time it out. Each navigation turn gets its own timer. Librarian lookups still have a two-minute overall deadline.
 - To limit spending during a persistent problem, the run stops after three consecutive session timeouts or five consecutive sessions with the same model output error in the same phase. Review vetoes do not count as output errors. No session is automatically retried within the run.
 - The progress row and `/memory history` count **rejected** and **failed** separately. A reviewer veto or a proposal blocked by evidence, wiki or privacy checks is rejected, not failed. A timeout or unusable model response counts as failed. History includes phase and reason (e.g. `review unsupported` versus `edit timeout`) without storing model responses.
+- Each failed session appends a line to `~/.pilot/logs/dream-errors.log` as the run progresses. Schema errors include the field and constraint, not the submitted value. The position is the number on the progress row, not a session ID. Rejections are not errors.
 - **Unfinished** includes speculative work that never reached publication. Reported tokens on uncommitted sessions are part of the total, not an additional charge. A provider may not report usage for a stalled response. If the provider struggles with parallel requests, try `/memory config readers 1` before resuming.
 
 ## Pages and links

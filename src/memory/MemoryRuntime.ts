@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type {ExtensionContext, UsageRecord} from "@earendil-works/pi-coding-agent";
 import {Type, type Static} from "typebox";
@@ -203,6 +204,7 @@ export class MemoryRuntime {
                     const deferred = dreamDeferral(error);
                     if (!deferred) throw error;
                     progress.defer(deferred);
+                    if (deferred.kind === "failed") this.logFailure(run.model, completed + 1, deferred);
                 }
                 progress.remaining--;
                 if (progress.remaining) progress.checkHealth();
@@ -210,6 +212,31 @@ export class MemoryRuntime {
         } finally {
             // No reader may outlive its SQLite handle, session usage sink or exclusive writer lock.
             await readers.close();
+        }
+    }
+
+    private logFailure(model: string, position: number, failure: Extract<DreamDeferral, {kind: "failed"}>): void {
+        const directory = path.join(path.dirname(this.directory), "logs");
+        const record = {
+            time: new Date().toISOString(), model, position, reason: failure.reason,
+            issues: failure.failure === "submission" ? failure.issues : undefined,
+        };
+        try {
+            fs.mkdirSync(directory, {recursive: true, mode: 0o700});
+            const dir = fs.openSync(directory, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+            try {
+                const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND
+                    | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+                const file = fs.openSync(`/proc/self/fd/${dir}/dream-errors.log`, flags, 0o600);
+                try {
+                    const stat = fs.fstatSync(file);
+                    if (!stat.isFile() || stat.nlink !== 1) return;
+                    if (stat.mode & 0o077) fs.fchmodSync(file, 0o600);
+                    fs.writeSync(file, JSON.stringify(record) + "\n");
+                } finally { fs.closeSync(file); }
+            } finally { fs.closeSync(dir); }
+        } catch {
+            // A missing log must not interrupt the writer or change whether a session is retried.
         }
     }
 }

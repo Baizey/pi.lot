@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import {mkdtempSync, rmSync} from "node:fs";
+import {mkdtempSync, readFileSync, rmSync, statSync} from "node:fs";
 import {tmpdir} from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, {type TestContext} from "node:test";
 import {
     contentText, createAssistantMessageEventStream, getCurrentSystemPrompt, type AssistantMessage, type Context,
 } from "@earendil-works/pi-ai";
@@ -11,7 +11,7 @@ import {memoryTool} from "../src/memory/Librarian.js";
 import {MemoryRuntime} from "../src/memory/MemoryRuntime.js";
 import {recordChildSessionIdentity} from "../src/sessions/SessionIdentity.js";
 
-test("a resumed session's correction reaches a cited answer without exposing its private sources", async t => {
+function fixture(t: TestContext) {
     const root = mkdtempSync(path.join(tmpdir(), "pilot-memory-journey-"));
     const previous = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
@@ -21,6 +21,11 @@ test("a resumed session's correction reaches a cited answer without exposing its
         rmSync(root, {recursive: true, force: true});
     });
     const main = SessionManager.create(root, undefined, {id: "private-main-session"});
+    return {root, main};
+}
+
+test("a resumed session's correction reaches a cited answer without exposing its private sources", async t => {
+    const {root, main} = fixture(t);
     const child = SessionManager.create(root, main.getSessionDir());
     recordChildSessionIdentity(child, {parentAgentIdentifier: main.getSessionId()});
     child.appendMessage({role: "user", timestamp: 1, content: "child-canary: use a brass gate"});
@@ -79,6 +84,28 @@ test("a resumed session's correction reaches a cited answer without exposing its
     const exposed = JSON.stringify([wiki, requests.slice(4), result, missing]);
     assert.doesNotMatch(exposed, /silver gate|child-canary|Correction:/);
     for (const value of Object.values(source)) assert.ok(!exposed.includes(value));
+});
+
+test("a failed edit logs the violated constraint, not the dialogue, generated content or private source", async t => {
+    const {root, main} = fixture(t);
+    main.appendMessage({role: "user", timestamp: 1, content: "private dialogue"});
+    const {registry, model} = await scriptedRegistry([
+        final({observations: [{note: "private note", evidence: [0]}]}),
+        final({edits: [{kind: "put", title: "private title", content: "private".padEnd(2001, "x"), evidence: [0]}]}),
+    ]);
+    const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+    const memory = new MemoryRuntime(path.join(root, "memory"));
+    const run = {settings: memory.settings(), model: "offline/fixture"};
+    assert.match(await memory.dream(ctx, run), /1 failed \(1 edit schema\)/);
+    const file = path.join(root, "logs", "dream-errors.log");
+    const line = readFileSync(file, "utf8");
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.doesNotMatch(line, /private/);
+    const record = JSON.parse(line);
+    assert.equal(record.reason, "edit schema");
+    assert.equal(record.position, 1);
+    assert.equal(record.model, run.model);
+    assert.deepEqual(record.issues, ["/edits/0/content maxLength 2000 (got 2001)"]);
 });
 
 function published(memory: MemoryRuntime) {

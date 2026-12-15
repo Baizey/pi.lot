@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {mkdtempSync, rmSync, writeFileSync} from "node:fs";
+import {mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, {type TestContext} from "node:test";
@@ -192,7 +192,7 @@ test("a correction during inference and copied private IDs both defer the whole 
 });
 
 test("live counts and history distinguish vetoed edits from sessions that failed to produce a submission", async t => {
-    const {ctx, first, session, editor, local, run, updates} = fixture(t);
+    const {directory, ctx, first, session, editor, local, run, updates} = fixture(t);
     for (const saved of [first, session(), session(), session(), session()]) say(saved, "A fact");
     const issues = [
         new DreamRejected("private", "review unsupported"),
@@ -200,9 +200,11 @@ test("live counts and history distinguish vetoed edits from sessions that failed
         new DreamSubmissionFailure("edit", new InvalidMemorySubmission("schema", "private")),
         new MemoryAgentTimeout("review"),
     ];
+    const logFile = path.join(directory, "..", "logs", "dream-errors.log");
     t.mock.method(editor, "propose", async () => {
         const issue = issues.shift();
         if (issue) throw issue;
+        assert.match(readFileSync(logFile, "utf8"), /review timeout/);
         return [];
     });
     const result = await local.dream(ctx, run);
@@ -212,7 +214,22 @@ test("live counts and history distinguish vetoed edits from sessions that failed
         assert.match(report, /2 rejected \(1 review unsupported, 1 edit evidence\).*2 failed \(1 edit schema, 1 review timeout\)/);
         assert.doesNotMatch(report, /private/);
     }
+    const log = readFileSync(logFile, "utf8");
+    assert.doesNotMatch(log, /private/);
+    assert.deepEqual(log.trim().split("\n").map(line => JSON.parse(line).reason), ["edit schema", "review timeout"]);
     assert.match(await local.dream(ctx, run), /4 sessions processed/);
+});
+
+test("an unwritable log cannot turn a deferred failure into a stopped run", async t => {
+    const {directory, ctx, first, session, editor, local, run} = fixture(t);
+    writeFileSync(path.join(directory, "..", "logs"), "not a directory");
+    for (const saved of [first, session()]) say(saved, "A fact");
+    let attempt = 0;
+    t.mock.method(editor, "propose", async () => {
+        if (++attempt === 1) throw new MemoryAgentTimeout("review");
+        return [];
+    });
+    assert.match(await local.dream(ctx, run), /Finished.*1 session processed.*1 failed/);
 });
 
 test("repeated format failures stop spending, but rejections on their merits do not trip the guard", async t => {

@@ -6,6 +6,7 @@ import {
 import type {TSchema} from "typebox";
 import {Check} from "typebox/value";
 import {finalSubmission} from "./finalSubmission.js";
+import {schemaIssues} from "./schemaIssues.js";
 
 export class SessionTooLarge extends Error {
     constructor() {
@@ -22,7 +23,8 @@ export class MemoryAgentTimeout extends Error {
 }
 
 export class InvalidMemorySubmission extends Error {
-    constructor(readonly reason: "format" | "schema" | "turn limit" | "truncated" | "tool", message: string) {
+    constructor(readonly reason: "format" | "schema" | "turn limit" | "truncated" | "tool", message: string,
+        readonly issues?: string[]) {
         super(message);
     }
 }
@@ -166,7 +168,10 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
             // Parser diagnostics may include private model output.
             throw new InvalidMemorySubmission("format", "Invalid memory submission: expected JSON");
         }
-        if (!Check(submit.parameters, input)) throw new InvalidMemorySubmission("schema", "Invalid memory submission: schema mismatch");
+        if (!Check(submit.parameters, input)) {
+            throw new InvalidMemorySubmission("schema", "Invalid memory submission: schema mismatch",
+                dreamPhase ? schemaIssues(submit.parameters, input) : undefined);
+        }
         return submit.accept(input);
     } finally {
         onUsage = undefined;

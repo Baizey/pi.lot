@@ -308,7 +308,7 @@ test("bad references or size violations never partially publish edits or checkpo
         [{kind: "put", title: "x".repeat(101), content: ""}, /100/],
         [{kind: "put", title: "C", content: "x".repeat(2501)}, /2500/],
         [{kind: "put", id, title: "Longer", content: "ok"}, /2500/],
-        [{kind: "landing", content: "x".repeat(4001)}, /4000/],
+        [{kind: "landing", content: "x".repeat(5001)}, /5000/],
     ];
     for (const [change, error] of invalid) {
         assert.throws(() => store.publish(base.revision, [{kind: "put", title: "Other", content: ""}, change], [source]), error);

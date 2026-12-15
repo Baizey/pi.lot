@@ -65,7 +65,7 @@ The host checks citations against fetched pages. The librarian and dreamer canno
 
 Titles such as `Projects / pi.lot / Archival` group related topics by convention. Links use exact titles, for example `[[Decisions / pi.lot / Shutdown latency]]`. Renames update incoming links, including the landing page. Broken links block publication.
 
-Titles are unique and limited to 100 characters. The editor sees a 2,000-character body limit. Validation and storage allow up to 2,500 to accommodate counting errors. The landing page holds up to 4,000 characters. The store permits 500 ordinary pages and 500,000 characters total including titles and landing text. Limits apply after rewriting links. A failed edit does not truncate content.
+Titles are unique and limited to 100 characters. The editor sees limits of 2,000 characters per page body and 4,000 for the landing page. To accommodate counting errors, validation and storage allow up to 2,500 and 5,000 respectively. The store permits 500 ordinary pages and 500,000 characters total including titles and landing text. Limits apply after rewriting links. A failed edit does not truncate content.
 
 ## Usage and privacy
 

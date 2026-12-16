@@ -75,11 +75,15 @@ for both revisions. For a larger workload, place several copies of the archive i
 ```bash
 tree=$(mktemp -d)
 git archive HEAD | tar -x -C "$tree"
-node --import jiti/register scripts/benchmark-sandbox-grep.ts "$tree" 5
+node --import jiti/register scripts/benchmark-sandbox-grep.ts "$tree" 6 --raw-pi
+node --import jiti/register scripts/benchmark-sandbox-grep.ts "$tree" 6
 ```
 
-The script calls the registered Bash tool directly in one Pi session with a memory-only policy database, full network
-inspection and a fresh FUSE mount per command. It discards one warmup, checks the matching lines against host grep
-and verifies mount cleanup. Compare `grepMs` for the recursive search itself and `toolMs` for the full call including
+The first invocation uses Pi's built-in local Bash tool without loading pi.lot. The second uses pi.lot with a memory-only
+policy database, full network inspection and a fresh FUSE mount per command. Run the second invocation again from
+the other checkout after rebuilding its helpers. Copy the benchmark script there if that revision predates it.
+
+Each invocation reuses one Pi session, discards one warmup and checks all matching lines against host grep.
+The pi.lot run also verifies mount cleanup. Compare `grepMs` for the recursive search itself and `toolMs` for the full call including
 setup, output handling and teardown. No model or provider is involved. The separate `scripts/benchmark-sandbox.ts`
 measures setup components without mounting.

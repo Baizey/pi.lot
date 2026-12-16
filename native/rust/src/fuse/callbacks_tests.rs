@@ -275,7 +275,7 @@ fn retained_read_rechecks_a_retargeted_parent_even_when_the_inode_matches() {
 }
 
 #[test]
-fn readdir_filters_only_the_hidden_child_across_different_name_lengths() {
+fn readdir_filters_only_the_hidden_child_even_through_a_directory_alias() {
     unsafe extern "C" fn collect(
         buffer: *mut c_void,
         name: *const c_char,
@@ -293,11 +293,48 @@ fn readdir_filters_only_the_hidden_child_across_different_name_lengths() {
     for name in [b"file-visible".as_slice(), b"\xff"] {
         std::fs::write(directory.join(std::ffi::OsStr::from_bytes(name)), b"").unwrap();
     }
-    let mut names = Vec::<Vec<u8>>::new();
+    symlink(".", OsStr::from_bytes(fixture.created.to_bytes())).unwrap();
+    for path in [&fixture.directory, &fixture.created] {
+        let mut names = Vec::<Vec<u8>>::new();
+        let mut call = Call {
+            path: path.as_ptr(),
+            buffer: std::ptr::addr_of_mut!(names).cast(),
+            filler: Some(collect),
+            ..Call::default()
+        };
+        unsafe {
+            assert_eq!(
+                pilot_fuse_call(&mut fixture.state, Operation::Opendir, &mut call),
+                0
+            );
+            let result = pilot_fuse_call(&mut fixture.state, Operation::Readdir, &mut call);
+            assert_eq!(
+                pilot_fuse_call(&mut fixture.state, Operation::Releasedir, &mut call),
+                0
+            );
+            assert_eq!(result, 0);
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                b".".as_slice(),
+                b"..",
+                b"created",
+                b"file-visible",
+                b"snapshot",
+                b"\xff"
+            ]
+        );
+    }
+}
+
+#[test]
+fn readdir_rechecks_read_permission_after_opendir() {
+    let mut fixture = PolicyOpenFixture::new(Decision::Deny, None, Decision::Allow);
+    fixture.state.load().unwrap();
     let mut call = Call {
         path: fixture.directory.as_ptr(),
-        buffer: std::ptr::addr_of_mut!(names).cast(),
-        filler: Some(collect),
         ..Call::default()
     };
     unsafe {
@@ -305,24 +342,16 @@ fn readdir_filters_only_the_hidden_child_across_different_name_lengths() {
             pilot_fuse_call(&mut fixture.state, Operation::Opendir, &mut call),
             0
         );
-        let result = pilot_fuse_call(&mut fixture.state, Operation::Readdir, &mut call);
+        fixture.publish(2, Decision::Deny, None, Decision::Deny);
+        assert_eq!(
+            pilot_fuse_call(&mut fixture.state, Operation::Readdir, &mut call),
+            -libc::EACCES
+        );
         assert_eq!(
             pilot_fuse_call(&mut fixture.state, Operation::Releasedir, &mut call),
             0
         );
-        assert_eq!(result, 0);
     }
-    names.sort();
-    assert_eq!(
-        names,
-        [
-            b".".as_slice(),
-            b"..",
-            b"file-visible",
-            b"snapshot",
-            b"\xff"
-        ]
-    );
 }
 
 #[test]
@@ -396,6 +425,17 @@ fn denied_ordinary_write_authority_blocks_create_and_truncate() {
     );
     assert!(
         !std::path::Path::new(std::ffi::OsStr::from_bytes(fixture.created.to_bytes())).exists()
+    );
+}
+
+#[test]
+fn allowed_read_observes_a_closed_request_pipe_with_a_live_response_pipe() {
+    let mut fixture = PolicyOpenFixture::new(Decision::Deny, None, Decision::Allow);
+    fixture.state.load().unwrap();
+    drop(fixture.requests.take());
+    assert_eq!(
+        fixture.call(Operation::Open, libc::O_RDONLY),
+        Err(-libc::EACCES)
     );
 }
 

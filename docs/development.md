@@ -84,6 +84,11 @@ policy database, full network inspection and a fresh FUSE mount per command. Run
 the other checkout after rebuilding its helpers. Copy the benchmark script there if that revision predates it.
 
 Each invocation reuses one Pi session, discards one warmup and checks all matching lines against host grep.
-The pi.lot run also verifies mount cleanup. Compare `grepMs` for the recursive search itself and `toolMs` for the full call including
-setup, output handling and teardown. No model or provider is involved. The separate `scripts/benchmark-sandbox.ts`
-measures setup components without mounting.
+The pi.lot run also verifies mount cleanup. No model or provider is involved.
+
+- `grepMs` measures wall time inside Bash. `grepUserMs` and `grepSysMs` report the search process's CPU time.
+  Time waiting for FUSE replies contributes to wall time. The separate filesystem worker's CPU time is excluded.
+- `toolMs` measures the whole Bash call. `outsideGrepMs` subtracts the search time per sample before taking the median
+  and includes setup, output handling and teardown.
+
+The separate `scripts/benchmark-sandbox.ts` measures setup components without mounting.

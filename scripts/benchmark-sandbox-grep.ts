@@ -19,7 +19,7 @@ assert.ok(Number.isSafeInteger(samples) && samples > 0);
 const args = ["-r", "--include=*.ts", "-hF", "--", "NetworkDecision", "."];
 const expected = execFileSync("grep", args, {cwd, encoding: "utf8", env: {...process.env, LC_ALL: "C"}})
     .replace(/\n$/, "").split("\n").sort();
-const command = 'export LC_ALL=C; TIMEFORMAT="GREP_SECONDS %R"; { time grep -r --include="*.ts" -hF -- NetworkDecision .; } 2>&1';
+const command = 'export LC_ALL=C; TIMEFORMAT="GREP_SECONDS %R %U %S"; { time grep -r --include="*.ts" -hF -- NetworkDecision .; } 2>&1';
 const sessionManager: ExtensionToolContext["sessionManager"] = SessionManager.inMemory(cwd);
 const ctx = {cwd, sessionManager, hasUI: false} as ExtensionToolContext;
 
@@ -90,11 +90,14 @@ async function measure(bash: ToolDefinition | ReturnType<typeof createBashToolDe
         assert.ok(data && typeof data === "object" && "output" in data && typeof data.output === "string");
         assert.ok(data.exit_code === 0 && !data.truncated, "Bash failed or truncated the scan");
         const lines = data.output.trimEnd().split("\n");
-        const timing = /^GREP_SECONDS (\d+\.\d+)$/.exec(lines.pop() ?? "");
+        const timing = /^GREP_SECONDS (\d+\.\d+) (\d+\.\d+) (\d+\.\d+)$/.exec(lines.pop() ?? "");
         assert.ok(timing, "Missing Bash timing");
         assert.deepEqual(lines.sort(), expected);
         checkMounts?.();
-        if (round > 0) results.push({grepMs: Math.round(Number(timing[1]) * 1000), toolMs: Math.round(toolMs)});
+        if (round > 0) {
+            const [grepMs, grepUserMs, grepSysMs] = timing.slice(1).map(seconds => Math.round(Number(seconds) * 1000));
+            results.push({grepMs, grepUserMs, grepSysMs, outsideGrepMs: Math.round(toolMs) - grepMs, toolMs: Math.round(toolMs)});
+        }
     }
     console.table(results);
     const median = (times: number[]) => {
@@ -105,6 +108,9 @@ async function measure(bash: ToolDefinition | ReturnType<typeof createBashToolDe
         tool: rawPi ? "Pi" : "pi.lot",
         matches: expected.length,
         grepMs: median(results.map(r => r.grepMs)),
+        grepUserMs: median(results.map(r => r.grepUserMs)),
+        grepSysMs: median(results.map(r => r.grepSysMs)),
+        outsideGrepMs: median(results.map(r => r.outsideGrepMs)),
         toolMs: median(results.map(r => r.toolMs)),
     });
 }

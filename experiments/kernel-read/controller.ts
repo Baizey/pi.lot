@@ -1,6 +1,6 @@
 import {acquire, transport} from "./lease.js";
 import {isUtf8} from "node:buffer";
-import {readSync, writeSync} from "node:fs";
+import {writeSync} from "node:fs";
 import {PassThrough, Writable} from "node:stream";
 import {protectedMemoryDirectory} from "../../src/policy/path/MemoryAccess.js";
 import {NativeFilesystemPolicyBridge} from "../../src/policy/path/native/NativeFilesystemPolicyBridge.js";
@@ -12,22 +12,16 @@ function publish(fd: number, bytes: Buffer): void {
     if (writeSync(fd, bytes) !== bytes.length) throw new Error("Short kernel policy publication");
 }
 
-// Level-triggered polling leaves libuv's filesystem workers available for
-// actual reads. Limit each batch so other views can also make progress.
+// The native watcher handles operation tickets and passes policy frames here.
 function receive(fd: number, input: PassThrough, signal: AbortSignal, fail: (error: Error) => void) {
-    const event = Buffer.alloc(40 + 4096);
-    transport.watch(fd, status => {
+    transport.watch(fd, (status, event) => {
+        if (signal.aborted) return;
         try {
             if (status < 0) throw new Error("Controller polling failed " + status);
-            for (let i = 0; i < 16 && !signal.aborted; i++) {
-                const size = readSync(fd, event, 0, event.length, null);
-                if (size <= 40 || !isUtf8(event.subarray(40, size))) {
-                    throw new Error("Kernel policy input closed or unrepresentable path");
-                }
-                input.write(Buffer.from(event.subarray(0, size)));
-            }
+            if (!isUtf8(event.subarray(40))) throw new Error("Unrepresentable kernel policy path");
+            input.write(event);
         } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "EAGAIN") fail(error as Error);
+            fail(error as Error);
         }
     });
     return () => transport.watch(fd, null);
@@ -82,6 +76,7 @@ export async function withController<T>(
     let offSnapshot: (() => void) | undefined;
     let offClose: (() => void) | undefined;
     try {
+        if (mode === "edit") transport.enable(fd);
         options.signal?.addEventListener("abort", stop, {once: true});
         offClose = view.policyBase.onClosed(() => fail(new Error("Policy base closed")));
         offSnapshot = view.policyBase.onSnapshotChanged(sync);

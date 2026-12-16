@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from "node:fs";
+import {lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from "node:fs";
 import type {createBashToolDefinition, ExtensionToolContext, ToolDefinition} from "@earendil-works/pi-coding-agent";
 import {checkpoint} from "./resources.js";
 import {testMount, workerCheck} from "./adapter.js";
@@ -44,6 +44,31 @@ const script = String.raw`
         fs.mkdirSync("stage/release");
         fs.renameSync("published", "stage/release");
         fs.renameSync("stage/release", "published");
+        const assert = require("node:assert/strict");
+        function changeModes(path, modes) {
+            const {uid, gid} = fs.lstatSync(path);
+            assert.deepEqual([uid, gid], [process.getuid(), process.getgid()]);
+            fs.chownSync(path, uid, gid);
+            for (const mode of modes) {
+                fs.chmodSync(path, mode);
+                const current = fs.lstatSync(path);
+                assert.deepEqual([current.mode & 0o7777, current.uid, current.gid], [mode, uid, gid]);
+            }
+        }
+        changeModes("permissions/nested", [0o755, 0o700, 0o755]);
+        changeModes("draft name.txt", [0o600, 0o644, 0o400]);
+        assert.throws(() => fs.appendFileSync("draft name.txt", "unexpected"), {code: "EACCES"});
+        const permissions = [];
+        for (let round = 0; round <= ${rounds}; round++) {
+            const start = process.hrtime.bigint();
+            for (let i = 0; i < ${edits}; i++) {
+                const mode = i % 2 ? 0o400 : 0o600;
+                fs.chmodSync("draft name.txt", mode);
+                assert.equal(fs.statSync("draft name.txt").mode & 0o7777, mode);
+            }
+            if (round) permissions.push(Number(process.hrtime.bigint() - start) / 1e6);
+        }
+        console.log("MODE_BENCH", JSON.stringify(permissions));
     '
     cat result.txt
 `;
@@ -60,6 +85,9 @@ export async function runWriteWorkloads(
         mkdirSync(root);
         try {
             writeFileSync(root + "/draft name.txt", "previous longer contents must disappear\n");
+            mkdirSync(root + "/permissions/nested", {recursive: true, mode: 0o700});
+            const draft = lstatSync(root + "/draft name.txt");
+            const nested = lstatSync(root + "/permissions/nested");
             const result = await testMount(label === "edit" ? "edit" : undefined, () => tool.execute(
                 "write-" + label, params, AbortSignal.timeout(90_000), undefined, ctx,
             ));
@@ -69,13 +97,24 @@ export async function runWriteWorkloads(
             const output = data.output.split("\n");
             if (label === "edit") assert.match(output.shift() ?? "", /^VIEW_CHECK \d+:\d+$/);
             if (label === "stock") assert.equal(output.shift(), "VIEW_CHECK none");
-            const index = output.findIndex(line => line.startsWith("EDIT_BENCH "));
-            assert.ok(index >= 0);
-            const samples: unknown = JSON.parse(output.splice(index, 1)[0].slice("EDIT_BENCH ".length));
-            assert.ok(Array.isArray(samples) && samples.length === rounds &&
-                samples.every(ms => Number.isFinite(ms) && ms > 0));
-            console.log("EDIT_BENCH", label, JSON.stringify(samples));
+            for (const key of ["EDIT_BENCH", "MODE_BENCH"]) {
+                const index = output.findIndex(line => line.startsWith(key + " "));
+                assert.ok(index >= 0);
+                const samples: unknown = JSON.parse(output.splice(index, 1)[0].slice(key.length + 1));
+                assert.ok(Array.isArray(samples) && samples.length === rounds &&
+                    samples.every(ms => Number.isFinite(ms) && ms > 0));
+                console.log(key, label, JSON.stringify(samples));
+            }
             // Check the backing tree after teardown so cached reads cannot mask a lost write.
+            for (const [path, before, mode] of [
+                ["/draft name.txt", draft, 0o100400], ["/permissions/nested", nested, 0o40755],
+            ] as const) {
+                const after = lstatSync(root + path);
+                assert.deepEqual([after.dev, after.ino, after.uid, after.gid, after.mode],
+                    [before.dev, before.ino, before.uid, before.gid, mode]);
+            }
+            assert.deepEqual(readdirSync(root + "/permissions"), ["nested"]);
+            assert.deepEqual(readdirSync(root + "/permissions/nested"), []);
             assert.deepEqual(readdirSync(root + "/stage"), []);
             assert.equal(readdirSync(root + "/published").length, edits);
             for (let i = 0; i < edits; i++) {
@@ -95,7 +134,7 @@ export async function runWriteWorkloads(
     const baseline = await run("raw");
     assert.deepEqual(baseline, {
         output: "FIRST\nSECOND\nTHIRD\n00ff0a\nFIRST\nedited\nTHIRD\nlast\n",
-        files: ["draft name.txt", "published", "result.txt", "stage"],
+        files: ["draft name.txt", "permissions", "published", "result.txt", "stage"],
         draft: "first\nsecond\n",
         result: "FIRST\nedited\nTHIRD\nlast\n",
     });

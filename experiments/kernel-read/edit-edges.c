@@ -37,6 +37,49 @@ static void check_volume(int fd, const char *path)
 	CHECK(view.f_ffree > 0 && view.f_ffree <= view.f_files);
 }
 
+static void check_mode(int fd, const char *lower, const struct stat *original, mode_t mode)
+{
+	struct stat view, actual;
+
+	CHECK(fstat(fd, &view) == 0 && lstat(lower, &actual) == 0);
+	CHECK(actual.st_dev == original->st_dev && actual.st_ino == original->st_ino);
+	CHECK(view.st_dev != actual.st_dev && view.st_ino == actual.st_ino);
+	CHECK(actual.st_mode == ((original->st_mode & S_IFMT) | mode) && view.st_mode == actual.st_mode);
+	CHECK(view.st_uid == getuid() && actual.st_uid == view.st_uid);
+	CHECK(view.st_gid == getgid() && actual.st_gid == view.st_gid);
+}
+
+static void check_permissions(int fd, const char *path, const char *lower, mode_t initial, mode_t changed)
+{
+	struct stat original;
+
+	CHECK(lstat(lower, &original) == 0);
+	check_mode(fd, lower, &original, initial);
+	CHECK(fchmod(fd, changed) == 0);
+	check_mode(fd, lower, &original, changed);
+	CHECK(fchown(fd, getuid(), getgid()) == 0);
+	check_mode(fd, lower, &original, changed);
+	CHECK(fchmod(fd, changed | S_ISUID) < 0);
+	CHECK(fchmod(fd, changed | S_ISGID) < 0);
+	CHECK(fchmod(fd, changed | S_ISVTX) < 0);
+	CHECK(fchown(fd, 0, getgid()) < 0);
+	CHECK(fchown(fd, getuid(), 0) < 0);
+	check_mode(fd, lower, &original, changed);
+	CHECK(chmod(path, initial) == 0);
+	check_mode(fd, lower, &original, initial);
+}
+
+static void check_root(void)
+{
+	struct stat original;
+	int fd = open(".", O_RDONLY | O_DIRECTORY);
+
+	CHECK(fd >= 0 && lstat(ROOT, &original) == 0);
+	CHECK(fchmod(fd, 0755) < 0 && chmod(".", 0755) < 0);
+	check_mode(fd, ROOT, &original, 0700);
+	CHECK(close(fd) == 0);
+}
+
 static void check_attrs(int fd, const char *path, const char *lower)
 {
 	const char name[] = "user.pilot-test";
@@ -117,6 +160,8 @@ static void check_stale(int fd)
 	CHECK(fstatfs(fd, &fs) < 0 && (errno == ESTALE || errno == ENOENT || errno == EACCES));
 	CHECK(fstat(fd, &st) < 0 && (errno == ESTALE || errno == ENOENT || errno == EACCES));
 	CHECK(fsync(fd) < 0);
+	CHECK(fchmod(fd, 0640) < 0);
+	CHECK(fchown(fd, getuid(), getgid()) < 0);
 }
 
 static void check_stale_tree(int dir, int child)
@@ -139,6 +184,7 @@ static void check_item(const char *path, ino_t ino)
 	int fd = open(path, O_RDONLY);
 
 	CHECK(fd >= 0 && fstat(fd, &st) == 0 && st.st_ino == ino && st.st_size == sizeof(buf));
+	CHECK((st.st_mode & 07777) == 0600 && st.st_uid == getuid() && st.st_gid == getgid());
 	CHECK(read(fd, buf, sizeof(buf)) == sizeof(buf) && !memcmp(buf, payload, sizeof(buf)));
 	CHECK(close(fd) == 0);
 }
@@ -155,8 +201,10 @@ static void move_tree(int dir, ino_t ino)
 	CHECK(stat("dest", &after) < 0 && errno == ENOENT);
 	CHECK(stat(moved, &after) == 0 && after.st_ino == before.st_ino);
 	check_item("../edge-moved/item", ino);
-	check_item(ROOT "/edge-moved/item", ino);
 	check_stale_tree(dir, child);
+	check_item(ROOT "/edge-moved/item", ino);
+	CHECK(lstat(ROOT "/edge-moved", &after) == 0 && after.st_ino == before.st_ino &&
+	      (after.st_mode & 07777) == 0700);
 
 	/* The two siblings now give us empty and populated directory targets. */
 	CHECK(rename("../edge", moved) < 0 && (errno == ENOTEMPTY || errno == EEXIST));
@@ -167,6 +215,8 @@ static void move_tree(int dir, ino_t ino)
 	CHECK(stat("dest", &after) == 0 && after.st_ino == before.st_ino);
 	/* The old child must stay retired even when its lower pathname matches again. */
 	check_stale_tree(dir, child);
+	CHECK(lstat(ROOT "/edge/dest", &after) == 0 && after.st_ino == before.st_ino &&
+	      (after.st_mode & 07777) == 0700);
 	check_item("dest/item", ino);
 	check_item(ROOT "/edge/dest/item", ino);
 	CHECK(close(child) == 0 && close(dir) == 0);
@@ -179,6 +229,7 @@ int main(int argc, char **argv)
 	CHECK(getuid() == 1000 && geteuid() == 1000);
 	CHECK(argc == 2 && argv[1][0] == '/' && chdir(argv[1]) == 0);
 	check_volume(-1, ROOT);
+	check_root();
 	umask(0077);
 	CHECK(mkdir("edge", 0700) == 0 && chdir("edge") == 0);
 	CHECK(mkdir("dest", 0700) == 0);
@@ -188,8 +239,8 @@ int main(int argc, char **argv)
 	int src = open("source", O_RDWR | O_CREAT | O_EXCL, 0600);
 	int dst = open("dest/item", O_RDWR | O_CREAT | O_EXCL, 0600);
 	CHECK(dir >= 0 && src >= 0 && dst >= 0);
-	CHECK(fchmod(src, 0644) < 0 && fstat(src, &before) == 0 && (before.st_mode & 0777) == 0600);
-	CHECK(fchmod(dir, 0755) < 0 && fstat(dir, &before) == 0 && (before.st_mode & 0777) == 0700);
+	check_permissions(src, "source", ROOT "/edge/source", 0600, 0644);
+	check_permissions(dir, "dest", ROOT "/edge/dest", 0700, 0755);
 	transfer(src, dst);
 	check_volume(src, ROOT "/edge/source");
 	check_volume(dir, ROOT "/edge/dest");

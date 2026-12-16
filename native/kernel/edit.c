@@ -11,6 +11,7 @@
 
 #include "fs.h"
 #include "control.h"
+#include "operation.h"
 
 static bool writable_metadata(struct inode *lower)
 {
@@ -152,12 +153,57 @@ drop:
 	return err;
 }
 
+static int change_owner_mode(struct mnt_idmap *idmap, struct dentry *entry, struct iattr *attr)
+{
+	struct inode *inode = d_inode(entry);
+	struct pilot_node *node = inode->i_private;
+	unsigned int flags = attr->ia_valid;
+	u32 operation, value;
+	int err;
+
+	if (!node->parent || idmap != &nop_mnt_idmap)
+		return -EPERM;
+	if (flags & ATTR_MODE) {
+		if ((flags & ~(ATTR_MODE | ATTR_CTIME)) || (attr->ia_mode & 07000))
+			return -EPERM;
+		operation = PILOT_CHMOD;
+		value = attr->ia_mode & 0777;
+	} else {
+		/* Preserve the kernel's ordinary chown processing, even when the
+		 * IDs stay the same. Never transfer ownership through this broker.
+		 */
+		if ((flags & ~(ATTR_UID | ATTR_GID | ATTR_CTIME | ATTR_KILL_PRIV |
+			       ATTR_KILL_SUID | ATTR_KILL_SGID)) ||
+		    ((flags & ATTR_UID) && !uid_eq(attr->ia_uid, current_fsuid())) ||
+		    ((flags & ATTR_GID) && !gid_eq(attr->ia_gid, current_fsgid())))
+			return -EPERM;
+		operation = PILOT_CHOWN;
+		value = (flags & ATTR_UID ? PILOT_SET_UID : 0) |
+			(flags & ATTR_GID ? PILOT_SET_GID : 0);
+	}
+	err = setattr_prepare(idmap, entry, attr);
+	if (err)
+		return err;
+	err = pilot_authorize(inode->i_sb, node->name, PILOT_WRITE);
+	if (err)
+		return err;
+	err = pilot_dispatch(inode, operation, value);
+	/* Leave the upper cache version and timestamps alone. A concurrent
+	 * same-size lower write must still be noticed on the next page fault.
+	 */
+	if (!err)
+		inode->i_mode = d_inode(node->lower.dentry)->i_mode;
+	return err;
+}
+
 static int edit_attrs(struct mnt_idmap *idmap, struct dentry *entry, struct iattr *attr)
 {
 	struct inode *inode = d_inode(entry);
 	struct pilot_node *node = inode->i_private;
 	int err;
 
+	if (attr->ia_valid & (ATTR_MODE | ATTR_UID | ATTR_GID))
+		return change_owner_mode(idmap, entry, attr);
 	if (!(attr->ia_valid & ATTR_SIZE))
 		return set_times(inode, attr);
 	/* Never pass upper file pointers or privilege flags to the lower fs. */
@@ -365,9 +411,12 @@ static int remove_file(struct inode *dir, struct dentry *entry)
 		return err;
 	if (pilot_current_path(d_inode(entry)))
 		return -EACCES;
-	err = lock_parent(dir);
+	err = pilot_begin_name_change();
 	if (err)
 		return err;
+	err = lock_parent(dir);
+	if (err)
+		goto out;
 	lower = locked_child(parent, entry);
 	if (IS_ERR(lower)) {
 		err = PTR_ERR(lower);
@@ -382,6 +431,8 @@ static int remove_file(struct inode *dir, struct dentry *entry)
 		dput(lower);
 	}
 	unlock_parent(parent);
+out:
+	pilot_end_name_change();
 	return err;
 }
 
@@ -420,9 +471,12 @@ static int move_node(struct mnt_idmap *map, struct inode *dir, struct dentry *sr
 		err = -EACCES;
 		goto out;
 	}
-	err = mnt_want_write(parent->lower.mnt);
+	err = pilot_begin_name_change();
 	if (err)
 		goto out;
+	err = mnt_want_write(parent->lower.mnt);
+	if (err)
+		goto release_names;
 	trap = lock_rename(dest->lower.dentry, parent->lower.dentry);
 	if (IS_ERR(trap)) {
 		err = PTR_ERR(trap);
@@ -482,6 +536,8 @@ unlock:
 	unlock_rename(dest->lower.dentry, parent->lower.dentry);
 drop:
 	mnt_drop_write(parent->lower.mnt);
+release_names:
+	pilot_end_name_change();
 out:
 	kfree(next);
 	return err;

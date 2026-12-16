@@ -15,6 +15,7 @@
 #include <linux/wait.h>
 
 #include "control.h"
+#include "channel.h"
 #include "fs.h"
 
 /* NativeFilesystemPolicyProtocol. Each read or write is one complete message.
@@ -32,20 +33,7 @@ struct pilot_event {
 	u8 data[];
 };
 
-struct pilot_control {
-	struct kref refs;
-	struct mutex lock;
-	struct mutex misses;
-	wait_queue_head_t wait;
-	bool attached, closed;
-	struct pilot_policy *base, *once;
-	struct list_head events;
-	size_t queued;
-	u64 sequence, pending;
-	bool delivered, approved;
-};
-
-static void shutdown_locked(struct pilot_control *ctl)
+void pilot_shutdown_locked(struct pilot_control *ctl)
 {
 	ctl->closed = true;
 	wake_up_all(&ctl->wait);
@@ -62,13 +50,16 @@ static void destroy(struct kref *refs)
 	}
 	pilot_policy_free(ctl->base);
 	pilot_policy_free(ctl->once);
+	put_pid(ctl->broker);
 	kfree(ctl);
 }
 
-static void disconnect(struct pilot_control *ctl)
+static void disconnect(struct pilot_control *ctl, bool controller_closed)
 {
 	mutex_lock(&ctl->lock);
-	shutdown_locked(ctl);
+	pilot_shutdown_locked(ctl);
+	if (controller_closed)
+		pilot_broker_closed_locked(ctl);
 	mutex_unlock(&ctl->lock);
 	kref_put(&ctl->refs, destroy);
 }
@@ -85,6 +76,7 @@ static int open_controller(struct inode *inode, struct file *file)
 	kref_init(&ctl->refs);
 	mutex_init(&ctl->lock);
 	mutex_init(&ctl->misses);
+	mutex_init(&ctl->operations);
 	init_waitqueue_head(&ctl->wait);
 	INIT_LIST_HEAD(&ctl->events);
 	file->private_data = ctl;
@@ -93,7 +85,7 @@ static int open_controller(struct inode *inode, struct file *file)
 
 static int release_controller(struct inode *inode, struct file *file)
 {
-	disconnect(file->private_data);
+	disconnect(file->private_data, true);
 	return 0;
 }
 
@@ -126,7 +118,7 @@ static int publish(struct pilot_control *ctl, const u8 *buf, size_t size)
 	case STOP:
 		if (size)
 			return -EINVAL;
-		shutdown_locked(ctl);
+		pilot_shutdown_locked(ctl);
 		return 0;
 	default:
 		return -EINVAL;
@@ -152,7 +144,7 @@ static ssize_t control_write(struct file *file, const char __user *data,
 	else
 		err = publish(ctl, buf, size);
 	if (err)
-		shutdown_locked(ctl);
+		pilot_shutdown_locked(ctl);
 	mutex_unlock(&ctl->lock);
 	if (!IS_ERR(buf))
 		kvfree(buf);
@@ -172,17 +164,34 @@ static ssize_t control_read(struct file *file, char __user *data,
 			mutex_unlock(&ctl->lock);
 			return 0;
 		}
-		if (!list_empty(&ctl->events))
+		if (ctl->operation.phase == QUEUED || !list_empty(&ctl->events))
 			break;
 		mutex_unlock(&ctl->lock);
 		if (file->f_flags & O_NONBLOCK)
 			return -EAGAIN;
 		ret = wait_event_interruptible(ctl->wait,
-				READ_ONCE(ctl->closed) || READ_ONCE(ctl->queued));
+				READ_ONCE(ctl->closed) || READ_ONCE(ctl->queued) ||
+				READ_ONCE(ctl->operation.phase) == QUEUED);
 		if (ret)
 			return ret;
 	}
 
+	if (ctl->operation.phase == QUEUED) {
+		struct pilot_ticket ticket = ctl->operation.ticket;
+
+		if (size < sizeof(ticket)) {
+			mutex_unlock(&ctl->lock);
+			return -EMSGSIZE;
+		}
+		ctl->operation.phase = DELIVERED;
+		mutex_unlock(&ctl->lock);
+		if (!copy_to_user(data, &ticket, sizeof(ticket)))
+			return sizeof(ticket);
+		mutex_lock(&ctl->lock);
+		pilot_shutdown_locked(ctl);
+		mutex_unlock(&ctl->lock);
+		return -EFAULT;
+	}
 	event = list_first_entry(&ctl->events, struct pilot_event, link);
 	if (size < event->size) {
 		mutex_unlock(&ctl->lock);
@@ -197,7 +206,7 @@ static ssize_t control_read(struct file *file, char __user *data,
 	ret = event->size;
 	if (copy_to_user(data, event->data, ret)) {
 		mutex_lock(&ctl->lock);
-		shutdown_locked(ctl);
+		pilot_shutdown_locked(ctl);
 		mutex_unlock(&ctl->lock);
 		ret = -EFAULT;
 	}
@@ -214,7 +223,7 @@ static __poll_t control_poll(struct file *file, poll_table *wait)
 	mutex_lock(&ctl->lock);
 	if (ctl->closed)
 		mask = EPOLLHUP | EPOLLERR;
-	else if (ctl->queued)
+	else if (ctl->queued || ctl->operation.phase == QUEUED)
 		mask = EPOLLIN | EPOLLRDNORM;
 	mutex_unlock(&ctl->lock);
 	return mask;
@@ -223,6 +232,7 @@ static __poll_t control_poll(struct file *file, poll_table *wait)
 static const struct file_operations ops = {
 	.owner = THIS_MODULE, .open = open_controller, .release = release_controller,
 	.read = control_read, .write = control_write, .poll = control_poll,
+	.unlocked_ioctl = pilot_control_ioctl,
 };
 
 static struct miscdevice device = {
@@ -250,6 +260,7 @@ int pilot_attach(struct super_block *sb, const char *data)
 	mutex_lock(&ctl->lock);
 	if (!ctl->attached && !ctl->closed) {
 		ctl->attached = true;
+		ctl->editable = !sb_rdonly(sb);
 		kref_get(&ctl->refs);
 		mount->control = ctl;
 		err = 0;
@@ -263,7 +274,7 @@ void pilot_detach(struct super_block *sb)
 {
 	struct pilot_mount *mount = sb->s_fs_info;
 
-	disconnect(mount->control);
+	disconnect(mount->control, false);
 }
 
 static void enqueue(struct pilot_control *ctl, const char *path, enum pilot_access access,
@@ -293,7 +304,7 @@ static void enqueue(struct pilot_control *ctl, const char *path, enum pilot_acce
 	wake_up_all(&ctl->wait);
 	return;
 fail:
-	shutdown_locked(ctl);
+	pilot_shutdown_locked(ctl);
 }
 
 static bool allowed_locked(struct pilot_control *ctl, const char *path,
@@ -430,7 +441,7 @@ retry:
 			READ_ONCE(ctl->closed) || !READ_ONCE(ctl->pending));
 	mutex_lock(&ctl->lock);
 	if (decision)
-		shutdown_locked(ctl);
+		pilot_shutdown_locked(ctl);
 	if (ctl->approved && allowed_locked(ctl, path, access))
 		result = 0;
 out:

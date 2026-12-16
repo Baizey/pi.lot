@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -78,6 +79,24 @@ static void check_private(int fd, volatile char *p, const volatile char *peer)
 	CHECK(p[0] == 'D' && peer[0] == 'A');
 }
 
+static void check_metadata(int fd, const volatile char *private_copy, volatile char *reader)
+{
+	int lower = open("/trees/edit/cow/item", O_WRONLY);
+	struct timespec times[] = {{0, UTIME_OMIT}, {1500000000, 0}};
+
+	/* Warm the upper page, change the backing content without resizing it,
+	 * then force a fresh fault after the broker has updated the mode.
+	 */
+	CHECK(lower >= 0 && *reader == 'A' && *private_copy == 'D');
+	CHECK(pwrite(lower, "Z", 1, 0) == 1 && futimens(lower, times) == 0);
+	CHECK(fchmod(fd, 0640) == 0 && madvise((void *)reader, PAGE, MADV_DONTNEED) == 0);
+	CHECK(*reader == 'Z' && *private_copy == 'D');
+	times[1].tv_sec++;
+	CHECK(pwrite(lower, "A", 1, 0) == 1 && futimens(lower, times) == 0);
+	CHECK(fchmod(fd, 0600) == 0 && madvise((void *)reader, PAGE, MADV_DONTNEED) == 0);
+	CHECK(*reader == 'A' && *private_copy == 'D' && close(lower) == 0);
+}
+
 static void expect_bus(volatile char *address, int writing)
 {
 	int status;
@@ -139,6 +158,7 @@ int main(int argc, char **argv)
 	char *p = mmap(NULL, SIZE, RW, MAP_PRIVATE, fd, 0);
 	CHECK(p != MAP_FAILED && mprotect(p, SIZE, RW | PROT_EXEC) < 0);
 	check_private(fd, p, peer);
+	check_metadata(fd, p, peer);
 
 	/* Warm the read fault's cache entry through a different mapping.
 	 * Leave the write fault cold and both pages untouched through p. */

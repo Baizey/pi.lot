@@ -15,6 +15,8 @@ for (const marker of [
     "PASS kernel read IO",
     "PASS independent write policy, ONCE, revocation, protected paths and stale targets",
     "PASS kernel write IO",
+    "PASS broker tickets, revocation, replacement and cancellation",
+    "PASS chmod policy, revocation, stale targets and concurrent operations",
     "PASS kernel edit edges",
     "PASS private copy-on-write mappings and read, write and mmap revocation",
     "PASS mkdir, directory sync, cross-directory rename policy and contention",
@@ -52,15 +54,23 @@ const median = xs => {
     assert.ok(sorted.every(x => Number.isFinite(x) && x > 0));
     return (sorted[Math.floor((xs.length - 1) / 2)] + sorted[Math.floor(xs.length / 2)]) / 2;
 };
-const edits = lines.filter(line => line.startsWith("EDIT_BENCH "));
-assert.equal(edits.length, 3);
+function batches(name) {
+    const records = lines.filter(line => line.startsWith(name + " "));
+    assert.equal(records.length, 3);
+    return label => {
+        const key = name + " " + label + " ";
+        const line = records.find(entry => entry.startsWith(key));
+        assert.ok(line, key);
+        const values = JSON.parse(line.slice(key.length));
+        assert.ok(Array.isArray(values) && values.length === 5);
+        return values;
+    };
+}
+const edits = batches("EDIT_BENCH"), modes = batches("MODE_BENCH");
 for (const label of ["raw", "stock", "edit"]) {
-    const key = "EDIT_BENCH " + label + " ";
-    const line = edits.find(entry => entry.startsWith(key));
-    assert.ok(line, key);
-    const batches = JSON.parse(line.slice(key.length));
-    assert.ok(Array.isArray(batches) && batches.length === 5);
-    console.log(label, JSON.stringify({replace32Ms: median(batches), samples: batches}));
+    const samples = edits(label), modeSamples = modes(label);
+    console.log(label, JSON.stringify({replace32Ms: median(samples), samples,
+        chmod32Ms: median(modeSamples), modeSamples}));
 }
 for (const label of labels) {
     const rows = samples[label];

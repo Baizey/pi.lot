@@ -5,8 +5,10 @@ import {constants} from "node:os";
 import {setTimeout as delay} from "node:timers/promises";
 
 export const transport: {
+    enable(fd: number): void;
+    service(fd: number, ticket: Buffer, testPhase?: 1 | 2): boolean;
     request(op: number, slot: number, receiveFd?: boolean): number;
-    watch(fd: number, callback: ((status: number) => void) | null): void;
+    watch(fd: number, callback: ((status: number, message: Buffer) => void) | null): void;
 } = createRequire(import.meta.url)("/pilot-transport.node");
 
 export const live = () => transport.request(3, 0);

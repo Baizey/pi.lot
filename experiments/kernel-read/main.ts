@@ -11,6 +11,8 @@ import {
 } from "../../src/policy/types.js";
 import {scriptedPolicyApproval} from "../../test/fixtures/QueuedPolicyApproval.js";
 import {checkWritePolicy} from "./write-policy.js";
+import {checkOperationPolicy} from "./operation-policy.js";
+import {checkOperationWire} from "./operation-wire.js";
 import {checkRenamePolicy} from "./rename-policy.js";
 import {checkTreePolicy} from "./tree-policy.js";
 import {checkLinkPolicy} from "./link-policy.js";
@@ -241,6 +243,8 @@ console.log("PASS concurrent views, worker pool progress, capacity and reuse");
 await checkIO();
 idle();
 await checkWritePolicy();
+await checkOperationWire();
+await checkOperationPolicy();
 await checkRenamePolicy();
 await checkTreePolicy();
 await checkCowPolicy();

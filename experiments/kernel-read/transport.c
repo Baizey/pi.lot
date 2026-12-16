@@ -10,9 +10,13 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <uv.h>
+#include "../../native/kernel/operation.h"
 
 enum { BROKER = 3, FIRST = 100, SLOTS = 128 };
 
@@ -71,6 +75,97 @@ static napi_value error(napi_env env, const char *message)
 	return NULL;
 }
 
+static napi_value enable(napi_env env, napi_callback_info info)
+{
+	size_t argc = 1;
+	napi_value arg, result;
+	int32_t fd;
+
+	if (napi_get_cb_info(env, info, &argc, &arg, NULL, NULL) || argc != 1 ||
+	    napi_get_value_int32(env, arg, &fd) || fd < FIRST || fd >= FIRST + SLOTS ||
+	    napi_get_undefined(env, &result))
+		return error(env, "Expected edit controller");
+	int flags = fcntl(fd, F_GETFL);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) || ioctl(fd, PILOT_ENABLE, 0))
+		return error(env, "Cannot enable guest operation broker");
+	return result;
+}
+
+static int perform(int fd, const struct pilot_ticket *ticket)
+{
+	struct stat st;
+	int flags = fcntl(fd, F_GETFL);
+
+	if (flags < 0 || !(flags & O_PATH) || fcntl(fd, F_GETFD) != FD_CLOEXEC ||
+	    fstat(fd, &st) || st.st_uid != getuid() || st.st_gid != getgid() ||
+	    (st.st_mode & 07000) || (!S_ISDIR(st.st_mode) && !(S_ISREG(st.st_mode) && st.st_nlink == 1)))
+		return -EACCES;
+	if (ticket->operation == PILOT_CHMOD && ticket->value <= 0777)
+		return syscall(SYS_fchmodat2, fd, "", ticket->value, AT_EMPTY_PATH) ? -errno : 0;
+	if (ticket->operation == PILOT_CHOWN && ticket->value &&
+	    !(ticket->value & ~(PILOT_SET_UID | PILOT_SET_GID))) {
+		uid_t uid = ticket->value & PILOT_SET_UID ? getuid() : (uid_t)-1;
+		gid_t gid = ticket->value & PILOT_SET_GID ? getgid() : (gid_t)-1;
+		return fchownat(fd, "", uid, gid, AT_EMPTY_PATH) ? -errno : 0;
+	}
+	return -EPERM;
+}
+
+/* Neither a pathname nor an open lower descriptor crosses into JS. Do
+ * not retry an uncertain result. A stale claim already woke its waiter.
+ */
+static int handle_ticket(int controller, const struct pilot_ticket *ticket)
+{
+	if (ticket->type != PILOT_OPERATION || ticket->length != sizeof(*ticket) - 8)
+		return -EPROTO;
+	int fd = ioctl(controller, PILOT_CLAIM, ticket);
+	if (fd < 0)
+		return errno == ESTALE ? 0 : -errno;
+	struct pilot_receipt reply = { .id = ticket->id, .status = perform(fd, ticket) };
+	if (close(fd) && !reply.status)
+		reply.status = -EIO;
+	return ioctl(controller, PILOT_COMPLETE, &reply) ? -errno : 1;
+}
+
+/* Manual delivery lets the guest tests pause between read and claim. */
+static napi_value service(napi_env env, napi_callback_info info)
+{
+	size_t argc = 3, length;
+	napi_value args[3], result;
+	int32_t controller;
+	uint32_t phase = 0;
+	struct pilot_ticket ticket;
+	void *bytes;
+
+	if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) || argc < 2 ||
+	    (argc == 3 && napi_get_value_uint32(env, args[2], &phase)) ||
+	    napi_get_value_int32(env, args[0], &controller) || controller < FIRST ||
+	    controller >= FIRST + SLOTS || napi_get_buffer_info(env, args[1], &bytes, &length) ||
+	    length != sizeof(ticket))
+		return error(env, "Invalid broker arguments");
+	memcpy(&ticket, bytes, sizeof(ticket));
+	/* Simulate a missing receipt without exposing an fd or permitting a
+	 * test to acknowledge a successful mutation that never ran.
+	 */
+	int status;
+	if (phase == 1) {
+		int fd = ioctl(controller, PILOT_CLAIM, &ticket);
+		status = fd < 0 || close(fd) ? -EIO : 1;
+	} else if (phase == 2) {
+		struct pilot_receipt reply = { .id = ticket.id, .status = -ECANCELED };
+		status = ioctl(controller, PILOT_COMPLETE, &reply) ? -EIO : 1;
+	} else if (!phase) {
+		status = handle_ticket(controller, &ticket);
+	} else {
+		return error(env, "Invalid test phase");
+	}
+	if (status < 0)
+		return error(env, "Operation ticket rejected");
+	if (napi_get_boolean(env, status > 0, &result))
+		return error(env, "Cannot report broker status");
+	return result;
+}
+
 static napi_value exchange(napi_env env, napi_callback_info info)
 {
 	size_t argc = 3;
@@ -91,22 +186,69 @@ struct watcher {
 	uv_poll_t poll;
 	napi_env env;
 	napi_ref callback;
+	int fd;
 };
 static struct watcher *active[SLOTS];
 
+static bool policy_event(struct watcher *w, int status, const void *bytes, size_t length)
+{
+	napi_env env = w->env;
+	napi_handle_scope scope;
+	napi_value callback, global, args[2];
+	if (napi_open_handle_scope(env, &scope))
+		return false;
+	bool ok = !napi_get_reference_value(env, w->callback, &callback) &&
+		!napi_get_global(env, &global) && !napi_create_int32(env, status, &args[0]) &&
+		!napi_create_buffer_copy(env, length, bytes, NULL, &args[1]) &&
+		!napi_make_callback(env, NULL, global, callback, 2, args, NULL);
+	napi_close_handle_scope(env, scope);
+	return ok;
+}
+
+/* Only policy events and failures need a JS callback. Polling is level
+ * triggered. Bound each turn and stop if a callback releases this lease.
+ */
 static void readable(uv_poll_t *poll, int status, int events)
 {
 	struct watcher *w = (struct watcher *)poll;
-	napi_env env = w->env;
-	napi_handle_scope scope;
-	napi_value callback, global, code;
+	int fd = w->fd;
+	union {
+		struct pilot_ticket ticket;
+		char bytes[40 + 4096];
+	} frame;
 	(void)events;
-	if (napi_open_handle_scope(env, &scope))
+
+	for (int i = 0; i < 16 && active[fd - FIRST] == w; i++) {
+		if (status >= 0) {
+			ssize_t n = read(fd, frame.bytes, sizeof(frame.bytes));
+			if (n < 0 && (errno == EAGAIN || errno == EINTR))
+				return;
+			if (n == sizeof(frame.ticket)) {
+				status = handle_ticket(fd, &frame.ticket);
+				if (status >= 0)
+					continue;
+			} else if (n > 40) {
+				if (!policy_event(w, 0, frame.bytes, n))
+					goto failed;
+				continue;
+			} else {
+				status = n < 0 ? -errno : -EPROTO;
+			}
+		}
+		if (!policy_event(w, status, "", 0))
+			goto failed;
 		return;
-	if (!napi_get_reference_value(env, w->callback, &callback) &&
-	    !napi_get_global(env, &global) && !napi_create_int32(env, status, &code))
-		napi_make_callback(env, NULL, global, callback, 1, &code, NULL);
-	napi_close_handle_scope(env, scope);
+	}
+	return;
+failed:
+	/* A consumed policy miss cannot be replayed. Wake its waiter even
+	 * when JS cannot receive the callback. Never stop a recycled slot.
+	 */
+	if (active[fd - FIRST] == w) {
+		const uint32_t stop[] = { htole32(3), 0 };
+		ssize_t sent = TEMP_FAILURE_RETRY(write(fd, stop, sizeof(stop)));
+		(void)sent;
+	}
 }
 
 static void dispose(uv_handle_t *handle)
@@ -145,6 +287,7 @@ static napi_value watch(napi_env env, napi_callback_info info)
 		return error(env, "Cannot poll controller");
 	}
 	w->env = env;
+	w->fd = fd;
 	if (napi_create_reference(env, args[1], 1, &w->callback) ||
 	    uv_poll_start(&w->poll, UV_READABLE, readable)) {
 		if (w->callback)
@@ -160,9 +303,12 @@ NAPI_MODULE_INIT()
 {
 	const napi_property_descriptor methods[] = {
 		{ .utf8name = "request", .method = exchange },
+		{ .utf8name = "enable", .method = enable },
+		{ .utf8name = "service", .method = service },
 		{ .utf8name = "watch", .method = watch },
 	};
-	if (fcntl(BROKER, F_SETFD, FD_CLOEXEC) || napi_define_properties(env, exports, 2, methods))
+	if (fcntl(BROKER, F_SETFD, FD_CLOEXEC) ||
+	    napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods))
 		return error(env, "Cannot initialize guest transport");
 	return exports;
 }

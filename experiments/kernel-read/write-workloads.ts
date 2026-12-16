@@ -10,6 +10,7 @@ const rounds = 5;
 const script = String.raw`
     set -euo pipefail
     cd /trees/edit/bash-work
+    /write-checks --regular
     printf 'first\n' > 'draft name.txt'
     printf 'second\n' >> 'draft name.txt'
     tr a-z A-Z < 'draft name.txt' | tee result.txt
@@ -40,6 +41,9 @@ const script = String.raw`
             if (round) samples.push(Number(process.hrtime.bigint() - start) / 1e6);
         }
         console.log("EDIT_BENCH", JSON.stringify(samples));
+        fs.mkdirSync("stage/release");
+        fs.renameSync("published", "stage/release");
+        fs.renameSync("stage/release", "published");
     '
     cat result.txt
 `;

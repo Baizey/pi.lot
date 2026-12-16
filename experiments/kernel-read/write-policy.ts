@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import {execFile} from "node:child_process";
 import {constants, writeSync} from "node:fs";
 import {chmod, link, mkdir, open, readFile, rename, rm, symlink, unlink, writeFile} from "node:fs/promises";
 import {constants as os} from "node:os";
+import {promisify} from "node:util";
 import PolicyRuntime from "../../src/policy/PolicyRuntime.js";
 import {
     encodeNativeFilesystemOnceSnapshotMessage, encodeNativeFilesystemPolicySnapshot,
@@ -104,6 +106,7 @@ export async function checkWritePolicy() {
             }
             assert.equal(await readFile(target, "utf8"), "old");
             await assert.rejects(probe(path + "-missing", constants.O_CREAT | constants.O_WRONLY), denied);
+            await promisify(execFile)("/write-checks", ["--denied", path + "-missing"], {timeout: 10_000});
             await assert.rejects(readFile(target + "-missing"), {code: "ENOENT"});
         });
 
@@ -157,6 +160,7 @@ export async function checkWritePolicy() {
         runtime.setDefaultResponse(PolicyArea.fs_read, deny);
         await mounted(66, async path => {
             await assert.rejects(probe(path + "-missing", constants.O_CREAT | constants.O_RDONLY), denied);
+            await promisify(execFile)("/write-checks", ["--denied", path + "-missing"], {timeout: 10_000});
             await assert.rejects(readFile(target + "-missing"), {code: "ENOENT"});
         });
         runtime.setDefaultResponse(PolicyArea.fs_read, allow);

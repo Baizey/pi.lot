@@ -170,3 +170,36 @@ int pilot_decide(const struct pilot_policy *base, const struct pilot_policy *onc
 	decision = evaluate(base, bytes, len, access);
 	return decision == PILOT_UNKNOWN ? evaluate(once, bytes, len, access) : decision;
 }
+
+/* The preceding decisions validated both absolute keys. Inspect every rule,
+ * including shadowed entries, other access types and the protected tree.
+ */
+bool pilot_has_child_policy(const struct pilot_policy *policy, const char *path)
+{
+	const u8 *cursor = policy->rules, *end = cursor + policy->bytes;
+	size_t length = strlen(path);
+
+	while (cursor < end) {
+		const struct wire_rule *rule = (const struct wire_rule *)cursor;
+		u32 len = le32_to_cpu(rule->length);
+
+		if (len > length && same_or_child(rule->path, len, (const u8 *)path, length))
+			return true;
+		cursor = rule->path + len;
+	}
+	return false;
+}
+
+bool pilot_policy_allows_tree_move(const struct pilot_policy *base, const struct pilot_policy *once,
+				   const char *path, const char *rename_to)
+{
+	/* With no rules below either key, every child inherits these decisions. */
+	return pilot_decide(base, once, path, PILOT_READ) == PILOT_ALLOW &&
+	       pilot_decide(base, once, path, PILOT_WRITE) == PILOT_ALLOW &&
+	       pilot_decide(base, once, rename_to, PILOT_READ) == PILOT_ALLOW &&
+	       pilot_decide(base, once, rename_to, PILOT_WRITE) == PILOT_ALLOW &&
+	       pilot_decide(base, once, path, PILOT_MMAP) ==
+		       pilot_decide(base, once, rename_to, PILOT_MMAP) &&
+	       !pilot_has_child_policy(base, path) && !pilot_has_child_policy(base, rename_to) &&
+	       !pilot_has_child_policy(once, path) && !pilot_has_child_policy(once, rename_to);
+}

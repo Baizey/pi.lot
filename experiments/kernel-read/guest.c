@@ -50,6 +50,7 @@ static bool test_guest(void)
 		lstat("/trees/edit", &st) == 0 && S_ISDIR(st.st_mode) &&
 		st.st_uid == 1000 && (st.st_mode & 07777) == 0700 &&
 		lstat("/trees/large", &st) == 0 && S_ISDIR(st.st_mode) &&
+		st.st_uid == 0 && !(st.st_mode & 0222) &&
 		lstat("/mnt", &st) == 0 && S_ISDIR(st.st_mode) &&
 		st.st_uid == 0 && !(st.st_mode & 0022);
 }

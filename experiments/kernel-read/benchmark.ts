@@ -3,6 +3,9 @@ import {checkpoint, interruptionChecks} from "./resources.js";
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import {runWriteWorkloads} from "./write-workloads.js";
+import {runMetadataWorkload} from "./metadata-workload.js";
+import {runSharedWorkload} from "./shared-workload.js";
+import {checkRouting} from "./routing-workload.js";
 import {PolicyDao} from "../../src/storage/PolicyDao.js";
 import {runWorkloads} from "./workloads.js";
 import {idle, total} from "./lease.js";
@@ -39,12 +42,15 @@ async function session(edit: boolean) {
     defaults.fs_read = PolicyFallbackResponse.allow;
     const database = SqliteDatabase.open(":memory:");
     if (edit) {
-        const accessType = PolicyAccessType.FS_WRITE;
-        new PolicyDao(database).upsertPolicies([{
-            pattern: "/trees/edit", info: {[accessType]: {
+        const grant = (pattern: string, accessType: PolicyAccessType) => ({
+            pattern, info: {[accessType]: {
                 accessType, status: PolicyResponse.ALLOWED, lifetime: PolicyLifetime.LOCAL, reason: "Guest edit fixture",
             }},
-        }]);
+        });
+        new PolicyDao(database).upsertPolicies([
+            grant("/trees/edit", PolicyAccessType.FS_WRITE),
+            grant("/trees/edit/shared/allowed", PolicyAccessType.FS_MMAP),
+        ]);
     }
     const runtime = new PilotSessionRuntime(ctx, {
         openDatabase: () => database,
@@ -65,6 +71,12 @@ async function session(edit: boolean) {
             const count = total();
             await runWriteWorkloads(raw, bash, ctx);
             assert.equal(total(), count + 2);
+            await runMetadataWorkload(bash, ctx);
+            assert.equal(total(), count + 3);
+            await runSharedWorkload(bash, ctx);
+            assert.equal(total(), count + 5);
+            await checkRouting(bash, ctx, runtime.policyRuntime);
+            assert.equal(total(), count + 8);
             assert.equal(broker.activeMountCount, 0);
             assert.equal(broker.mountedFilesystemCount, 0);
             return;

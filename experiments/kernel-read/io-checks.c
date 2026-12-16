@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -105,6 +106,25 @@ static void directories(void)
 	CHECK(closedir(dir) == 0);
 }
 
+static void check_read_attrs(const char *upper, const char *lower)
+{
+	const char name[] = "user.pilot-read";
+	const char value[] = "binary\0data";
+	char buf[sizeof(name)];
+
+	CHECK(setxattr(lower, name, value, sizeof(value), XATTR_CREATE) == 0);
+	CHECK(listxattr(upper, NULL, 0) == sizeof(name));
+	CHECK(listxattr(upper, buf, sizeof(buf)) == sizeof(name) && !memcmp(buf, name, sizeof(name)));
+	CHECK(getxattr(upper, name, buf, sizeof(buf)) == sizeof(value));
+	CHECK(!memcmp(buf, value, sizeof(value)));
+	CHECK(setxattr(upper, name, "x", 1, XATTR_REPLACE) < 0 && errno == EROFS);
+	CHECK(removexattr(upper, name) < 0 && errno == EROFS);
+	CHECK(getxattr(lower, name, buf, sizeof(buf)) == sizeof(value));
+	CHECK(!memcmp(buf, value, sizeof(value)));
+	CHECK(removexattr(lower, name) == 0);
+	CHECK(getxattr(upper, name, NULL, 0) < 0 && errno == ENODATA);
+}
+
 static void readonly(int fd)
 {
 	CHECK(open("pattern", O_RDWR) < 0 && errno == EROFS);
@@ -131,6 +151,8 @@ int main(int argc, char **argv)
 	vectors(fd);
 	transfers(fd);
 	readonly(fd);
+	check_read_attrs("pattern", "/trees/io/pattern");
+	check_read_attrs("sub", "/trees/io/sub");
 	directories();
 	CHECK(close(fd) == 0);
 	puts("PASS kernel read IO");

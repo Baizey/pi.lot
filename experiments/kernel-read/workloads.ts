@@ -38,6 +38,11 @@ const workloads = [
     {
         name: "reads",
         command: String.raw`
+            test -L current && test -L linked || exit 32
+            readlink current
+            readlink linked
+            cmp current linked/a.txt
+            cmp current src/a.txt
             stat -c '%s %a' data/page.bin data/empty
             tail -c 7 data/page.bin
             grep -aoF -- ABCDEF data/page.bin
@@ -49,6 +54,8 @@ const workloads = [
                 const buffer = Buffer.alloc(8);
                 const count = fs.readSync(fd, buffer, 0, 8, 4094);
                 console.log(count, buffer.toString("hex"), fs.readSync(fd, buffer, 0, 8, 4105));
+                fs.fdatasyncSync(fd);
+                fs.fsyncSync(fd);
                 fs.closeSync(fd);
                 process.stdout.write(fs.readFileSync("src/sub dir/café.txt"));
                 for (const path of ["missing", "data/page.bin/child", "src"]) {
@@ -58,6 +65,7 @@ const workloads = [
             '
         `,
         expected: [
+            "src/a.txt", "src",
             "4105 644", "0 644", "ABCDEF", "ABCDEF", digest + "  data/page.bin", digest + "  -",
             "8 0000feff41424344 0", "item gamma", "ENOENT", "ENOTDIR", "EISDIR",
         ],

@@ -24,7 +24,7 @@ struct pilot_source {
 };
 
 static const struct file_operations directory_ops, regular_ops;
-static const struct inode_operations directory_inode_ops, regular_inode_ops;
+static const struct inode_operations directory_inode_ops, regular_inode_ops, link_ops;
 
 /* An absolute name is also a policy key. Never normalize a supplied key. */
 static bool canonical_source(const char *name)
@@ -49,13 +49,25 @@ static int lower_lookup(const struct pilot_mount *mount, const char *name,
 			       LOOKUP_NO_XDEV | LOOKUP_NO_SYMLINKS, result);
 }
 
-static bool supported(const struct pilot_mount *mount, const struct path *path)
+static bool supported(const struct pilot_mount *mount, const struct path *path, bool links)
 {
 	struct inode *inode = d_inode(path->dentry);
 
 	return path->mnt == mount->source.mnt && path_is_under(path, &mount->source) &&
 		!IS_ENCRYPTED(inode) && (S_ISDIR(inode->i_mode) ||
-			(S_ISREG(inode->i_mode) && inode->i_nlink == 1));
+			((S_ISREG(inode->i_mode) || (links && S_ISLNK(inode->i_mode))) &&
+			 inode->i_nlink == 1));
+}
+
+/* A moved directory retires every wrapper obtained through its old name.
+ * The ancestry is immutable, even when the VFS moves the upper dentry.
+ */
+bool pilot_retired(const struct pilot_node *node)
+{
+	for (; node; node = node->parent)
+		if (READ_ONCE(node->retired))
+			return true;
+	return false;
 }
 
 /* The pinned path prevents reuse of the old inode. Recheck after any policy
@@ -68,14 +80,14 @@ int pilot_current_path(const struct inode *inode)
 	struct path p;
 	int err;
 
-	if (READ_ONCE(node->retired))
+	if (pilot_retired(node))
 		return -ESTALE;
 	err = lower_lookup(mount, node->name, &p);
 
 	if (err)
 		return err;
-	err = path_equal(&p, &node->lower) && supported(mount, &p) &&
-		!READ_ONCE(node->retired) ? 0 : -ESTALE;
+	err = path_equal(&p, &node->lower) && supported(mount, &p, sb_rdonly(inode->i_sb)) &&
+		!pilot_retired(node) ? 0 : -ESTALE;
 	path_put(&p);
 	return err;
 }
@@ -89,7 +101,7 @@ static int revalidate(struct dentry *entry, unsigned int flags)
 
 static const struct dentry_operations cache_ops = { .d_revalidate = revalidate };
 
-struct pilot_node *pilot_alloc_node(const struct pilot_node *parent, const char *name)
+struct pilot_node *pilot_alloc_node(struct pilot_node *parent, const char *name)
 {
 	size_t len = strlen(name);
 	struct pilot_node *node;
@@ -102,6 +114,7 @@ struct pilot_node *pilot_alloc_node(const struct pilot_node *parent, const char 
 	if (!node)
 		return ERR_PTR(-ENOMEM);
 	node->version = 0;
+	node->parent = parent;
 	node->retired = false;
 	if (parent)
 		snprintf(node->name, len + 1, "%s/%s", parent->name, name);
@@ -115,11 +128,19 @@ void pilot_init_inode(struct inode *inode, struct pilot_node *node)
 	struct inode *backing = d_inode(node->lower.dentry);
 	bool ro = sb_rdonly(inode->i_sb);
 
+	/* Only an installed edit inode needs to retain its old ancestry. */
+	if (ro)
+		node->parent = NULL;
+	else if (node->parent)
+		refcount_inc(&node->parent->refs);
+	refcount_set(&node->refs, 1);
 	inode->i_private = node;
 	inode->i_ino = backing->i_ino;
 	fsstack_copy_attr_all(inode, backing);
 	fsstack_copy_inode_size(inode, backing);
-	if (S_ISDIR(backing->i_mode)) {
+	if (S_ISLNK(backing->i_mode)) {
+		inode->i_op = &link_ops;
+	} else if (S_ISDIR(backing->i_mode)) {
 		inode->i_op = ro ? &directory_inode_ops : &pilot_edit_dirs;
 		inode->i_fop = &directory_ops;
 	} else {
@@ -130,7 +151,7 @@ void pilot_init_inode(struct inode *inode, struct pilot_node *node)
 	}
 }
 
-static struct inode *wrap(struct super_block *sb, const struct pilot_node *parent,
+static struct inode *wrap(struct super_block *sb, struct pilot_node *parent,
 			  const char *name)
 {
 	struct pilot_mount *mount = sb->s_fs_info;
@@ -144,6 +165,9 @@ static struct inode *wrap(struct super_block *sb, const struct pilot_node *paren
 		struct dentry *actual;
 		bool matches;
 
+		err = -EACCES;
+		if (pilot_retired(parent))
+			goto discard;
 		err = lower_lookup(mount, node->name, &node->lower);
 		if (err)
 			goto discard;
@@ -158,7 +182,7 @@ static struct inode *wrap(struct super_block *sb, const struct pilot_node *paren
 		path_get(&node->lower);
 	}
 	err = -EACCES;
-	if (!supported(mount, &node->lower))
+	if (!supported(mount, &node->lower, sb_rdonly(sb)))
 		goto release;
 
 	inode = new_inode(sb);
@@ -222,20 +246,85 @@ int pilot_permission(struct mnt_idmap *idmap, struct inode *inode, int mask)
 	if ((mask & MAY_EXEC) && !S_ISDIR(inode->i_mode))
 		return -EACCES;
 	node = inode->i_private;
+	if (pilot_retired(node))
+		return -EACCES;
 	if ((mask & MAY_ACCESS) && (mask & MAY_WRITE) &&
 	    !pilot_allowed(inode->i_sb, node->name, PILOT_WRITE))
 		return -EACCES;
 	return path_permission(&node->lower, mask);
 }
 
+/* Only pass a single canonical relative hop to the upper VFS. Resolve both
+ * the literal target (without links) and the original link (with lower
+ * traversal checks) and require the very same object. The upper VFS will
+ * then walk the returned text and apply the target's own policy normally.
+ */
+static const char *read_link(struct dentry *entry, struct inode *inode,
+			     struct delayed_call *done)
+{
+	struct pilot_mount *mount = inode->i_sb->s_fs_info;
+	struct pilot_node *node = inode->i_private;
+	DEFINE_DELAYED_CALL(release);
+	struct path target, followed;
+	const char *text;
+	char *name, *copy;
+	int err = -EACCES;
+
+	if (!entry)
+		return ERR_PTR(-ECHILD);
+	if (!sb_rdonly(inode->i_sb) || !pilot_allowed(inode->i_sb, node->name, PILOT_READ) ||
+	    pilot_current_path(inode))
+		return ERR_PTR(-EACCES);
+	text = vfs_get_link(node->lower.dentry, &release);
+	if (IS_ERR(text))
+		return text;
+	if (!text || !*text || *text == '/')
+		goto out;
+	name = kasprintf(GFP_KERNEL, "%.*s%s",
+			 (int)(strrchr(node->name, '/') + 1 - node->name), node->name, text);
+	if (!name) {
+		err = -ENOMEM;
+		goto out;
+	}
+	if (!canonical_source(name) || !pilot_link_allowed(inode->i_sb, node->name, name) ||
+	    lower_lookup(mount, name, &target))
+		goto free_name;
+	if (!supported(mount, &target, false) ||
+	    path_permission(&target, d_is_dir(target.dentry) ? MAY_EXEC | MAY_READ : MAY_READ))
+		goto put_target;
+	if (vfs_path_lookup(mount->root.dentry, mount->root.mnt, node->name + 1,
+			    LOOKUP_NO_XDEV | LOOKUP_NO_MAGICLINKS | LOOKUP_FOLLOW, &followed))
+		goto put_target;
+	if (path_equal(&followed, &target) && !pilot_current_path(inode) &&
+	    pilot_link_allowed(inode->i_sb, node->name, name)) {
+		copy = kstrdup(text, GFP_KERNEL);
+		if (copy)
+			set_delayed_call(done, kfree_link, copy);
+		err = copy ? 0 : -ENOMEM;
+	}
+	path_put(&followed);
+put_target:
+	path_put(&target);
+free_name:
+	kfree(name);
+out:
+	do_delayed_call(&release);
+	return err ? ERR_PTR(err) : copy;
+}
+
+static const struct inode_operations link_ops = {
+	.get_link = read_link, .getattr = pilot_attributes, .setattr = pilot_no_change,
+	.permission = pilot_permission,
+};
+
 static const struct inode_operations directory_inode_ops = {
 	.lookup = pilot_lookup, .getattr = pilot_attributes, .setattr = pilot_no_change,
-	.permission = pilot_permission,
+	.permission = pilot_permission, .listxattr = pilot_listxattr,
 };
 
 static const struct inode_operations regular_inode_ops = {
 	.getattr = pilot_attributes, .setattr = pilot_no_change,
-	.permission = pilot_permission,
+	.permission = pilot_permission, .listxattr = pilot_listxattr,
 };
 
 static int recheck_read(struct inode *inode)
@@ -473,7 +562,7 @@ int pilot_mmap(struct file *file, struct vm_area_struct *vma)
 
 static const struct file_operations regular_ops = {
 	.owner = THIS_MODULE, .open = pilot_open, .release = pilot_release,
-	.read_iter = pilot_read, .llseek = pilot_seek, .mmap = pilot_mmap,
+	.read_iter = pilot_read, .llseek = pilot_seek, .mmap = pilot_mmap, .fsync = pilot_sync_file,
 	/* Copy from our checked read_iter. Never expose the lower page cache. */
 	.splice_read = copy_splice_read,
 };
@@ -504,9 +593,13 @@ static void evict(struct inode *inode)
 
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
-	if (node) {
+	/* Iterative release bounds kernel stack use on deep directory trees. */
+	while (node && refcount_dec_and_test(&node->refs)) {
+		struct pilot_node *parent = node->parent;
+
 		path_put(&node->lower);
 		kfree(node);
+		node = parent;
 	}
 }
 
@@ -516,7 +609,7 @@ static int no_remount(struct super_block *sb, int *flags, char *data)
 }
 
 static const struct super_operations super_ops = {
-	.statfs = simple_statfs, .drop_inode = generic_delete_inode, .evict_inode = evict,
+	.statfs = pilot_statfs, .drop_inode = generic_delete_inode, .evict_inode = evict,
 	.remount_fs = no_remount,
 };
 
@@ -540,8 +633,7 @@ static int fill(struct super_block *sb, void *data, int silent)
 	sb->s_op = &super_ops;
 	sb->s_d_op = &cache_ops;
 	sb->s_stack_depth = 1;
-	if (!sb_rdonly(sb))
-		sb->s_xattr = pilot_xattr_handlers;
+	sb->s_xattr = sb_rdonly(sb) ? pilot_ro_xattr_handlers : pilot_xattr_handlers;
 
 	get_fs_root(current->fs, &mount->root);
 	backing = mount->root.dentry->d_sb;

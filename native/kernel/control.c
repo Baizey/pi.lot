@@ -317,6 +317,21 @@ bool pilot_allowed(struct super_block *sb, const char *path, enum pilot_access a
 	return allowed;
 }
 
+bool pilot_link_allowed(struct super_block *sb, const char *path, const char *target)
+{
+	struct pilot_mount *mount = sb->s_fs_info;
+	struct pilot_control *ctl = mount->control;
+	bool allowed;
+
+	mutex_lock(&ctl->lock);
+	allowed = sb_rdonly(sb) && allowed_locked(ctl, path, PILOT_READ) &&
+		  allowed_locked(ctl, target, PILOT_READ) &&
+		  !pilot_has_child_policy(ctl->base, path) &&
+		  !pilot_has_child_policy(ctl->once, path);
+	mutex_unlock(&ctl->lock);
+	return allowed;
+}
+
 /* Private writable mappings require all three grants in the same snapshots.
  * The caller holds the mmap lock, so never wait for a userspace decision.
  */
@@ -351,6 +366,22 @@ bool pilot_read_write_allowed(struct super_block *sb, const char *path, const ch
 	allowed = allowed_locked(ctl, path, PILOT_READ) &&
 		  allowed_locked(ctl, path, PILOT_WRITE) &&
 		  (!rename_to || allowed_locked(ctl, rename_to, PILOT_WRITE));
+	mutex_unlock(&ctl->lock);
+	return allowed;
+}
+
+/* Check both trees together after all prompts and under the rename locks. */
+bool pilot_tree_move_allowed(struct super_block *sb, const char *path, const char *rename_to)
+{
+	struct pilot_mount *mount = sb->s_fs_info;
+	struct pilot_control *ctl = mount->control;
+	bool allowed;
+
+	if (sb_rdonly(sb))
+		return false;
+	mutex_lock(&ctl->lock);
+	allowed = !ctl->closed &&
+		  pilot_policy_allows_tree_move(ctl->base, ctl->once, path, rename_to);
 	mutex_unlock(&ctl->lock);
 	return allowed;
 }

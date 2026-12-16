@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Only regular files in an edit view forward the user namespace. */
+/* Regular files and directories forward only user.*. */
 #include <linux/limits.h>
 #include <linux/mount.h>
 #include <linux/xattr.h>
@@ -14,13 +14,13 @@ static int permit_xattr(struct inode *inode, enum pilot_access access)
 {
 	struct pilot_node *node = inode->i_private;
 
-	if (!S_ISREG(inode->i_mode))
+	if (!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode))
 		return -EOPNOTSUPP;
 	if (!pilot_allowed(inode->i_sb, node->name, access))
 		return -EACCES;
 	if (access == PILOT_WRITE)
-		return pilot_recheck_write(inode);
-	if (pilot_current_path(inode))
+		return pilot_recheck_metadata_write(inode);
+	if (pilot_current_path(inode) || IS_DEADDIR(d_inode(node->lower.dentry)))
 		return -EACCES;
 	return path_permission(&node->lower, MAY_READ);
 }
@@ -44,7 +44,7 @@ static int set_user_xattr(const struct xattr_handler *handler, struct mnt_idmap 
 	struct pilot_node *node = inode->i_private;
 	int err;
 
-	if (!S_ISREG(inode->i_mode))
+	if (!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode))
 		return -EOPNOTSUPP;
 	if (!pilot_allowed(inode->i_sb, node->name, PILOT_WRITE))
 		return -EACCES;
@@ -56,7 +56,10 @@ static int set_user_xattr(const struct xattr_handler *handler, struct mnt_idmap 
 	if (err)
 		goto drop;
 	name = xattr_full_name(handler, name);
-	/* A zero-length set still has a non-NULL value. */
+	/* Use the public VFS operations with the caller's credentials so the
+	 * lower sticky-directory owner check also runs for removals. Only a
+	 * removal has a NULL value, even when setting a zero-length attribute.
+	 */
 	if (value)
 		err = vfs_setxattr(&nop_mnt_idmap, node->lower.dentry, name, value, size, flags);
 	else
@@ -73,6 +76,13 @@ static const struct xattr_handler user_handler = {
 };
 
 const struct xattr_handler * const pilot_xattr_handlers[] = { &user_handler, NULL };
+
+static const struct xattr_handler read_handler = {
+	.prefix = XATTR_USER_PREFIX,
+	.get = get_user_xattr,
+};
+
+const struct xattr_handler * const pilot_ro_xattr_handlers[] = { &read_handler, NULL };
 
 /* Filter even size probes. Never place a lower ACL, label or trusted name
  * in the caller's buffer, including on an error path.

@@ -33,6 +33,17 @@ static void rejected_create(int flags, mode_t mode)
 	CHECK(lstat("rejected", &st) < 0 && errno == ENOENT);
 }
 
+static void regular_node(void)
+{
+	struct stat st;
+
+	CHECK(mknod("node", S_IFREG | 0600, 0) == 0);
+	CHECK(mknod("node", S_IFREG | 0600, 0) < 0 && errno == EEXIST);
+	CHECK(lstat("node", &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+	CHECK(st.st_uid == getuid() && st.st_nlink == 1 && st.st_size == 0);
+	CHECK(unlink("node") == 0);
+}
+
 static void positions(int fd)
 {
 	struct iovec parts[] = { { "AB", 2 }, { "cd", 2 } };
@@ -115,9 +126,21 @@ int main(int argc, char **argv)
 	struct statfs fs;
 	struct stat st;
 	CHECK(getuid() == 1000 && geteuid() == 1000);
+	if (argc == 3 && !strcmp(argv[1], "--denied")) {
+		CHECK(mknod(argv[2], S_IFREG | 0600, 0) < 0 && errno == EACCES);
+		return 0;
+	}
+	if (argc == 2 && !strcmp(argv[1], "--regular")) {
+		regular_node();
+		return 0;
+	}
 	CHECK(argc == 2 && argv[1][0] == '/' && chdir(argv[1]) == 0);
 	CHECK(statfs(".", &fs) == 0 && fs.f_type == 0x50494c54 && !(fs.f_flags & ST_RDONLY));
 	umask(0077);
+	regular_node();
+	CHECK(mkfifo("node", 0600) < 0);
+	CHECK(mknod("node", S_IFREG | 0400, 0) < 0);
+	CHECK(lstat("node", &st) < 0 && errno == ENOENT);
 	rejected_create(O_WRONLY, 0400);
 	rejected_create(O_RDWR, 0200);
 	rejected_create(O_RDONLY | O_TRUNC, 0600);

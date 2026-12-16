@@ -12,6 +12,8 @@ import {
 import {scriptedPolicyApproval} from "../../test/fixtures/QueuedPolicyApproval.js";
 import {checkWritePolicy} from "./write-policy.js";
 import {checkRenamePolicy} from "./rename-policy.js";
+import {checkTreePolicy} from "./tree-policy.js";
+import {checkLinkPolicy} from "./link-policy.js";
 import {checkCowPolicy} from "./cow-policy.js";
 import {benchmark} from "./benchmark.js";
 import {withController} from "./controller.js";
@@ -66,17 +68,23 @@ async function checkRuntime() {
             const file = await open(path, "r");
             try {
                 assert.equal((await file.read(Buffer.alloc(2), 0, 2, 0)).bytesRead, 2);
+                await file.sync();
+                await file.datasync();
                 set(PolicyFallbackResponse.deny);
                 await assert.rejects(file.read(Buffer.alloc(2), 0, 2, 0), denied);
+                await assert.rejects(file.sync(), denied);
+                await assert.rejects(file.datasync(), denied);
                 set(PolicyFallbackResponse.allow);
                 assert.equal(await readFile(path, "utf8"), "ok");
                 await chmod(target, 0);
                 await assert.rejects(file.read(Buffer.alloc(2), 0, 2, 0), denied);
+                await assert.rejects(file.sync(), denied);
                 await assert.rejects(readFile(path), denied);
                 await chmod(target, 0o644);
                 assert.equal((await file.read(Buffer.alloc(2), 0, 2, 0)).bytesRead, 2);
                 await rename("/trees/policy/replacement", target);
                 await assert.rejects(file.read(Buffer.alloc(2), 0, 2, 0), {errno: -constants.errno.ESTALE});
+                await assert.rejects(file.datasync(), {errno: -constants.errno.ESTALE});
                 assert.equal(await readFile(path, "utf8"), "new");
             } finally {
                 await file.close();
@@ -84,7 +92,7 @@ async function checkRuntime() {
         });
         await mounted(8, async path => {
             await assert.rejects(open(path, "w"), {code: "EROFS"});
-            await assert.rejects(readFile(path + "-link"), {code: /^(EACCES|ELOOP)$/});
+            assert.equal(await readFile(path + "-link", "utf8"), "new");
             await assert.rejects(readFile(path + "-hard"), denied);
         });
     } finally {
@@ -125,6 +133,7 @@ await checkLateApproval();
 console.log("PASS stale approval rejected and missing grant denied");
 console.log("PASS snapshot precedence, protected tree, isolation, conflicting and malformed updates");
 await checkRuntime();
+await checkLinkPolicy();
 console.log("PASS live PolicyRuntime, ONCE, retained reads, permissions, replacement and links");
 await checkCancellation();
 console.log("PASS cancellation during approval");
@@ -233,6 +242,7 @@ await checkIO();
 idle();
 await checkWritePolicy();
 await checkRenamePolicy();
+await checkTreePolicy();
 await checkCowPolicy();
 idle();
 const writer = new PolicyRuntime(agent, db, scriptedPolicyApproval(() => assert.fail("Unexpected prompt")));

@@ -14,5 +14,7 @@ int pilot_authorize(struct super_block *sb, const char *path, enum pilot_access 
 bool pilot_allowed(struct super_block *sb, const char *path, enum pilot_access access);
 bool pilot_private_allowed(struct super_block *sb, const char *path);
 bool pilot_read_write_allowed(struct super_block *sb, const char *path, const char *rename_to);
+bool pilot_tree_move_allowed(struct super_block *sb, const char *path, const char *rename_to);
+bool pilot_link_allowed(struct super_block *sb, const char *path, const char *target);
 
 #endif

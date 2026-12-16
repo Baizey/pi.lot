@@ -20,6 +20,12 @@ cleanup() {
     return "$status"
 }
 trap cleanup EXIT
+# Only the frozen archive qualifies as the read-only input for mixed jobs.
+# Validate it once before spawning an unprivileged process or taking timings.
+invalid="$(find /trees/large ! -type d ! \( -type f -links 1 \) -print -quit)"
+test -z "$invalid"
+busybox chown -R 0:0 /trees/large
+busybox chmod -R a-w /trees/large
 busybox mkdir -m 700 /tmp/pilot-outputs
 busybox chown 1000:1000 /tmp/pilot-outputs
 busybox mkdir -m 700 /trees/edit

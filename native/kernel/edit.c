@@ -12,9 +12,10 @@
 #include "fs.h"
 #include "control.h"
 
-static bool writable_file(struct inode *lower)
+static bool writable_metadata(struct inode *lower)
 {
-	return S_ISREG(lower->i_mode) && lower->i_nlink == 1 &&
+	return ((S_ISREG(lower->i_mode) && lower->i_nlink == 1) ||
+		(S_ISDIR(lower->i_mode) && !IS_DEADDIR(lower))) &&
 		!IS_IMMUTABLE(lower) && !IS_APPEND(lower) &&
 		!(lower->i_mode & (S_ISUID | S_ISGID));
 }
@@ -22,14 +23,19 @@ static bool writable_file(struct inode *lower)
 /* Do not return ESTALE for a changed target after a prompt. A namei retry
  * could otherwise apply the grant to the replacement at the same name.
  */
-int pilot_recheck_write(struct inode *inode)
+int pilot_recheck_metadata_write(struct inode *inode)
 {
 	struct pilot_node *node = inode->i_private;
 	struct inode *backing = d_inode(node->lower.dentry);
 
-	if (pilot_current_path(inode) || !writable_file(backing))
+	if (pilot_current_path(inode) || !writable_metadata(backing))
 		return -EACCES;
 	return path_permission(&node->lower, MAY_WRITE);
+}
+
+int pilot_recheck_write(struct inode *inode)
+{
+	return S_ISREG(inode->i_mode) ? pilot_recheck_metadata_write(inode) : -EACCES;
 }
 
 int pilot_permit_write(struct inode *inode)
@@ -99,7 +105,7 @@ static bool same_location(struct pilot_node *node)
 	char *buf, *name;
 	bool matches;
 
-	if (d_unlinked(d) || IS_DEADDIR(d_inode(d)) || READ_ONCE(node->retired))
+	if (d_unlinked(d) || IS_DEADDIR(d_inode(d)) || pilot_retired(node))
 		return false;
 	buf = __getname();
 	if (!buf)
@@ -125,17 +131,17 @@ static int set_times(struct inode *inode, const struct iattr *attr)
 	    attr->ia_valid & ~(ATTR_ATIME | ATTR_MTIME | ATTR_CTIME | ATTR_TIMES_SET |
 			       ATTR_ATIME_SET | ATTR_MTIME_SET))
 		return -EOPNOTSUPP;
-	err = pilot_permit_write(inode);
+	err = pilot_authorize(inode->i_sb, node->name, PILOT_WRITE);
 	if (err)
 		return err;
 	err = mnt_want_write(node->lower.mnt);
 	if (err)
 		return err;
-	err = pilot_recheck_write(inode);
+	err = pilot_recheck_metadata_write(inode);
 	if (err)
 		goto drop;
 	inode_lock(lower);
-	if (!same_location(node) || !writable_file(lower) ||
+	if (!same_location(node) || !writable_metadata(lower) ||
 	    !pilot_allowed(inode->i_sb, node->name, PILOT_WRITE))
 		err = -EACCES;
 	if (!err)
@@ -193,7 +199,9 @@ static struct dentry *locked_child(struct pilot_node *parent, struct dentry *upp
 	if (IS_ERR(lower))
 		return lower;
 	if (d_mountpoint(lower) || (node ?
-	    (lower != node->lower.dentry || !d_is_reg(lower) || d_inode(lower)->i_nlink != 1) :
+	    (lower != node->lower.dentry || pilot_retired(node) ||
+	     (S_ISDIR(inode->i_mode) ? !d_is_dir(lower) :
+	      (!d_is_reg(lower) || d_inode(lower)->i_nlink != 1))) :
 	    d_really_is_positive(lower))) {
 		dput(lower);
 		return ERR_PTR(-EACCES);
@@ -228,14 +236,13 @@ static void unlock_parent(struct pilot_node *parent)
 /* Preallocate both pieces of the upper inode before changing the lower
  * directory. After creation attach that precise lower dentry.
  */
-static int create_node(struct inode *dir, struct dentry *entry, umode_t mode, int flags)
+static int create_node(struct inode *dir, struct dentry *entry, umode_t mode, bool need_read)
 {
 	struct pilot_node *parent = dir->i_private;
 	struct pilot_node *node = pilot_alloc_node(parent, entry->d_name.name);
 	struct dentry *lower;
 	struct inode *inode;
 	bool directory = S_ISDIR(mode);
-	bool need_read = !directory && (flags & O_ACCMODE) == O_RDONLY;
 	int err;
 
 	if (IS_ERR(node))
@@ -322,7 +329,7 @@ static int edit_open(struct inode *dir, struct dentry *entry, struct file *file,
 		    (access != O_WRONLY && !(mode & S_IRUSR)) ||
 		    (access != O_RDONLY && !(mode & S_IWUSR)))
 			return -EACCES;
-		err = create_node(dir, entry, S_IFREG | (mode & 0777), original);
+		err = create_node(dir, entry, S_IFREG | (mode & 0777), access == O_RDONLY);
 		if (err)
 			return err;
 		file->f_mode |= FMODE_CREATED;
@@ -332,7 +339,19 @@ static int edit_open(struct inode *dir, struct dentry *entry, struct file *file,
 
 static int make_dir(struct mnt_idmap *map, struct inode *dir, struct dentry *entry, umode_t mode)
 {
-	return create_node(dir, entry, S_IFDIR | (mode & 01777), 0);
+	return create_node(dir, entry, S_IFDIR | (mode & 01777), false);
+}
+
+/* Linux dispatches mknod(S_IFREG) through .create. Unlike atomic_open this
+ * callback has no access flags, so require both grants and owner access.
+ * Leave .mknod unset. No special file can enter the view through this path.
+ */
+static int make_regular(struct mnt_idmap *map, struct inode *dir, struct dentry *entry,
+			umode_t mode, bool excl)
+{
+	if (!S_ISREG(mode) || (mode & 07000) || (mode & 0600) != 0600)
+		return -EACCES;
+	return create_node(dir, entry, mode, true);
 }
 
 static int remove_file(struct inode *dir, struct dentry *entry)
@@ -366,7 +385,7 @@ static int remove_file(struct inode *dir, struct dentry *entry)
 	return err;
 }
 
-static int move_file(struct mnt_idmap *map, struct inode *dir, struct dentry *src,
+static int move_node(struct mnt_idmap *map, struct inode *dir, struct dentry *src,
 		     struct inode *to, struct dentry *dst, unsigned int flags)
 {
 	struct pilot_node *parent = dir->i_private;
@@ -374,12 +393,13 @@ static int move_file(struct mnt_idmap *map, struct inode *dir, struct dentry *sr
 	struct pilot_node *old = d_inode(src)->i_private;
 	struct pilot_node *next;
 	struct dentry *from, *target, *trap;
+	bool directory = d_is_dir(src);
 	int err;
 
 	if (parent->lower.mnt != dest->lower.mnt)
 		return -EXDEV;
-	if ((flags & ~RENAME_NOREPLACE) || !d_is_reg(src) ||
-	    (d_is_positive(dst) && !d_is_reg(dst)))
+	if ((flags & ~RENAME_NOREPLACE) || (!directory && !d_is_reg(src)) ||
+	    (d_is_positive(dst) && (directory ? !d_is_dir(dst) : !d_is_reg(dst))))
 		return -EOPNOTSUPP;
 	next = pilot_alloc_node(dest, dst->d_name.name);
 	if (IS_ERR(next))
@@ -390,6 +410,8 @@ static int move_file(struct mnt_idmap *map, struct inode *dir, struct dentry *sr
 		err = pilot_authorize(dir->i_sb, old->name, PILOT_READ);
 	if (!err)
 		err = pilot_authorize(dir->i_sb, next->name, PILOT_WRITE);
+	if (!err && directory)
+		err = pilot_authorize(dir->i_sb, next->name, PILOT_READ);
 	if (err)
 		goto out;
 	if (pilot_current_path(dir) || (dir != to && pilot_current_path(to)) ||
@@ -422,8 +444,9 @@ static int move_file(struct mnt_idmap *map, struct inode *dir, struct dentry *sr
 	err = -EACCES;
 	if (trap != from && trap != target &&
 	    !((flags & RENAME_NOREPLACE) && d_really_is_positive(target)) &&
-	    !path_permission(&old->lower, MAY_READ) &&
-	    pilot_read_write_allowed(dir->i_sb, old->name, next->name))
+	    !path_permission(&old->lower, directory ? MAY_READ | MAY_EXEC : MAY_READ) &&
+	    (directory ? pilot_tree_move_allowed(dir->i_sb, old->name, next->name) :
+			 pilot_read_write_allowed(dir->i_sb, old->name, next->name)))
 		err = security_path_rename(&parent->lower, from, &dest->lower, target, flags);
 	if (!err) {
 		struct renamedata rd = {
@@ -436,8 +459,17 @@ static int move_file(struct mnt_idmap *map, struct inode *dir, struct dentry *sr
 		err = vfs_rename(&rd);
 		if (!err) {
 			WRITE_ONCE(old->retired, true);
-			if (d_inode(dst))
+			if (directory) {
+				set_nlink(dir, rd.old_dir->i_nlink);
+				if (dir != to)
+					set_nlink(to, rd.new_dir->i_nlink);
+			}
+			if (d_inode(dst)) {
+				struct pilot_node *replaced = d_inode(dst)->i_private;
+
+				WRITE_ONCE(replaced->retired, true);
 				clear_nlink(d_inode(dst));
+			}
 		}
 	}
 	/* A lower rename back must never revive the moved wrapper. The
@@ -458,6 +490,6 @@ out:
 const struct inode_operations pilot_edit_dirs = {
 	.permission = pilot_permission, .getattr = pilot_attributes,
 	.lookup = pilot_lookup, .atomic_open = edit_open, .unlink = remove_file,
-	.setattr = pilot_no_change,
-	.mkdir = make_dir, .rename = move_file,
+	.setattr = edit_attrs, .listxattr = pilot_listxattr,
+	.mkdir = make_dir, .create = make_regular, .rename = move_node,
 };

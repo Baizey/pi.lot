@@ -93,5 +93,5 @@ The pi.lot run also verifies mount cleanup. No model or provider is involved.
 
 The separate `scripts/benchmark-sandbox.ts` measures setup components without mounting.
 
-The separate [read-only kernel view experiment](../experiments/kernel-read/README.md) runs only in a disposable Linux guest.
+The [kernel filesystem experiment](../experiments/kernel-read/README.md) compares read-only views, isolated edits and mixed FUSE workloads in a disposable Linux guest.
 Normal builds and installs do not build, load or select a kernel module.

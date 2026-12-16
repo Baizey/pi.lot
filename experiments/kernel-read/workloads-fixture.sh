@@ -11,6 +11,8 @@ printf 'title\nitem alpha\nitem beta\n' >src/a.txt
 printf 'item gamma\n' >'src/sub dir/café.txt'
 printf 'item delta\n' >'src/sub dir/delta test.txt'
 printf 'ignored\n' >src/.hidden
+busybox ln -s src/a.txt current
+busybox ln -s src linked
 : >data/empty
 busybox dd if=/dev/zero of=data/page.bin bs=4096 count=1 2>/dev/null
 printf '\376\377ABCDEF\n' >>data/page.bin

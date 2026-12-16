@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 enum { BROKER_FD = 3, SLOTS = 128, MAX_LIVE = 16, ABANDONED = 73 };
-enum { ACQUIRE = 1, RELEASE, LIVE, PEAK, TOTAL };
+enum { ACQUIRE = 1, RELEASE, LIVE, PEAK, TOTAL, ACQUIRE_EDIT };
 
 union fd_control {
 	struct cmsghdr align;
@@ -46,6 +46,9 @@ static bool test_guest(void)
 		lstat("/run/pilot-kernel-test", &st) == 0 &&
 		S_ISREG(st.st_mode) && st.st_uid == 0 && (st.st_mode & 07777) == 0600 &&
 		lstat("/trees", &st) == 0 && S_ISDIR(st.st_mode) &&
+		st.st_uid == 0 && !(st.st_mode & 0022) &&
+		lstat("/trees/edit", &st) == 0 && S_ISDIR(st.st_mode) &&
+		st.st_uid == 1000 && (st.st_mode & 07777) == 0700 &&
 		lstat("/trees/large", &st) == 0 && S_ISDIR(st.st_mode) &&
 		lstat("/mnt", &st) == 0 && S_ISDIR(st.st_mode) &&
 		st.st_uid == 0 && !(st.st_mode & 0022);
@@ -68,7 +71,7 @@ static int release(struct view *view)
 	return 0;
 }
 
-static int acquire(unsigned slot, int *fd)
+static int acquire(unsigned slot, int *fd, bool edit)
 {
 	struct view *view = &views[slot];
 	char options[32];
@@ -87,8 +90,9 @@ static int acquire(unsigned slot, int *fd)
 	int controller = open("/dev/pilot_ro", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
 	if (controller >= 0)
 		snprintf(options, sizeof(options), "fd=%d", controller);
-	if (controller < 0 || mount("/trees", view->target, "pilot_ro",
-			MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, options) < 0) {
+	if (controller < 0 || mount(edit ? "/trees/edit" : "/trees", view->target,
+			edit ? "pilot_edit" : "pilot_ro",
+			(edit ? 0 : MS_RDONLY) | MS_NOSUID | MS_NODEV | MS_NOEXEC, options) < 0) {
 		int error = -errno;
 		if (controller >= 0)
 			close(controller);
@@ -109,7 +113,8 @@ static int request(uint32_t op, uint32_t slot, int *fd)
 	if (slot >= SLOTS)
 		return -EINVAL;
 	switch (op) {
-	case ACQUIRE: return acquire(slot, fd);
+	case ACQUIRE: return acquire(slot, fd, false);
+	case ACQUIRE_EDIT: return acquire(slot, fd, true);
 	case RELEASE: return release(&views[slot]);
 	case LIVE: return live;
 	case PEAK: return peak;

@@ -2,13 +2,17 @@
 #ifndef PILOT_KERNEL_CONTROL_H
 #define PILOT_KERNEL_CONTROL_H
 
+#include "policy.h"
+
 struct super_block;
 
 int pilot_control_start(void);
 void pilot_control_stop(void);
 int pilot_attach(struct super_block *sb, const char *data);
 void pilot_detach(struct super_block *sb);
-int pilot_authorize(struct super_block *sb, const char *path);
-bool pilot_read_allowed(struct super_block *sb, const char *path);
+int pilot_authorize(struct super_block *sb, const char *path, enum pilot_access access);
+bool pilot_allowed(struct super_block *sb, const char *path, enum pilot_access access);
+bool pilot_both_allowed(struct super_block *sb, const char *path, const char *other,
+			enum pilot_access second);
 
 #endif

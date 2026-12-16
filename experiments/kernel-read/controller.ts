@@ -37,10 +37,11 @@ export async function withController<T>(
     index: number,
     options: NativeFuseMountOptions,
     run: (signal: AbortSignal, source: string) => Promise<T>,
+    mode: "read" | "edit" = "read",
 ): Promise<T> {
     const view = options.policyView;
     options.signal?.throwIfAborted();
-    const {fd, source, releaseAfterWorker} = acquire(index);
+    const {fd, source, releaseAfterWorker} = acquire(index, mode);
     const input = new PassThrough();
     const output = new Writable({
         write(data: Buffer, _encoding, done) {

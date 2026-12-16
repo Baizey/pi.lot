@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* A controller is bound to exactly one read-only superblock. The open file
+/* A controller is bound to exactly one superblock. The open file
  * and the mount own independent references. Either endpoint can end access.
  */
 #include <linux/file.h>
@@ -16,7 +16,6 @@
 
 #include "control.h"
 #include "fs.h"
-#include "policy.h"
 
 /* NativeFilesystemPolicyProtocol. Each read or write is one complete message.
  * Base snapshots are sent verbatim. STOP explicitly wakes a blocked reader.
@@ -267,7 +266,8 @@ void pilot_detach(struct super_block *sb)
 	disconnect(mount->control);
 }
 
-static void enqueue(struct pilot_control *ctl, const char *path, u32 type, u64 id)
+static void enqueue(struct pilot_control *ctl, const char *path, enum pilot_access access,
+		    u32 type, u64 id)
 {
 	struct pilot_event *event;
 	size_t len = strlen(path), size = FRAME_HEADER + EVENT_HEADER + len;
@@ -285,7 +285,7 @@ static void enqueue(struct pilot_control *ctl, const char *path, u32 type, u64 i
 	put_unaligned_le64(id, data + 8);
 	put_unaligned_le64(pilot_revision(ctl->base), data + 16);
 	put_unaligned_le64(pilot_revision(ctl->once), data + 24);
-	data[32] = 1; /* READ */
+	data[32] = access;
 	put_unaligned_le32(len, data + 36);
 	memcpy(data + 40, path, len);
 	list_add_tail(&event->link, &ctl->events);
@@ -296,42 +296,72 @@ fail:
 	shutdown_locked(ctl);
 }
 
-/* Faults cannot wait for userspace or generate a policy prompt. */
-bool pilot_read_allowed(struct super_block *sb, const char *path)
+static bool allowed_locked(struct pilot_control *ctl, const char *path,
+			   enum pilot_access access)
+{
+	return !ctl->closed && pilot_decide(ctl->base, ctl->once, path, access) == PILOT_ALLOW;
+}
+
+/* Faults and final checks under filesystem locks cannot prompt. */
+bool pilot_allowed(struct super_block *sb, const char *path, enum pilot_access access)
 {
 	struct pilot_mount *mount = sb->s_fs_info;
 	struct pilot_control *ctl = mount->control;
 	bool allowed;
 
+	if (access == PILOT_WRITE && sb_rdonly(sb))
+		return false;
 	mutex_lock(&ctl->lock);
-	allowed = !ctl->closed &&
-		pilot_read_decision(ctl->base, ctl->once, path) == PILOT_ALLOW;
+	allowed = allowed_locked(ctl, path, access);
+	mutex_unlock(&ctl->lock);
+	return allowed;
+}
+
+/* A grant for create or rename may have changed during the other prompt.
+ * Require both grants in a single pair of current snapshots.
+ */
+bool pilot_both_allowed(struct super_block *sb, const char *path, const char *other,
+			enum pilot_access second)
+{
+	struct pilot_mount *mount = sb->s_fs_info;
+	struct pilot_control *ctl = mount->control;
+	bool allowed;
+
+	if (sb_rdonly(sb))
+		return false;
+	mutex_lock(&ctl->lock);
+	allowed = allowed_locked(ctl, path, PILOT_WRITE) &&
+		  allowed_locked(ctl, other, second);
 	mutex_unlock(&ctl->lock);
 	return allowed;
 }
 
 /* Never hold the snapshot lock while asking userspace. Serialize only misses
  * and recheck after waiting for a preceding approval. The reply alone cannot
- * grant a read, it must be covered by the current snapshots too.
+ * grant access. The current snapshots must cover the exact operation too.
  */
-int pilot_authorize(struct super_block *sb, const char *path)
+int pilot_authorize(struct super_block *sb, const char *path, enum pilot_access access)
 {
 	struct pilot_mount *mount = sb->s_fs_info;
 	struct pilot_control *ctl = mount->control;
 	bool serial = false;
 	int decision, result = -EACCES;
 
+	if (access == PILOT_WRITE && sb_rdonly(sb))
+		return -EROFS;
+	if (!path || (access != PILOT_READ && access != PILOT_WRITE))
+		return -EACCES;
 retry:
 	mutex_lock(&ctl->lock);
 	if (ctl->closed || !ctl->base || !ctl->once)
 		goto out;
-	decision = pilot_read_decision(ctl->base, ctl->once, path);
+	decision = pilot_decide(ctl->base, ctl->once, path, access);
 	if (decision == PILOT_ALLOW) {
 		result = 0;
 		goto out;
 	}
 	if (decision == PILOT_DENY) {
-		enqueue(ctl, path, DENIAL, 0);
+		enqueue(ctl, path, access, DENIAL, 0);
 		goto out;
 	}
 	if (!serial) {
@@ -344,15 +374,14 @@ retry:
 	ctl->delivered = false;
 	ctl->approved = false;
 	ctl->pending = ++ctl->sequence;
-	enqueue(ctl, path, MISS, ctl->pending);
+	enqueue(ctl, path, access, MISS, ctl->pending);
 	mutex_unlock(&ctl->lock);
 	decision = wait_event_interruptible(ctl->wait,
 			READ_ONCE(ctl->closed) || !READ_ONCE(ctl->pending));
 	mutex_lock(&ctl->lock);
 	if (decision)
 		shutdown_locked(ctl);
-	if (!ctl->closed && ctl->approved &&
-	    pilot_read_decision(ctl->base, ctl->once, path) == PILOT_ALLOW)
+	if (ctl->approved && allowed_locked(ctl, path, access))
 		result = 0;
 out:
 	mutex_unlock(&ctl->lock);

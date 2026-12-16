@@ -8,20 +8,22 @@ test -f /pilot-test/src/runtime/main.mjs
 test -d /trees/large
 test ! -e /dev/pilot_ro
 cd /
-for tree in /trees/policy /trees/io /trees/workload /tmp/pilot-outputs; do
+for tree in /trees/edit /trees/policy /trees/io /trees/workload /tmp/pilot-outputs; do
     test ! -e "$tree" && test ! -L "$tree" || exit 1
 done
 loaded=no
 cleanup() {
     status=0
     if test "$loaded" = yes; then busybox rmmod pilot_ro || status=1; fi
-    busybox rm -rf /trees/policy /trees/io /trees/workload /tmp/pilot-outputs || status=1
+    busybox rm -rf /trees/edit /trees/policy /trees/io /trees/workload /tmp/pilot-outputs || status=1
     busybox rm -f /run/pilot-kernel-test || status=1
     return "$status"
 }
 trap cleanup EXIT
 busybox mkdir -m 700 /tmp/pilot-outputs
 busybox chown 1000:1000 /tmp/pilot-outputs
+busybox mkdir -m 700 /trees/edit
+busybox chown 1000:1000 /trees/edit
 busybox mkdir /trees/policy
 busybox mkdir /trees/policy/private /trees/policy/more
 for f in plain sibling private/token more/file hard; do printf ok > "/trees/policy/$f"; done
@@ -44,6 +46,7 @@ loaded=yes
 timeout 20 /pilot-guest --check-disconnect
 timeout 480 /pilot-guest
 busybox rmdir /tmp/pilot-outputs
+busybox rmdir /trees/edit
 cleanup
 trap - EXIT
 test ! -e /dev/pilot_ro

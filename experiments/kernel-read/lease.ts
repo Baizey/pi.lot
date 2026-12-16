@@ -29,12 +29,12 @@ export function idle() {
     assert.equal(live(), 0);
     assert.ok(!descriptors().includes("/dev/pilot_ro"));
     assert.deepEqual(readdirSync("/mnt").filter(name => /^pilot-\d+$/.test(name)), []);
-    assert.doesNotMatch(readFileSync("/proc/self/mountinfo", "utf8"), / - pilot_ro /);
+    assert.doesNotMatch(readFileSync("/proc/self/mountinfo", "utf8"), / - pilot_(?:ro|edit) /);
 }
 
-export function acquire(slot: number) {
+export function acquire(slot: number, mode: "read" | "edit" = "read") {
     const source = "/mnt/pilot-" + slot;
-    const fd = transport.request(1, slot);
+    const fd = transport.request(mode === "edit" ? 6 : 1, slot);
     assert.equal(fd, 100 + slot, "Guest refused view " + slot + " with result " + fd);
     let connected = true;
     let released = false;

@@ -3,6 +3,7 @@
 #define PILOT_RO_FS_H
 
 #include <linux/path.h>
+#include <linux/fs.h>
 
 struct pilot_mount {
 	struct pilot_control *control;
@@ -10,4 +11,29 @@ struct pilot_mount {
 	struct path source;
 };
 
+struct pilot_node {
+	bool retired;
+	struct path lower;
+	u64 version;
+	char name[];
+};
+
+int pilot_current_path(const struct inode *inode);
+struct pilot_node *pilot_alloc_node(const struct pilot_node *parent, const char *name);
+void pilot_init_inode(struct inode *inode, struct pilot_node *node);
+extern const struct inode_operations pilot_edit_dirs;
+extern const struct inode_operations pilot_edit_files;
+extern const struct file_operations pilot_edit_ops;
+int pilot_open(struct inode *inode, struct file *file);
+int pilot_release(struct inode *inode, struct file *file);
+ssize_t pilot_read(struct kiocb *io, struct iov_iter *dst);
+loff_t pilot_seek(struct file *file, loff_t off, int whence);
+int pilot_mmap(struct file *file, struct vm_area_struct *vma);
+int pilot_permission(struct mnt_idmap *idmap, struct inode *inode, int mask);
+int pilot_attributes(struct mnt_idmap *idmap, const struct path *path, struct kstat *st,
+		     u32 mask, unsigned int flags);
+struct dentry *pilot_lookup(struct inode *parent, struct dentry *entry, unsigned int flags);
+int pilot_no_change(struct mnt_idmap *idmap, struct dentry *entry, struct iattr *attrs);
+int pilot_permit_file(struct file *file);
+int pilot_permit_write(struct inode *inode);
 #endif

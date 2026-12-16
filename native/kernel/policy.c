@@ -10,9 +10,7 @@
 
 #define HEADER_BYTES 20
 
-enum access_tag {
-	READ_ACCESS = 1,
-	WRITE_ACCESS = 2,
+enum {
 	MMAP_ACCESS = 3,
 	PROTECTED_TREE = 0xff,
 };
@@ -26,7 +24,7 @@ struct wire_rule {
 	u8 path[];
 } __packed;
 
-/* Keep the validated records in wire order, including non-read rules.
+/* Keep the validated records in wire order, including mmap rules.
  * The complete ordered snapshot determines equal-revision identity.
  */
 struct pilot_policy {
@@ -60,7 +58,7 @@ static bool validate(struct pilot_policy *policy, u32 count, bool base)
 		if (base && i == 0) {
 			if (rule->access != PROTECTED_TREE || layer || rule->decision != PILOT_DENY)
 				return false;
-		} else if (rule->access != READ_ACCESS && rule->access != WRITE_ACCESS &&
+		} else if (rule->access != PILOT_READ && rule->access != PILOT_WRITE &&
 			   rule->access != MMAP_ACCESS) {
 			return false;
 		}
@@ -114,7 +112,14 @@ u64 pilot_revision(const struct pilot_policy *policy)
 	return policy ? policy->revision : 0;
 }
 
-static int evaluate(const struct pilot_policy *policy, const char *path, size_t length)
+static bool same_or_child(const u8 *path, size_t length, const u8 *root, size_t len)
+{
+	return len <= length && !memcmp(root, path, len) &&
+		(len == length || root[len - 1] == '/' || path[len] == '/');
+}
+
+static int evaluate(const struct pilot_policy *policy, const u8 *path, size_t length,
+		    enum pilot_access access)
 {
 	const u8 *cursor = policy->rules, *end = cursor + policy->bytes;
 	u32 best_layer = 64, best_len = 0;
@@ -126,19 +131,23 @@ static int evaluate(const struct pilot_policy *policy, const char *path, size_t 
 		u32 len = le32_to_cpu(rule->length);
 
 		cursor = rule->path + len;
-		if (rule->access != READ_ACCESS && rule->access != PROTECTED_TREE)
+		if (rule->access == PROTECTED_TREE) {
+			/* Also prevent moving or replacing an ancestor of the store. */
+			if (same_or_child(path, length, rule->path, len) ||
+			    (access == PILOT_WRITE && length > 1 &&
+			     same_or_child(rule->path, len, path, length)))
+				return PILOT_DENY;
+			continue;
+		}
+		if (rule->access != access)
 			continue;
 		/* First matching layer wins. Within it, the longest component
 		 * prefix wins, preserving the first rule for equal lengths.
 		 */
 		if (layer > best_layer || (layer == best_layer && len <= best_len))
 			continue;
-		if (len > length || memcmp(rule->path, path, len))
+		if (!same_or_child(path, length, rule->path, len))
 			continue;
-		if (len != length && path[len - 1] != '/' && path[len] != '/')
-			continue;
-		if (rule->access == PROTECTED_TREE)
-			return PILOT_DENY;
 		best_layer = layer;
 		best_len = len;
 		decision = rule->decision;
@@ -146,17 +155,19 @@ static int evaluate(const struct pilot_policy *policy, const char *path, size_t 
 	return decision;
 }
 
-int pilot_read_decision(const struct pilot_policy *base, const struct pilot_policy *once,
-			const char *path)
+int pilot_decide(const struct pilot_policy *base, const struct pilot_policy *once,
+		 const char *path, enum pilot_access access)
 {
+	const u8 *bytes = (const u8 *)path;
 	size_t len;
 	int decision;
 
-	if (!base || !once || !path || path[0] != '/')
+	if (!base || !once || !path || path[0] != '/' ||
+	    (access != PILOT_READ && access != PILOT_WRITE))
 		return PILOT_DENY;
 	len = strnlen(path, PATH_MAX);
 	if (len == PATH_MAX)
 		return PILOT_DENY;
-	decision = evaluate(base, path, len);
-	return decision == PILOT_UNKNOWN ? evaluate(once, path, len) : decision;
+	decision = evaluate(base, bytes, len, access);
+	return decision == PILOT_UNKNOWN ? evaluate(once, bytes, len, access) : decision;
 }

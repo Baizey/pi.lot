@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Experimental read-only subtree. No writes, links or execution. */
+/* Experimental stackable subtrees. Only pilot_edit accepts mutations. */
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/fs_stack.h>
@@ -12,6 +12,7 @@
 #include <linux/namei.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
+#include <linux/security.h>
 #include <linux/uio.h>
 
 #include "fs.h"
@@ -20,12 +21,6 @@
 struct pilot_source {
 	const char *name;
 	const char *options;
-};
-
-struct pilot_node {
-	struct path lower;
-	u64 version;
-	char name[];
 };
 
 static const struct file_operations directory_ops, regular_ops;
@@ -66,16 +61,21 @@ static bool supported(const struct pilot_mount *mount, const struct path *path)
 /* The pinned path prevents reuse of the old inode. Recheck after any policy
  * wait, including on retained handles. This is not atomic with the lower I/O.
  */
-static int current_path(const struct inode *inode)
+int pilot_current_path(const struct inode *inode)
 {
 	struct pilot_mount *mount = inode->i_sb->s_fs_info;
 	struct pilot_node *node = inode->i_private;
 	struct path p;
-	int err = lower_lookup(mount, node->name, &p);
+	int err;
+
+	if (READ_ONCE(node->retired))
+		return -ESTALE;
+	err = lower_lookup(mount, node->name, &p);
 
 	if (err)
 		return err;
-	err = path_equal(&p, &node->lower) && supported(mount, &p) ? 0 : -ESTALE;
+	err = path_equal(&p, &node->lower) && supported(mount, &p) &&
+		!READ_ONCE(node->retired) ? 0 : -ESTALE;
 	path_put(&p);
 	return err;
 }
@@ -84,19 +84,15 @@ static int revalidate(struct dentry *entry, unsigned int flags)
 {
 	if (flags & LOOKUP_RCU)
 		return -ECHILD;
-	return d_really_is_positive(entry) && !current_path(d_inode(entry));
+	return d_really_is_positive(entry) && !pilot_current_path(d_inode(entry));
 }
 
 static const struct dentry_operations cache_ops = { .d_revalidate = revalidate };
 
-static struct inode *wrap(struct super_block *sb, const struct pilot_node *parent,
-			  const char *name)
+struct pilot_node *pilot_alloc_node(const struct pilot_node *parent, const char *name)
 {
-	struct pilot_mount *mount = sb->s_fs_info;
-	struct inode *inode, *backing;
-	struct pilot_node *node;
 	size_t len = strlen(name);
-	int err;
+	struct pilot_node *node;
 
 	if (parent)
 		len += strlen(parent->name) + 1;
@@ -106,11 +102,48 @@ static struct inode *wrap(struct super_block *sb, const struct pilot_node *paren
 	if (!node)
 		return ERR_PTR(-ENOMEM);
 	node->version = 0;
+	node->retired = false;
+	if (parent)
+		snprintf(node->name, len + 1, "%s/%s", parent->name, name);
+	else
+		memcpy(node->name, name, len + 1);
+	return node;
+}
+
+void pilot_init_inode(struct inode *inode, struct pilot_node *node)
+{
+	struct inode *backing = d_inode(node->lower.dentry);
+	bool ro = sb_rdonly(inode->i_sb);
+
+	inode->i_private = node;
+	inode->i_ino = backing->i_ino;
+	fsstack_copy_attr_all(inode, backing);
+	fsstack_copy_inode_size(inode, backing);
+	if (S_ISDIR(backing->i_mode)) {
+		inode->i_op = ro ? &directory_inode_ops : &pilot_edit_dirs;
+		inode->i_fop = &directory_ops;
+	} else {
+		/* Faults fill order-zero file-cache pages with kernel_read(). */
+		mapping_set_gfp_mask(inode->i_mapping, GFP_USER);
+		inode->i_op = ro ? &regular_inode_ops : &pilot_edit_files;
+		inode->i_fop = ro ? &regular_ops : &pilot_edit_ops;
+	}
+}
+
+static struct inode *wrap(struct super_block *sb, const struct pilot_node *parent,
+			  const char *name)
+{
+	struct pilot_mount *mount = sb->s_fs_info;
+	struct pilot_node *node = pilot_alloc_node(parent, name);
+	struct inode *inode;
+	int err;
+
+	if (IS_ERR(node))
+		return ERR_CAST(node);
 	if (parent) {
 		struct dentry *actual;
 		bool matches;
 
-		snprintf(node->name, len + 1, "%s/%s", parent->name, name);
 		err = lower_lookup(mount, node->name, &node->lower);
 		if (err)
 			goto discard;
@@ -121,7 +154,6 @@ static struct inode *wrap(struct super_block *sb, const struct pilot_node *paren
 		if (!matches)
 			goto release;
 	} else {
-		memcpy(node->name, name, len + 1);
 		node->lower = mount->source;
 		path_get(&node->lower);
 	}
@@ -129,24 +161,11 @@ static struct inode *wrap(struct super_block *sb, const struct pilot_node *paren
 	if (!supported(mount, &node->lower))
 		goto release;
 
-	backing = d_inode(node->lower.dentry);
 	inode = new_inode(sb);
 	err = -ENOMEM;
 	if (!inode)
 		goto release;
-	inode->i_private = node;
-	inode->i_ino = backing->i_ino;
-	fsstack_copy_attr_all(inode, backing);
-	fsstack_copy_inode_size(inode, backing);
-	if (S_ISDIR(backing->i_mode)) {
-		inode->i_op = &directory_inode_ops;
-		inode->i_fop = &directory_ops;
-	} else {
-		/* Faults fill order-zero file-cache pages with kernel_read(). */
-		mapping_set_gfp_mask(inode->i_mapping, GFP_USER);
-		inode->i_op = &regular_inode_ops;
-		inode->i_fop = &regular_ops;
-	}
+	pilot_init_inode(inode, node);
 	return inode;
 release:
 	path_put(&node->lower);
@@ -155,22 +174,25 @@ discard:
 	return ERR_PTR(err);
 }
 
-static struct dentry *lookup(struct inode *parent, struct dentry *entry, unsigned int flags)
+struct dentry *pilot_lookup(struct inode *parent, struct dentry *entry, unsigned int flags)
 {
 	struct inode *inode = wrap(parent->i_sb, parent->i_private, entry->d_name.name);
 
-	if (IS_ERR(inode))
-		return ERR_CAST(inode);
+	if (IS_ERR(inode)) {
+		if (PTR_ERR(inode) != -ENOENT || sb_rdonly(parent->i_sb))
+			return ERR_CAST(inode);
+		inode = NULL; /* VFS needs a negative dentry for creation. */
+	}
 	d_add(entry, inode);
 	return NULL;
 }
 
-static int attributes(struct mnt_idmap *idmap, const struct path *path, struct kstat *st,
+int pilot_attributes(struct mnt_idmap *idmap, const struct path *path, struct kstat *st,
 		      u32 mask, unsigned int flags)
 {
 	struct inode *inode = d_inode(path->dentry);
 	struct pilot_node *node = inode->i_private;
-	int err = current_path(inode);
+	int err = pilot_current_path(inode);
 
 	/* Never forward AT_GETATTR_NOSEC. The lower path needs its own check. */
 	if (!err)
@@ -180,7 +202,7 @@ static int attributes(struct mnt_idmap *idmap, const struct path *path, struct k
 	return err;
 }
 
-static int no_change(struct mnt_idmap *map, struct dentry *d, struct iattr *attrs)
+int pilot_no_change(struct mnt_idmap *map, struct dentry *d, struct iattr *attrs)
 {
 	return -EROFS;
 }
@@ -189,34 +211,37 @@ static int no_change(struct mnt_idmap *map, struct dentry *d, struct iattr *attr
  * the current caller's credentials on the lower object for access and search.
  * The pinned lower path requires a ref-walk, not an RCU-only lookup.
  */
-static int pilot_permission(struct mnt_idmap *idmap, struct inode *inode, int mask)
+int pilot_permission(struct mnt_idmap *idmap, struct inode *inode, int mask)
 {
 	struct pilot_node *node;
 
 	if (mask & MAY_NOT_BLOCK)
 		return -ECHILD;
-	if (mask & MAY_WRITE)
+	if ((mask & MAY_WRITE) && sb_rdonly(inode->i_sb))
 		return -EROFS;
 	if ((mask & MAY_EXEC) && !S_ISDIR(inode->i_mode))
 		return -EACCES;
 	node = inode->i_private;
+	if ((mask & MAY_ACCESS) && (mask & MAY_WRITE) &&
+	    !pilot_allowed(inode->i_sb, node->name, PILOT_WRITE))
+		return -EACCES;
 	return path_permission(&node->lower, mask);
 }
 
 static const struct inode_operations directory_inode_ops = {
-	.lookup = lookup, .getattr = attributes, .setattr = no_change,
+	.lookup = pilot_lookup, .getattr = pilot_attributes, .setattr = pilot_no_change,
 	.permission = pilot_permission,
 };
 
 static const struct inode_operations regular_inode_ops = {
-	.getattr = attributes, .setattr = no_change,
+	.getattr = pilot_attributes, .setattr = pilot_no_change,
 	.permission = pilot_permission,
 };
 
 static int recheck_read(struct inode *inode)
 {
 	struct pilot_node *node = inode->i_private;
-	int err = current_path(inode);
+	int err = pilot_current_path(inode);
 
 	return err ? err : path_permission(&node->lower, MAY_READ);
 }
@@ -224,37 +249,65 @@ static int recheck_read(struct inode *inode)
 static int permit(struct inode *inode)
 {
 	struct pilot_node *node = inode->i_private;
-	int err = pilot_authorize(inode->i_sb, node->name);
+	int err = pilot_authorize(inode->i_sb, node->name, PILOT_READ);
 
 	return err ? err : recheck_read(inode);
 }
 
-static int pilot_open(struct inode *inode, struct file *file)
+int pilot_permit_file(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+
+	return file->f_mode & FMODE_WRITE ? pilot_permit_write(inode) : permit(inode);
+}
+
+int pilot_open(struct inode *inode, struct file *file)
 {
 	struct pilot_node *node = inode->i_private;
 	struct file *lower;
+	bool writing = file->f_mode & FMODE_WRITE;
+	int mask = ACC_MODE(file->f_flags);
 	int err;
 
-	if ((file->f_mode & (FMODE_WRITE | FMODE_EXEC)) ||
-	    (file->f_flags & (O_TRUNC | O_CREAT | O_DIRECT)))
+	if (file->f_mode & FMODE_EXEC)
+		return -EACCES;
+	if (sb_rdonly(inode->i_sb) && (writing || (file->f_flags & (O_TRUNC | O_CREAT))))
 		return -EROFS;
-	err = permit(inode);
+	if (!writing && (file->f_flags & O_TRUNC))
+		return -EACCES;
+	if ((file->f_flags & O_DIRECT) || (file->f_flags & O_ACCMODE) == O_ACCMODE)
+		return -EOPNOTSUPP;
+	if (file->f_flags & O_APPEND)
+		mask |= MAY_APPEND;
+	/* Like FUSE, O_RDWR opens need write authority. Reads and mapping
+	 * faults check read authority separately, including on that handle.
+	 * Do not pass O_TRUNC or O_CREAT through to the backing open.
+	 */
+	err = pilot_permit_file(file);
+	if (!err && writing)
+		err = path_permission(&node->lower, mask);
 	if (err)
 		return err;
-	lower = dentry_open(&node->lower, O_RDONLY | O_NONBLOCK, current_cred());
+	lower = dentry_open(&node->lower, (file->f_flags & O_ACCMODE) |
+			    O_NONBLOCK | O_LARGEFILE, current_cred());
 	if (IS_ERR(lower))
 		return PTR_ERR(lower);
+	err = security_file_post_open(lower, mask);
+	if (err) {
+		fput(lower);
+		return err;
+	}
 	file->private_data = lower;
 	return 0;
 }
 
-static int pilot_release(struct inode *inode, struct file *file)
+int pilot_release(struct inode *inode, struct file *file)
 {
 	fput(file->private_data);
 	return 0;
 }
 
-static ssize_t pilot_read(struct kiocb *io, struct iov_iter *dst)
+ssize_t pilot_read(struct kiocb *io, struct iov_iter *dst)
 {
 	struct file *file = io->ki_filp;
 	int err;
@@ -269,10 +322,10 @@ static ssize_t pilot_read(struct kiocb *io, struct iov_iter *dst)
  * lower filesystem to interpret SEEK_CUR, current EOF, holes or dir cookies.
  * The private lower file is one level beneath the VFS-locked upper file.
  */
-static loff_t pilot_seek(struct file *file, loff_t off, int whence)
+loff_t pilot_seek(struct file *file, loff_t off, int whence)
 {
 	struct file *lower = file->private_data;
-	int err = permit(file_inode(file));
+	int err = pilot_permit_file(file);
 	loff_t result;
 
 	if (err)
@@ -291,7 +344,7 @@ static int mapping_access(struct inode *inode)
 {
 	struct pilot_node *node = inode->i_private;
 
-	if (!pilot_read_allowed(inode->i_sb, node->name))
+	if (!pilot_allowed(inode->i_sb, node->name, PILOT_READ))
 		return -EACCES;
 	return recheck_read(inode);
 }
@@ -383,7 +436,7 @@ static const struct vm_operations_struct pilot_vm_ops = {
 	.fault = pilot_fault,
 };
 
-static int pilot_mmap(struct file *file, struct vm_area_struct *vma)
+int pilot_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	int err;
 
@@ -460,7 +513,7 @@ static int fill(struct super_block *sb, void *data, int silent)
 	if (!mount)
 		return -ENOMEM;
 	sb->s_fs_info = mount;
-	sb->s_flags |= SB_RDONLY;
+	/* mount_nodev carries the validated mode into this superblock. */
 	sb->s_iflags |= SB_I_NOEXEC | SB_I_NODEV | SB_I_NOIDMAP;
 	sb->s_magic = 0x50494c54;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
@@ -506,20 +559,33 @@ static void unmount(struct super_block *sb)
 	kfree(mount);
 }
 
+static struct file_system_type edit_fs;
+
 static struct dentry *pilot_mount_tree(struct file_system_type *type, int flags,
 				       const char *source, void *data)
 {
 	struct pilot_source params = { .name = source, .options = data };
 
-	if (!(flags & SB_RDONLY) || !capable(CAP_SYS_ADMIN))
+	if (!capable(CAP_SYS_ADMIN))
 		return ERR_PTR(-EPERM);
 	if (!canonical_source(source) || !data)
 		return ERR_PTR(-EINVAL);
+	if (type == &edit_fs) {
+		if ((flags & SB_RDONLY) || strcmp(source, "/trees/edit"))
+			return ERR_PTR(-EPERM);
+	} else if (!(flags & SB_RDONLY)) {
+		return ERR_PTR(-EROFS);
+	}
 	return mount_nodev(type, flags, &params, fill);
 }
 
 static struct file_system_type pilot_fs = {
 	.owner = THIS_MODULE, .name = "pilot_ro",
+	.mount = pilot_mount_tree, .kill_sb = unmount,
+};
+
+static struct file_system_type edit_fs = {
+	.owner = THIS_MODULE, .name = "pilot_edit",
 	.mount = pilot_mount_tree, .kill_sb = unmount,
 };
 
@@ -530,6 +596,11 @@ static int __init start(void)
 	if (err)
 		return err;
 	err = register_filesystem(&pilot_fs);
+	if (!err) {
+		err = register_filesystem(&edit_fs);
+		if (err)
+			unregister_filesystem(&pilot_fs);
+	}
 	if (err)
 		pilot_control_stop();
 	return err;
@@ -537,6 +608,7 @@ static int __init start(void)
 
 static void __exit stop(void)
 {
+	unregister_filesystem(&edit_fs);
 	unregister_filesystem(&pilot_fs);
 	pilot_control_stop();
 }
@@ -544,4 +616,4 @@ static void __exit stop(void)
 module_init(start);
 module_exit(stop);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Experimental pi.lot read-only filesystem");
+MODULE_DESCRIPTION("Experimental pi.lot guest filesystems");

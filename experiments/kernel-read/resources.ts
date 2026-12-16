@@ -20,9 +20,9 @@ function snapshot() {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
     }
-    const files = ["/tmp", "/var/tmp", "/run/user/1000", "/home/pilot", "/dev/shm"]
+    const files = ["/trees/edit", "/tmp", "/var/tmp", "/run/user/1000", "/home/pilot", "/dev/shm"]
         .flatMap(dir => readdirSync(dir, {recursive: true}).map(name => dir + "/" + name));
-    const mounts = readFileSync("/proc/self/mountinfo", "utf8").split("\n").filter(line => / - (fuse|pilot_ro)/.test(line));
+    const mounts = readFileSync("/proc/self/mountinfo", "utf8").split("\n").filter(line => / - (fuse|pilot_ro|pilot_edit)/.test(line));
     return {processes, descriptors: descriptors(), files: files.sort(), mounts};
 }
 

@@ -2,13 +2,15 @@ import {lstatSync, readFileSync, unlinkSync} from "node:fs";
 import {checkpoint, interruptionChecks} from "./resources.js";
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
+import {runWriteWorkloads} from "./write-workloads.js";
+import {PolicyDao} from "../../src/storage/PolicyDao.js";
 import {runWorkloads} from "./workloads.js";
 import {idle, total} from "./lease.js";
 import {
     createBashToolDefinition, SessionManager, type ExtensionAPI, type ExtensionToolContext, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {initialPolicyDefaults} from "../../src/policy/defaults.js";
-import {POLICY_AREAS, PolicyFallbackResponse} from "../../src/policy/types.js";
+import {POLICY_AREAS, PolicyAccessType, PolicyFallbackResponse, PolicyLifetime, PolicyResponse} from "../../src/policy/types.js";
 import {PilotSessionRuntime} from "../../src/runtime/PilotSessionRuntime.js";
 import {SqliteDatabase} from "../../src/storage/sqlite.js";
 import {BashTool} from "../../src/tools/builtin/BashTool.js";
@@ -21,6 +23,11 @@ const digest = "bd427141fd67acb320fc3987d16eb4c59018053526ce83e5cd78982d9cf3e898
 const grep = 'export LC_ALL=C; TIMEFORMAT="GREP_TIMES %R %U %S"; { time grep -r --include="*.ts" -hF -- NetworkDecision large; } 2>&1';
 
 export async function benchmark() {
+    await session(true);
+    await session(false);
+}
+
+async function session(edit: boolean) {
     assert.notEqual(process.getuid?.(), 0);
     idle();
     const clean = checkpoint();
@@ -30,8 +37,17 @@ export async function benchmark() {
     const defaults = {...initialPolicyDefaults};
     for (const area of POLICY_AREAS) defaults[area] = PolicyFallbackResponse.deny;
     defaults.fs_read = PolicyFallbackResponse.allow;
+    const database = SqliteDatabase.open(":memory:");
+    if (edit) {
+        const accessType = PolicyAccessType.FS_WRITE;
+        new PolicyDao(database).upsertPolicies([{
+            pattern: "/trees/edit", info: {[accessType]: {
+                accessType, status: PolicyResponse.ALLOWED, lifetime: PolicyLifetime.LOCAL, reason: "Guest edit fixture",
+            }},
+        }]);
+    }
     const runtime = new PilotSessionRuntime(ctx, {
-        openDatabase: () => SqliteDatabase.open(":memory:"),
+        openDatabase: () => database,
         policyDefaultsStore: {load: () => defaults, save: () => assert.fail("Unexpected policy save")},
         credentialIpcConfigStore: {load: () => ({unixSockets: []})},
         onHumanPolicyWaitChange(active) {if (active) assert.fail("Unexpected policy prompt")},
@@ -45,6 +61,14 @@ export async function benchmark() {
         const broker = runtime.nativeFuseSessionBroker;
         const pid = broker.pid;
         assert.ok(pid);
+        if (edit) {
+            const count = total();
+            await runWriteWorkloads(bash, ctx);
+            assert.equal(total(), count + 2);
+            assert.equal(broker.activeMountCount, 0);
+            assert.equal(broker.mountedFilesystemCount, 0);
+            return;
+        }
         await runWorkloads(bash, ctx);
         await interruptionChecks(bash, ctx);
         const cleaned = checkpoint();
@@ -102,7 +126,7 @@ export async function benchmark() {
         }
     } finally {
         await runtime.close();
+        await clean();
     }
-    await clean();
     console.log("PASS no leftover processes, zombies, descriptors, files or mounts");
 }

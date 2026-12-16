@@ -12,10 +12,11 @@ export {applyWorkerResourceEnvironment} from "../../src/policy/network/worker/Wo
 
 // The index is chosen by the trusted harness and scoped to one execute call.
 // No command argument, environment variable or workspace file supplies a path.
-const selected = new AsyncLocalStorage<number | undefined>();
-const active = new AsyncLocalStorage<string>();
+type Selection = number | "edit" | undefined;
+const selected = new AsyncLocalStorage<Selection>();
+const active = new AsyncLocalStorage<WorkerBindMount>();
 
-export function testMount<T>(index: number | undefined, run: () => Promise<T>) {
+export function testMount<T>(index: Selection, run: () => Promise<T>) {
     return selected.run(index, run);
 }
 
@@ -25,35 +26,40 @@ export async function withNativeFuseFilesystem<T>(
     const index = selected.getStore();
     if (index === undefined) return withFuse(options, run);
     assert.equal(options.cwd, "/trees");
-    assert.ok(Number.isInteger(index) && index >= 10 && index <= 23);
-    return withController(index, options, (signal, source) =>
-        withFuse({...options, signal}, context => active.run(source, () => run(context))));
+    const edit = index === "edit";
+    assert.ok(edit || (Number.isInteger(index) && index >= 10 && index <= 23));
+    return withController(edit ? 75 : index, options, (signal, source) => {
+        const mount = {source, destination: edit ? "/trees/edit" : "/trees", readOnly: !edit};
+        return withFuse({...options, signal}, context => active.run(mount, () => run(context)));
+    }, edit ? "edit" : "read");
 }
 
 export function workerBindMountArguments(mounts: readonly WorkerBindMount[]) {
-    const source = active.getStore();
-    return bind(source ? [{source, destination: "/trees", readOnly: true}, ...mounts] : mounts);
+    const mount = active.getStore();
+    return bind(mount ? [mount, ...mounts] : mounts);
 }
 
 // Check the actual command namespace before timing. A failed bind must never
 // turn into a plausible-looking stock sample.
-export function workerCheck(device: "hybrid" | "none") {
+export function workerCheck(device: "hybrid" | "none" | "edit") {
+    const edit = device === "edit";
     return `
         for fd in 3 {100..227}; do [[ ! -L /proc/self/fd/$fd ]] || exit 90; done
         root_fuse=0
         view=none
         while read -r id pid dev root where flags tail; do
             if [[ "$where" == / && " $tail " == *" - fuse"* ]]; then root_fuse=1; fi
-            if [[ "$where" == /trees ]]; then
-                [[ "$view" == none && "$root" == / && " $tail " == *" - pilot_ro "* ]] || exit 91
-                for flag in ro noexec nodev nosuid; do
+            if [[ "$where" == /trees || "$where" == /trees/edit ]]; then
+                [[ "$where" == ${edit ? "/trees/edit" : "/trees"} ]] || exit 95
+                [[ "$view" == none && "$root" == / && " $tail " == *" - ${edit ? "pilot_edit" : "pilot_ro"} "* ]] || exit 91
+                for flag in ${edit ? "rw" : "ro"} noexec nodev nosuid; do
                     [[ ",$flags," == *",$flag,"* ]] || exit 92
                 done
                 view=$dev
             fi
         done < /proc/self/mountinfo
         [[ "$PWD" == /trees && "$root_fuse" == 1 ]] || exit 93
-        ${device === "hybrid" ? '[[ "$view" =~ ^[0-9]+:[0-9]+$ ]]' : '[[ "$view" == none ]]'} || exit 94
+        ${device !== "none" ? '[[ "$view" =~ ^[0-9]+:[0-9]+$ ]]' : '[[ "$view" == none ]]'} || exit 94
         echo "VIEW_CHECK $view"
     `;
 }

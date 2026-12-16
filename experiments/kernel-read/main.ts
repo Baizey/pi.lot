@@ -10,6 +10,7 @@ import {
     PolicyAccessType, PolicyArea, PolicyFallbackResponse, PolicyLifetime, PolicyResponse,
 } from "../../src/policy/types.js";
 import {scriptedPolicyApproval} from "../../test/fixtures/QueuedPolicyApproval.js";
+import {checkWritePolicy} from "./write-policy.js";
 import {benchmark} from "./benchmark.js";
 import {withController} from "./controller.js";
 import {checkLateApproval, checkWire} from "./wire-checks.js";
@@ -227,6 +228,23 @@ await checkConcurrent();
 await checkBroker();
 console.log("PASS concurrent views, worker pool progress, capacity and reuse");
 await checkIO();
+idle();
+await checkWritePolicy();
+const writer = new PolicyRuntime(agent, db, scriptedPolicyApproval(() => assert.fail("Unexpected prompt")));
+writer.setDefaultResponse(PolicyArea.fs_read, PolicyFallbackResponse.allow);
+writer.setDefaultResponse(PolicyArea.fs_write, PolicyFallbackResponse.allow);
+writer.setDefaultResponse(PolicyArea.fs_mmap_paths, PolicyFallbackResponse.deny);
+const writeView = writer.beginNativeFilesystemToolCall(agent, {toolName: "bash"});
+try {
+    await withController(74, {cwd: "/trees/edit", policyView: writeView}, async (_, source) => {
+        const result = await promisify(execFile)("/write-checks", [source], {timeout: 20_000});
+        assert.equal(result.stdout, "PASS kernel write IO\n");
+        console.log(result.stdout.trim());
+    }, "edit");
+} finally {
+    writeView.close();
+    writer.beginShutdown();
+}
 idle();
 await benchmark();
 idle();

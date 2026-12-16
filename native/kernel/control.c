@@ -8,6 +8,7 @@
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
@@ -205,9 +206,24 @@ static ssize_t control_read(struct file *file, char __user *data,
 	return ret;
 }
 
+static __poll_t control_poll(struct file *file, poll_table *wait)
+{
+	struct pilot_control *ctl = file->private_data;
+	__poll_t mask = 0;
+
+	poll_wait(file, &ctl->wait, wait);
+	mutex_lock(&ctl->lock);
+	if (ctl->closed)
+		mask = EPOLLHUP | EPOLLERR;
+	else if (ctl->queued)
+		mask = EPOLLIN | EPOLLRDNORM;
+	mutex_unlock(&ctl->lock);
+	return mask;
+}
+
 static const struct file_operations ops = {
 	.owner = THIS_MODULE, .open = open_controller, .release = release_controller,
-	.read = control_read, .write = control_write,
+	.read = control_read, .write = control_write, .poll = control_poll,
 };
 
 static struct miscdevice device = {
@@ -278,6 +294,20 @@ static void enqueue(struct pilot_control *ctl, const char *path, u32 type, u64 i
 	return;
 fail:
 	shutdown_locked(ctl);
+}
+
+/* Faults cannot wait for userspace or generate a policy prompt. */
+bool pilot_read_allowed(struct super_block *sb, const char *path)
+{
+	struct pilot_mount *mount = sb->s_fs_info;
+	struct pilot_control *ctl = mount->control;
+	bool allowed;
+
+	mutex_lock(&ctl->lock);
+	allowed = !ctl->closed &&
+		pilot_read_decision(ctl->base, ctl->once, path) == PILOT_ALLOW;
+	mutex_unlock(&ctl->lock);
+	return allowed;
 }
 
 /* Never hold the snapshot lock while asking userspace. Serialize only misses

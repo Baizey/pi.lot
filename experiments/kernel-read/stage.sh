@@ -9,7 +9,14 @@ test -f build/native-rust.json
 test -d node_modules/@earendil-works/pi-coding-agent
 make -j1 W=1 -C "$headers" M="$PWD/native/kernel" modules
 cp native/kernel/pilot_ro.ko experiments/kernel-read/run-guest.sh "$out/"
-cc -std=c17 -O2 -Wall -Wextra -Werror experiments/kernel-read/guest.c -o "$out/pilot-guest"
+cp experiments/kernel-read/workloads-fixture.sh "$out/"
+compile() {
+    cc -std=c17 -O2 -Wall -Wextra -Werror "experiments/kernel-read/$1.c" -o "$out/$2" "${@:3}"
+}
+compile guest pilot-guest
+compile io-checks io-checks
+compile mmap-checks mmap-checks
+compile transport pilot-transport.node -fPIC -shared -I"${NODE_INCLUDE:-/usr/include/node}" -I"${UV_INCLUDE:-/usr/include}"
 mkdir -p "$out/pilot-test/"{build,src/runtime}
 cp build/{pi-*-native,native-rust.json} "$out/pilot-test/build/"
 node experiments/kernel-read/bundle.mjs "$out/pilot-test/src/runtime/main.mjs"

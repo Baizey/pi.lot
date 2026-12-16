@@ -8,6 +8,20 @@ test -f /pilot-test/src/runtime/main.mjs
 test -d /trees/large
 test ! -e /dev/pilot_ro
 cd /
+for tree in /trees/policy /trees/io /trees/workload /tmp/pilot-outputs; do
+    test ! -e "$tree" && test ! -L "$tree" || exit 1
+done
+loaded=no
+cleanup() {
+    status=0
+    if test "$loaded" = yes; then busybox rmmod pilot_ro || status=1; fi
+    busybox rm -rf /trees/policy /trees/io /trees/workload /tmp/pilot-outputs || status=1
+    busybox rm -f /run/pilot-kernel-test || status=1
+    return "$status"
+}
+trap cleanup EXIT
+busybox mkdir -m 700 /tmp/pilot-outputs
+busybox chown 1000:1000 /tmp/pilot-outputs
 busybox mkdir /trees/policy
 busybox mkdir /trees/policy/private /trees/policy/more
 for f in plain sibling private/token more/file hard; do printf ok > "/trees/policy/$f"; done
@@ -15,10 +29,26 @@ printf new >/trees/policy/replacement
 busybox ln -s plain /trees/policy/plain-link
 busybox ln /trees/policy/hard /trees/policy/plain-hard
 busybox chown -R 1000:1000 /trees/policy
+busybox mkdir -p /trees/io/sub
+for f in empty sub/a sub/b; do : >"/trees/io/$f"; done
+i=0
+while test "$i" -lt 513; do
+    printf 0123456789abcdef
+    i=$((i+1))
+done >/trees/io/pattern
+busybox chmod 0777 /trees/io /trees/io/sub
+busybox chmod 0666 /trees/io/empty /trees/io/sub/* /trees/io/pattern
+busybox sh /workloads-fixture.sh
 busybox insmod /pilot_ro.ko
-trap 'busybox rmmod pilot_ro' EXIT
-busybox timeout 330 /pilot-guest
-busybox rmmod pilot_ro
+loaded=yes
+timeout 20 /pilot-guest --check-disconnect
+timeout 480 /pilot-guest
+busybox rmdir /tmp/pilot-outputs
+cleanup
 trap - EXIT
 test ! -e /dev/pilot_ro
+test ! -e /trees/policy
+test ! -e /trees/io
+test ! -e /trees/workload
+test ! -e /run/pilot-kernel-test
 echo PILOT-TEARDOWN-DONE

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Experimental read-only subtree. No write, link, mmap or splice operations. */
+/* Experimental read-only subtree. No writes, links or execution. */
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/fs_stack.h>
 #include <linux/fs_struct.h>
+#include <linux/iversion.h>
 #include <linux/magic.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mount.h>
 #include <linux/namei.h>
@@ -22,6 +24,7 @@ struct pilot_source {
 
 struct pilot_node {
 	struct path lower;
+	u64 version;
 	char name[];
 };
 
@@ -102,6 +105,7 @@ static struct inode *wrap(struct super_block *sb, const struct pilot_node *paren
 	node = kmalloc(struct_size(node, name, len + 1), GFP_KERNEL);
 	if (!node)
 		return ERR_PTR(-ENOMEM);
+	node->version = 0;
 	if (parent) {
 		struct dentry *actual;
 		bool matches;
@@ -138,6 +142,8 @@ static struct inode *wrap(struct super_block *sb, const struct pilot_node *paren
 		inode->i_op = &directory_inode_ops;
 		inode->i_fop = &directory_ops;
 	} else {
+		/* Faults fill order-zero file-cache pages with kernel_read(). */
+		mapping_set_gfp_mask(inode->i_mapping, GFP_USER);
 		inode->i_op = &regular_inode_ops;
 		inode->i_fop = &regular_ops;
 	}
@@ -179,20 +185,48 @@ static int no_change(struct mnt_idmap *map, struct dentry *d, struct iattr *attr
 	return -EROFS;
 }
 
+/* Mode bits copied when wrapping an inode may be stale and omit ACLs. Use
+ * the current caller's credentials on the lower object for access and search.
+ * The pinned lower path requires a ref-walk, not an RCU-only lookup.
+ */
+static int pilot_permission(struct mnt_idmap *idmap, struct inode *inode, int mask)
+{
+	struct pilot_node *node;
+
+	if (mask & MAY_NOT_BLOCK)
+		return -ECHILD;
+	if (mask & MAY_WRITE)
+		return -EROFS;
+	if ((mask & MAY_EXEC) && !S_ISDIR(inode->i_mode))
+		return -EACCES;
+	node = inode->i_private;
+	return path_permission(&node->lower, mask);
+}
+
 static const struct inode_operations directory_inode_ops = {
 	.lookup = lookup, .getattr = attributes, .setattr = no_change,
+	.permission = pilot_permission,
 };
 
 static const struct inode_operations regular_inode_ops = {
 	.getattr = attributes, .setattr = no_change,
+	.permission = pilot_permission,
 };
+
+static int recheck_read(struct inode *inode)
+{
+	struct pilot_node *node = inode->i_private;
+	int err = current_path(inode);
+
+	return err ? err : path_permission(&node->lower, MAY_READ);
+}
 
 static int permit(struct inode *inode)
 {
 	struct pilot_node *node = inode->i_private;
 	int err = pilot_authorize(inode->i_sb, node->name);
 
-	return err ? err : current_path(inode);
+	return err ? err : recheck_read(inode);
 }
 
 static int pilot_open(struct inode *inode, struct file *file)
@@ -205,10 +239,6 @@ static int pilot_open(struct inode *inode, struct file *file)
 	    (file->f_flags & (O_TRUNC | O_CREAT | O_DIRECT)))
 		return -EROFS;
 	err = permit(inode);
-	if (err)
-		return err;
-	/* Upper mode bits can be stale and do not capture lower ACLs. */
-	err = path_permission(&node->lower, MAY_READ);
 	if (err)
 		return err;
 	lower = dentry_open(&node->lower, O_RDONLY | O_NONBLOCK, current_cred());
@@ -235,9 +265,145 @@ static ssize_t pilot_read(struct kiocb *io, struct iov_iter *dst)
 	return err ? err : vfs_iter_read(file->private_data, dst, &io->ki_pos, 0);
 }
 
+/* Regular reads advance the upper position only. Sync it before asking the
+ * lower filesystem to interpret SEEK_CUR, current EOF, holes or dir cookies.
+ * The private lower file is one level beneath the VFS-locked upper file.
+ */
+static loff_t pilot_seek(struct file *file, loff_t off, int whence)
+{
+	struct file *lower = file->private_data;
+	int err = permit(file_inode(file));
+	loff_t result;
+
+	if (err)
+		return err;
+	mutex_lock_nested(&lower->f_pos_lock, SINGLE_DEPTH_NESTING);
+	lower->f_pos = file->f_pos;
+	result = vfs_llseek(lower, off, whence);
+	if (result >= 0)
+		result = vfs_setpos(file, result, MAX_LFS_FILESIZE);
+	mutex_unlock(&lower->f_pos_lock);
+	return result;
+}
+
+/* Never ask userspace to resolve a miss while holding the mmap lock. */
+static int mapping_access(struct inode *inode)
+{
+	struct pilot_node *node = inode->i_private;
+
+	if (!pilot_read_allowed(inode->i_sb, node->name))
+		return -EACCES;
+	return recheck_read(inode);
+}
+
+/* The upper cache is local to this inode and reclaimable like a file cache.
+ * The invalidate lock serializes changes to its backing version. Host writes
+ * are detected on new faults, not immediately on already mapped pages.
+ */
+static bool cache_current(struct inode *upper, struct inode *lower)
+{
+	struct pilot_node *node = upper->i_private;
+
+	return i_size_read(upper) == i_size_read(lower) &&
+		inode_get_mtime_sec(upper) == inode_get_mtime_sec(lower) &&
+		inode_get_mtime_nsec(upper) == inode_get_mtime_nsec(lower) &&
+		inode_get_ctime_sec(upper) == inode_get_ctime_sec(lower) &&
+		inode_get_ctime_nsec(upper) == inode_get_ctime_nsec(lower) &&
+		(!IS_I_VERSION(lower) || node->version == inode_query_iversion(lower));
+}
+
+/* Deliberately omit map_pages and readahead. Every new mapping fault must
+ * pass policy, pathname and permission checks, even on an upper cache hit.
+ * An already installed PTE may stay readable after revocation.
+ */
+static vm_fault_t pilot_fault(struct vm_fault *vmf)
+{
+	struct file *file = vmf->vma->vm_file;
+	struct file *lower = file->private_data;
+	struct inode *inode = file_inode(file);
+	struct inode *backing = file_inode(lower);
+	struct pilot_node *node = inode->i_private;
+	struct address_space *mapping = inode->i_mapping;
+	vm_fault_t result = VM_FAULT_SIGBUS;
+	struct folio *folio;
+	loff_t size, pos;
+
+	if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
+		vma_end_read(vmf->vma);
+		return VM_FAULT_RETRY;
+	}
+	if ((vmf->flags & (FAULT_FLAG_WRITE | FAULT_FLAG_MKWRITE)) ||
+	    vmf->pgoff > (MAX_LFS_FILESIZE >> PAGE_SHIFT) || mapping_access(inode))
+		return VM_FAULT_SIGBUS;
+
+	filemap_invalidate_lock(mapping);
+	if (!cache_current(inode, backing)) {
+		truncate_inode_pages(mapping, 0);
+		fsstack_copy_inode_size(inode, backing);
+		fsstack_copy_attr_times(inode, backing);
+		if (IS_I_VERSION(backing))
+			node->version = inode_query_iversion(backing);
+	}
+	pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
+	size = i_size_read(inode);
+	if (pos >= size)
+		goto out;
+	folio = filemap_grab_folio(mapping, vmf->pgoff);
+	if (IS_ERR(folio)) {
+		result = vmf_error(PTR_ERR(folio));
+		goto out;
+	}
+	if (folio_test_large(folio))
+		goto drop;
+	if (!folio_test_uptodate(folio)) {
+		ssize_t bytes = min_t(loff_t, PAGE_SIZE, size - pos);
+		void *buf = folio_address(folio);
+
+		if (kernel_read(lower, buf, bytes, &pos) != bytes)
+			goto drop;
+		memset(buf + bytes, 0, PAGE_SIZE - bytes);
+	}
+	if (!cache_current(inode, backing) || mapping_access(inode))
+		goto drop;
+	if (!folio_test_uptodate(folio))
+		folio_mark_uptodate(folio);
+	/* The core VM takes the locked folio and the reference on success. */
+	vmf->page = folio_page(folio, 0);
+	result = VM_FAULT_LOCKED;
+	goto out;
+drop:
+	folio_unlock(folio);
+	folio_put(folio);
+out:
+	filemap_invalidate_unlock(mapping);
+	return result;
+}
+
+static const struct vm_operations_struct pilot_vm_ops = {
+	.fault = pilot_fault,
+};
+
+static int pilot_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	int err;
+
+	if ((vma->vm_flags & VM_ACCESS_FLAGS) != VM_READ)
+		return -EACCES;
+	err = mapping_access(file_inode(file));
+	if (err)
+		return err;
+	/* Prevent subsequent mprotect upgrades, including on private views. */
+	vm_flags_mod(vma, VM_DONTEXPAND | VM_DONTDUMP,
+		     VM_MAYWRITE | VM_MAYEXEC);
+	vma->vm_ops = &pilot_vm_ops;
+	return 0;
+}
+
 static const struct file_operations regular_ops = {
 	.owner = THIS_MODULE, .open = pilot_open, .release = pilot_release,
-	.read_iter = pilot_read, .llseek = generic_file_llseek,
+	.read_iter = pilot_read, .llseek = pilot_seek, .mmap = pilot_mmap,
+	/* Copy from our checked read_iter. Never expose the lower page cache. */
+	.splice_read = copy_splice_read,
 };
 
 static int list(struct file *file, struct dir_context *ctx)
@@ -247,22 +413,16 @@ static int list(struct file *file, struct dir_context *ctx)
 
 	if (err)
 		return err;
+	mutex_lock_nested(&lower->f_pos_lock, SINGLE_DEPTH_NESTING);
 	lower->f_pos = ctx->pos;
-	return iterate_dir(lower, ctx);
-}
-
-static loff_t dir_seek(struct file *file, loff_t off, int whence)
-{
-	loff_t result = vfs_llseek(file->private_data, off, whence);
-
-	if (result >= 0)
-		file->f_pos = result;
-	return result;
+	err = iterate_dir(lower, ctx);
+	mutex_unlock(&lower->f_pos_lock);
+	return err;
 }
 
 static const struct file_operations directory_ops = {
 	.owner = THIS_MODULE, .open = pilot_open, .release = pilot_release,
-	.read = generic_read_dir, .iterate_shared = list, .llseek = dir_seek,
+	.read = generic_read_dir, .iterate_shared = list, .llseek = pilot_seek,
 };
 
 static void evict(struct inode *inode)

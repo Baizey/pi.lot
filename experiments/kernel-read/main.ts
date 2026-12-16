@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import {fstatSync, readFileSync} from "node:fs";
+import {execFile, spawn} from "node:child_process";
+import {promisify} from "node:util";
+import {once} from "node:events";
+import {acquire, idle, live, peak, total, transport} from "./lease.js";
 import {constants} from "node:os";
-import {open, readFile, rename} from "node:fs/promises";
+import {chmod, open, readFile, rename} from "node:fs/promises";
 import PolicyRuntime from "../../src/policy/PolicyRuntime.js";
 import {
     PolicyAccessType, PolicyArea, PolicyFallbackResponse, PolicyLifetime, PolicyResponse,
@@ -64,6 +67,11 @@ async function checkRuntime() {
                 await assert.rejects(file.read(Buffer.alloc(2), 0, 2, 0), denied);
                 set(PolicyFallbackResponse.allow);
                 assert.equal(await readFile(path, "utf8"), "ok");
+                await chmod(target, 0);
+                await assert.rejects(file.read(Buffer.alloc(2), 0, 2, 0), denied);
+                await assert.rejects(readFile(path), denied);
+                await chmod(target, 0o644);
+                assert.equal((await file.read(Buffer.alloc(2), 0, 2, 0)).bytesRead, 2);
                 await rename("/trees/policy/replacement", target);
                 await assert.rejects(file.read(Buffer.alloc(2), 0, 2, 0), {errno: -constants.errno.ESTALE});
                 assert.equal(await readFile(path, "utf8"), "new");
@@ -107,16 +115,119 @@ async function checkCancellation() {
 }
 
 assert.equal(process.getuid?.(), 1000);
-assert.ok(readFileSync("/proc/self/mountinfo", "utf8").includes(" - pilot_ro "));
-for (let fd = 100; fd < 118; fd++) assert.ok(fstatSync(fd).isCharacterDevice());
+idle();
+assert.equal(total(), 0);
 checkWire();
 await checkLateApproval();
 console.log("PASS stale approval rejected and missing grant denied");
 console.log("PASS snapshot precedence, protected tree, isolation, conflicting and malformed updates");
 await checkRuntime();
-console.log("PASS live PolicyRuntime, ONCE approval and denial, retained reads, replacement and links");
+console.log("PASS live PolicyRuntime, ONCE, retained reads, permissions, replacement and links");
 await checkCancellation();
 console.log("PASS cancellation during approval");
+idle();
+
+async function checkBroker() {
+    const {EBUSY, EINVAL, ENOENT, ENOSPC, EPROTO} = constants.errno;
+    assert.equal(transport.request(2, 42), -ENOENT);
+    assert.equal(transport.request(1, 128), -EINVAL);
+    // Simulate descriptor exhaustion without changing process limits.
+    assert.equal(transport.request(1, 42, false), -EPROTO);
+    idle();
+    const old = acquire(42);
+    const pin = await open(old.source, 0x200000); // Linux O_PATH pins the mount without a read grant.
+    try {
+        const releasing = old.releaseAfterWorker();
+        assert.equal(live(), 1);
+        await pin.close();
+        await releasing;
+    } finally {
+        await pin.close();
+        old.release();
+    }
+    console.log("PASS dropped descriptor, busy unmount and duplicate release");
+    const leases: ReturnType<typeof acquire>[] = [];
+    try {
+        for (let i = 0; i < 16; i++) leases.push(acquire(42 + i));
+        old.release(); // Duplicate close must not touch the new owner of slot 42.
+        assert.equal(transport.request(1, 42), -EBUSY);
+        assert.equal(transport.request(1, 58), -ENOSPC);
+        assert.equal(live(), 16);
+        assert.equal(peak(), 16);
+    } finally {
+        for (const lease of leases) lease.release();
+    }
+    idle();
+}
+
+async function checkConcurrent() {
+    const tasks = Array.from({length: 6}, async (_, i) => {
+        const runtime = new PolicyRuntime(agent, db, scriptedPolicyApproval(() => assert.fail("Unexpected prompt")));
+        runtime.setDefaultResponse(PolicyArea.fs_read, i % 2 ? PolicyFallbackResponse.deny : PolicyFallbackResponse.allow);
+        const view = runtime.beginNativeFilesystemToolCall(agent, {toolName: "bash"});
+        try {
+            await withController(32 + i, {cwd: "/trees", policyView: view, signal: AbortSignal.timeout(15_000)},
+                async (_, source) => {
+                    const path = source + "/policy/plain";
+                    for (let j = 0; j < 5; j++) {
+                        if (i % 2) await assert.rejects(readFile(path), denied);
+                        else assert.equal(await readFile(path, "utf8"), "new");
+                    }
+                });
+        } finally {
+            view.close();
+            runtime.beginShutdown();
+        }
+    });
+    assert.equal(live(), tasks.length);
+    await Promise.all(tasks);
+    idle();
+}
+
+async function checkIO() {
+    const runtime = new PolicyRuntime(agent, db, scriptedPolicyApproval(() => assert.fail("Unexpected prompt")));
+    runtime.setDefaultResponse(PolicyArea.fs_read, PolicyFallbackResponse.allow);
+    const view = runtime.beginNativeFilesystemToolCall(agent, {toolName: "bash"});
+    try {
+        await withController(20, {cwd: "/trees", policyView: view}, async (_, source) => {
+            const file = await open(source + "/io/pattern", "r");
+            try {
+                assert.equal(transport.request(2, 20), -constants.errno.EBUSY);
+            } finally {
+                await file.close();
+            }
+            const result = await promisify(execFile)("/io-checks", [source], {timeout: 15_000});
+            assert.equal(result.stdout, "PASS kernel read IO\n");
+            console.log(result.stdout.trim());
+            const child = spawn("/mmap-checks", [source], {timeout: 15_000, stdio: ["pipe", "pipe", "inherit"]});
+            const closed = once(child, "close");
+            try {
+                let ready = "";
+                for await (const chunk of child.stdout) {
+                    ready += chunk;
+                    if (ready.includes("\n")) break;
+                }
+                assert.equal(ready, "READY\n");
+                runtime.setDefaultResponse(PolicyArea.fs_read, PolicyFallbackResponse.deny);
+                child.stdin.end("x");
+                assert.deepEqual(await closed, [0, null]);
+                console.log("PASS read-only mmap and fault-time revocation");
+            } finally {
+                if (child.exitCode === null && !child.signalCode) child.kill();
+                await closed;
+            }
+        });
+    } finally {
+        view.close();
+        runtime.beginShutdown();
+    }
+}
+
+await checkConcurrent();
+await checkBroker();
+console.log("PASS concurrent views, worker pool progress, capacity and reuse");
+await checkIO();
+idle();
 await benchmark();
-for (let fd = 100; fd < 118; fd++) assert.throws(() => fstatSync(fd), {code: "EBADF"});
+idle();
 console.log("PASS kernel read experiment");

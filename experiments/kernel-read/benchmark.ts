@@ -1,6 +1,9 @@
+import {lstatSync, readFileSync, unlinkSync} from "node:fs";
+import {checkpoint, interruptionChecks} from "./resources.js";
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
-import {readFileSync} from "node:fs";
+import {runWorkloads} from "./workloads.js";
+import {idle, total} from "./lease.js";
 import {
     createBashToolDefinition, SessionManager, type ExtensionAPI, type ExtensionToolContext, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -10,53 +13,17 @@ import {PilotSessionRuntime} from "../../src/runtime/PilotSessionRuntime.js";
 import {SqliteDatabase} from "../../src/storage/sqlite.js";
 import {BashTool} from "../../src/tools/builtin/BashTool.js";
 import {ToolDisplayRows} from "../../src/tui/tool/ToolDisplayRows.js";
-import {testMount} from "./adapter.js";
+import {testMount, workerCheck} from "./adapter.js";
 
 const cwd = "/trees";
 const labels = ["raw", "stock", "hybrid"] as const;
 const digest = "bd427141fd67acb320fc3987d16eb4c59018053526ce83e5cd78982d9cf3e898";
 const grep = 'export LC_ALL=C; TIMEFORMAT="GREP_TIMES %R %U %S"; { time grep -r --include="*.ts" -hF -- NetworkDecision large; } 2>&1';
 
-// Check the actual command namespace before timing. A failed bind must never
-// turn into a plausible-looking stock sample.
-function workerCheck(device: string) {
-    return `
-        for fd in {100..117}; do [[ ! -L /proc/self/fd/$fd ]] || exit 90; done
-        root_fuse=0
-        view=none
-        while read -r id pid dev root where flags tail; do
-            if [[ "$where" == / && " $tail " == *" - fuse"* ]]; then root_fuse=1; fi
-            if [[ "$where" == /trees ]]; then
-                [[ "$view" == none && "$root" == / && " $tail " == *" - pilot_ro "* ]] || exit 91
-                for flag in ro noexec nodev nosuid; do
-                    [[ ",$flags," == *",$flag,"* ]] || exit 92
-                done
-                view=$dev
-            fi
-        done < /proc/self/mountinfo
-        [[ "$PWD" == /trees && "$root_fuse" == 1 && "$view" == "${device}" ]] || exit 93
-        echo "VIEW_CHECK $view"
-    `;
-}
-
-function testDevices() {
-    const mounts = readFileSync("/proc/self/mountinfo", "utf8").trim().split("\n").map(row => row.split(" "));
-    const devices = Array.from({length: 7}, (_, i) => {
-        const path = "/mnt/pilot-" + (10 + i);
-        const rows = mounts.filter(row => row[4] === path);
-        assert.equal(rows.length, 1, path);
-        const [row] = rows;
-        assert.equal(row[row.indexOf("-") + 1], "pilot_ro");
-        assert.match(row[2], /^\d+:\d+$/);
-        return row[2];
-    });
-    assert.equal(new Set(devices).size, devices.length, "Each scan needs a fresh test filesystem");
-    return devices;
-}
-
 export async function benchmark() {
     assert.notEqual(process.getuid?.(), 0);
-    const devices = testDevices();
+    idle();
+    const clean = checkpoint();
     const sessionManager: ExtensionToolContext["sessionManager"] = SessionManager.inMemory(cwd);
     const ctx = {cwd, sessionManager, hasUI: false} as ExtensionToolContext;
     const raw = createBashToolDefinition(cwd);
@@ -78,17 +45,20 @@ export async function benchmark() {
         const broker = runtime.nativeFuseSessionBroker;
         const pid = broker.pid;
         assert.ok(pid);
+        await runWorkloads(bash, ctx);
+        await interruptionChecks(bash, ctx);
+        const cleaned = checkpoint();
         // Warm up all three, then rotate the first call in each timed round.
-        for (let round = 0; round < devices.length; round++) {
+        for (let round = 0; round < 7; round++) {
             const offset = round ? (round - 1) % labels.length : 0;
             const order = [...labels.slice(offset), ...labels.slice(0, offset)];
             if (round > labels.length) order.reverse();
             for (const label of order) {
                 const mount = label === "hybrid" ? 10 + round : undefined;
-                const view = label === "hybrid" ? devices[round] : "none";
+                const count = total();
                 const tool = label === "raw" ? raw : bash;
                 const params = label === "raw" ? {command: grep} :
-                    {command: workerCheck(view) + grep, purpose: "Measure recursive grep over the fixed TypeScript corpus"};
+                    {command: workerCheck(mount ? "hybrid" : "none") + grep, purpose: "Measure recursive grep over the fixed TypeScript corpus"};
                 const start = performance.now();
                 const result: Awaited<ReturnType<ToolDefinition["execute"]>> = await testMount(mount, () => tool.execute(
                     `grep-${label}-${round}`, params, AbortSignal.timeout(180_000), undefined, ctx,
@@ -97,8 +67,24 @@ export async function benchmark() {
                 const data = result.structuredContent;
                 assert.ok(data && typeof data === "object" && "output" in data && typeof data.output === "string");
                 assert.ok(data.exit_code === 0 && !data.truncated, JSON.stringify(result.content).slice(0, 1000));
+                // Pi persists the full stream when its display preview truncates.
+                // The benchmark owns these results. Consume only the exact file
+                // returned by the tool, then run the ordinary no-leaks check.
+                const {details} = result;
+                assert.ok(details && typeof details === "object" && "fullOutputPath" in details);
+                const log = details.fullOutputPath;
+                assert.ok(typeof log === "string");
+                assert.match(log, /^\/tmp\/pilot-outputs\/pi-bash-[0-9a-f]+\.log$/);
+                const stat = lstatSync(log);
+                assert.ok(stat.isFile() && stat.uid === process.getuid?.() && stat.nlink === 1);
+                assert.equal(readFileSync(log, "utf8"), data.output);
+                unlinkSync(log);
                 const lines = data.output.trimEnd().split("\n");
-                if (label !== "raw") assert.equal(lines.shift(), `VIEW_CHECK ${view}`);
+                const view = label === "raw" ? "none" : lines.shift()?.replace(/^VIEW_CHECK /, "");
+                if (mount) assert.match(view ?? "", /^\d+:\d+$/);
+                else assert.equal(view, "none");
+                idle();
+                assert.equal(total(), count + (mount ? 1 : 0));
                 const timing = /^GREP_TIMES (\d+\.\d+) (\d+\.\d+) (\d+\.\d+)$/.exec(lines.pop() ?? "");
                 assert.ok(timing, "Missing grep timing");
                 const [grepMs, userMs, sysMs] = timing.slice(1).map(s => Math.round(Number(s) * 1000));
@@ -108,6 +94,7 @@ export async function benchmark() {
                 assert.equal(broker.pid, pid);
                 assert.equal(broker.activeMountCount, 0);
                 assert.equal(broker.mountedFilesystemCount, 0);
+                await cleaned();
                 console.log("PILOT_BENCH " + JSON.stringify({
                     label, event: "result", round, mount, view, ms, grepMs, userMs, sysMs, lines: lines.length, sha256,
                 }));
@@ -116,4 +103,6 @@ export async function benchmark() {
     } finally {
         await runtime.close();
     }
+    await clean();
+    console.log("PASS no leftover processes, zombies, descriptors, files or mounts");
 }

@@ -1,5 +1,7 @@
 use super::*;
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
 
 struct PolicyOpenFixture {
     state: State,
@@ -37,8 +39,14 @@ impl PolicyOpenFixture {
             _response_reader: response_reader,
             responses: Some(responses),
         };
+        fixture.publish(1, write, mmap, read);
+        std::fs::write(OsStr::from_bytes(fixture.file.to_bytes()), b"original").unwrap();
+        fixture
+    }
+
+    fn publish(&self, revision: u64, write: Decision, mmap: Option<Decision>, read: Decision) {
         let mut bytes = b"PILOTNP2".to_vec();
-        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(revision.to_le_bytes());
         bytes.extend((2 + u32::from(mmap.is_some())).to_le_bytes());
         for (access, decision) in [
             (Access::Write, Some(write)),
@@ -48,21 +56,14 @@ impl PolicyOpenFixture {
             let Some(decision) = decision else { continue };
             bytes.extend(0u32.to_le_bytes());
             bytes.extend([access as u8, decision as u8, 0, 0]);
-            let path = fixture.directory.to_bytes();
+            let path = self.directory.to_bytes();
             bytes.extend((path.len() as u32).to_le_bytes());
             bytes.extend(path);
         }
-        std::fs::write(
-            std::ffi::OsStr::from_bytes(fixture.state.snapshot_path.to_bytes()),
-            bytes,
-        )
-        .unwrap();
-        std::fs::write(
-            std::ffi::OsStr::from_bytes(fixture.file.to_bytes()),
-            b"original",
-        )
-        .unwrap();
-        fixture
+        let target = std::path::Path::new(OsStr::from_bytes(self.state.snapshot_path.to_bytes()));
+        let temp = target.with_extension("new");
+        std::fs::write(&temp, bytes).unwrap();
+        std::fs::rename(temp, target).unwrap();
     }
 
     fn call(&mut self, op: Operation, flags: i32) -> Result<i32, i32> {
@@ -150,13 +151,127 @@ fn path_getattr_reports_the_leaf_and_hides_resolved_private_paths() {
     assert_eq!(result, 0);
     assert_eq!(file.st_size, 8);
     assert_eq!(getattr(&fixture.created).0, -libc::ENOENT);
-    std::os::unix::fs::symlink(".", std::ffi::OsStr::from_bytes(fixture.created.to_bytes()))
-        .unwrap();
+    symlink(".", OsStr::from_bytes(fixture.created.to_bytes())).unwrap();
     let (result, link) = getattr(&fixture.created);
     assert_eq!(result, 0);
     assert_eq!(link.st_mode & libc::S_IFMT, libc::S_IFLNK);
+    let alias = cstring(&[fixture.created.to_bytes(), b"/file"].concat());
+    let (result, through_parent) = getattr(&alias);
+    assert_eq!(result, 0);
+    assert!(same_inode(&file, &through_parent));
     let private = cstring(&[fixture.created.to_bytes(), b"/snapshot"].concat());
     assert_eq!(getattr(&private).0, -libc::ENOENT);
+}
+
+#[test]
+fn readonly_open_checks_the_target_when_alias_and_target_rules_disagree() {
+    use Decision::{Allow, Deny};
+    let mut allowed = PolicyOpenFixture::new(Deny, None, Allow);
+    let denied = PolicyOpenFixture::new(Deny, None, Deny);
+    // Install both directories' rules in one mount without prompting.
+    allowed.state.policy.get_mut().unwrap().once =
+        Snapshot::load(&denied.state.snapshot_path).unwrap().0;
+    for (alias, target) in [
+        (&allowed.created, &denied.file),
+        (&denied.created, &allowed.file),
+    ] {
+        symlink(
+            OsStr::from_bytes(target.to_bytes()),
+            OsStr::from_bytes(alias.to_bytes()),
+        )
+        .unwrap();
+    }
+
+    let mut call = Call {
+        path: allowed.created.as_ptr(),
+        flags: libc::O_RDONLY,
+        ..Call::default()
+    };
+    unsafe {
+        assert_eq!(
+            pilot_fuse_call(&mut allowed.state, Operation::Open, &mut call),
+            -libc::EACCES
+        );
+        let mut denial = vec![0; 40 + denied.file.to_bytes().len()];
+        read_exact(allowed.requests.as_ref().unwrap().0, &mut denial).unwrap();
+        assert_eq!(u32_at(&denial, 0), 2);
+        assert_eq!(denial[32], Access::Read as u8);
+        assert_eq!(&denial[40..], denied.file.to_bytes());
+
+        call.path = denied.created.as_ptr();
+        assert_eq!(
+            pilot_fuse_call(&mut allowed.state, Operation::Open, &mut call),
+            0
+        );
+        assert_eq!(
+            pilot_fuse_call(&mut allowed.state, Operation::Release, &mut call),
+            0
+        );
+    }
+}
+
+fn recheck_read(
+    mut fixture: PolicyOpenFixture,
+    path: CString,
+    change: impl FnOnce(&PolicyOpenFixture),
+) -> i32 {
+    let mut bytes = [0u8; 8];
+    let mut call = Call {
+        path: path.as_ptr(),
+        flags: libc::O_RDONLY,
+        buffer: bytes.as_mut_ptr().cast(),
+        size: bytes.len(),
+        ..Call::default()
+    };
+    unsafe {
+        assert_eq!(
+            pilot_fuse_call(&mut fixture.state, Operation::Open, &mut call),
+            0
+        );
+        assert_eq!(
+            pilot_fuse_call(&mut fixture.state, Operation::Read, &mut call),
+            8
+        );
+        assert_eq!(&bytes, b"original");
+        bytes.fill(0);
+        call.buffer = bytes.as_mut_ptr().cast();
+        change(&fixture);
+        let result = pilot_fuse_call(&mut fixture.state, Operation::Read, &mut call);
+        assert_eq!(
+            pilot_fuse_call(&mut fixture.state, Operation::Release, &mut call),
+            0
+        );
+        assert_eq!(bytes, [0; 8]);
+        result
+    }
+}
+
+#[test]
+fn retained_read_observes_revocation_without_a_path_or_inode_change() {
+    let fixture = PolicyOpenFixture::new(Decision::Deny, None, Decision::Allow);
+    let path = fixture.file.clone();
+    let result = recheck_read(fixture, path, |f| {
+        f.publish(2, Decision::Deny, None, Decision::Deny);
+    });
+    assert_eq!(result, -libc::EACCES);
+}
+
+#[test]
+fn retained_read_rechecks_a_retargeted_parent_even_when_the_inode_matches() {
+    let mut fixture = PolicyOpenFixture::new(Decision::Deny, None, Decision::Allow);
+    let directory = std::path::Path::new(OsStr::from_bytes(fixture.directory.to_bytes()));
+    let private = directory.join("private");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::hard_link(directory.join("file"), private.join("file")).unwrap();
+    fixture.state.hidden_path = cstring(private.as_os_str().as_bytes());
+    let parent = directory.join("alias");
+    symlink(".", &parent).unwrap();
+    let alias = cstring(parent.join("file").as_os_str().as_bytes());
+    let result = recheck_read(fixture, alias, |_| {
+        std::fs::remove_file(&parent).unwrap();
+        symlink("private", &parent).unwrap();
+    });
+    assert_eq!(result, -libc::ENOENT);
 }
 
 #[test]

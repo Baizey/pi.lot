@@ -116,6 +116,30 @@ impl State {
         policy.status = Some(status);
         Ok(())
     }
+    // Only an already allowed path can be opened directly. An alias, a
+    // denial or a miss needs the canonical target and normal controller flow.
+    fn try_open_read(&self, path: &CStr, flags: i32) -> Result<Option<Fd>, i32> {
+        if flags
+            & (libc::O_ACCMODE | libc::O_TRUNC | libc::O_CREAT | libc::O_TMPFILE | libc::O_PATH)
+            != libc::O_RDONLY
+        {
+            return Ok(None);
+        }
+        let mut policy = self.policy.lock().map_err(|_| -libc::EACCES)?;
+        self.sync_policy(&mut policy)?;
+        if policy.evaluate(path.to_bytes(), Access::Read) != Some(Decision::Allow) {
+            return Ok(None);
+        }
+        // A backing open can block (e.g. on a FIFO).
+        drop(policy);
+        let fd = self.open_without_symlinks(path, flags);
+        if !matches!(fd, Ok(None)) {
+            self.count(OPEN_EVENTS);
+            self.count(POLICY_EVENTS);
+        }
+        fd
+    }
+
     fn authorize(
         &self,
         path: &CStr,
@@ -139,6 +163,21 @@ impl State {
         }
         let mut policy = self.policy.lock().map_err(|_| -libc::EACCES)?;
         self.sync_policy(&mut policy)?;
+        if let ([Access::Read], Some(fd), false) = (accesses, retained, directory) {
+            if policy.evaluate(path.to_bytes(), Access::Read) == Some(Decision::Allow) {
+                if let Some(current) =
+                    self.open_without_symlinks(path, libc::O_PATH | libc::O_CLOEXEC)?
+                {
+                    self.count(POLICY_EVENTS);
+                    // A stale handle number may have been reused by the probe itself.
+                    if fd == current.0 {
+                        return Err(-libc::EACCES);
+                    }
+                    verify_retained(fd, |st| unsafe { libc::fstat(current.0, st) })?;
+                    return Ok(None);
+                }
+            }
+        }
         let evaluated = self.policy_path(path)?;
         for &access in accesses {
             self.count(POLICY_EVENTS);
@@ -162,14 +201,7 @@ impl State {
         }
         unsafe {
             if let Some(fd) = retained {
-                let mut retained = std::mem::zeroed();
-                let mut authorized = std::mem::zeroed();
-                if libc::fstat(fd, &mut retained) != 0
-                    || libc::stat(evaluated.as_ptr(), &mut authorized) != 0
-                    || !same_inode(&retained, &authorized)
-                {
-                    return Err(-libc::EACCES);
-                }
+                verify_retained(fd, |st| libc::stat(evaluated.as_ptr(), st))?;
             }
             if directory {
                 let fd = Fd(cvt(libc::open(
@@ -292,6 +324,18 @@ fn same_inode(a: &libc::stat, b: &libc::stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
 
+fn verify_retained(fd: i32, stat: impl FnOnce(&mut libc::stat) -> i32) -> Result<(), i32> {
+    let mut retained = unsafe { std::mem::zeroed() };
+    let mut authorized = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut retained) } != 0
+        || stat(&mut authorized) != 0
+        || !same_inode(&retained, &authorized)
+    {
+        return Err(-libc::EACCES);
+    }
+    Ok(())
+}
+
 // Every exported callback catches unwind before returning through the C ABI.
 // A panic poisons this mount permanently, not merely the current operation.
 fn boundary(state: &State, f: impl FnOnce() -> Result<i32, i32>) -> i32 {
@@ -364,7 +408,10 @@ pub unsafe extern "C" fn pilot_fuse_probe_new(
     catch_unwind(AssertUnwindSafe(|| {
         if snapshot.is_null() {
             return Box::into_raw(Box::new(State::new(
-                cstring(b""), cstring(b""), request, response,
+                cstring(b""),
+                cstring(b""),
+                request,
+                response,
             )));
         }
         let snapshot = CStr::from_ptr(snapshot);

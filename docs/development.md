@@ -66,3 +66,20 @@ language conventions that weaken types, encapsulation, ownership, or testability
 See [development and tests](installation.md#development-and-tests) for the current commands. `npm run typecheck` checks TypeScript, while `npm run build` also rebuilds native helpers. `npm run test:native` builds helpers and runs Rust units plus mount-free contracts; `npm run test:native:host` additionally runs mounted filesystem/network tests on a prepared host. `npm test` builds/typechecks, runs mount-free native coverage, then remaining discovered runtime tests without repeating native files. `test:runtime` does not build automatically.
 
 Mount-free filesystem completion tests do not establish dirty FUSE writeback behavior or lossless shutdown. Real mmap/Go-linker cases belong to the host profile; Go cases skip when Go is unavailable. Report observed failures/skips and distinguish coverage present in source from checks actually run.
+
+### Measuring repository searches
+
+On a prepared Linux host, run the following as a regular user after `npm run build:native`. Use the same frozen tree
+for both revisions. For a larger workload, place several copies of the archive in separate subdirectories of that tree.
+
+```bash
+tree=$(mktemp -d)
+git archive HEAD | tar -x -C "$tree"
+node --import jiti/register scripts/benchmark-sandbox-grep.ts "$tree" 5
+```
+
+The script calls the registered Bash tool directly in one Pi session with a memory-only policy database, full network
+inspection and a fresh FUSE mount per command. It discards one warmup, checks the matching lines against host grep
+and verifies mount cleanup. Compare `grepMs` for the recursive search itself and `toolMs` for the full call including
+setup, output handling and teardown. No model or provider is involved. The separate `scripts/benchmark-sandbox.ts`
+measures setup components without mounting.

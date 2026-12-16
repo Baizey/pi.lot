@@ -323,6 +323,7 @@ static int probe_callbacks(int argc, char **argv, struct pilot_fuse_state *state
         expected_configuration.direct_io = 0;
         expected_configuration.kernel_cache = 0;
         expected_configuration.auto_cache = 0;
+        expected_configuration.no_rofd_flush = 1;
         void *initialized = operations.init(&connection, &configuration);
         printf("{\"result\":0,\"forbiddenWant\":%u,\"forbiddenWantExt\":%llu,"
             "\"preservedWant\":%s,\"preservedWantExt\":%s,\"capabilitiesUnchanged\":%s,\"mmapRequested\":%s,"

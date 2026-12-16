@@ -75,6 +75,10 @@ pub unsafe extern "C" fn pilot_fuse_init(
         configuration.direct_io = 0;
         configuration.kernel_cache = 0;
         configuration.auto_cache = 0;
+        // A read-only close need not wait for writes on other handles or
+        // round-trip through our no-op flush. Keep release and the mount's
+        // final syncfs, which drains and checks mapped writes.
+        configuration.no_rofd_flush = 1;
         let _ = pilot_fuse_ready(state);
         Ok(0)
     });

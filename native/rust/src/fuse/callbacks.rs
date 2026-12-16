@@ -200,6 +200,11 @@ unsafe fn dispatch(state: &State, op: Operation, c: &mut Call) -> Result<i32, i3
             cvt(libc::access(p.as_ptr(), c.flags))
         }
         Getattr => {
+            if let Some(fd) = state
+                .open_without_symlinks(path, libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)?
+            {
+                return cvt(libc::fstat(fd.0, c.buffer.cast()));
+            }
             let p = state.node_path(path)?;
             cvt(libc::lstat(p.as_ptr(), c.buffer.cast()))
         }
@@ -236,6 +241,15 @@ unsafe fn dispatch(state: &State, op: Operation, c: &mut Call) -> Result<i32, i3
             let access = c.flags & libc::O_ACCMODE;
             let readonly = access == libc::O_RDONLY;
             let create = matches!(op, Create);
+            if !create {
+                if let Some(fd) = state.try_open_read(path, c.flags)? {
+                    c.fh = fd.0 as u64;
+                    std::mem::forget(fd); // Release owns the descriptor.
+                    c.direct_io = 0;
+                    c.keep_cache = 0;
+                    return Ok(0);
+                }
+            }
             let p = if access == libc::O_RDWR {
                 authorize_writable_open(state, path, create)?
             } else if create {

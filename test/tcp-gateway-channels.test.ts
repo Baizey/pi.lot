@@ -188,8 +188,8 @@ for (const envelope of representatives) {
     });
 
     test(`${protocol}: TLS without ALPN applies the same policy and verifies the pinned upstream`, {timeout: 6_000}, async (t) => {
-        const upstreamCa = new TlsCertificateAuthority();
-        const interceptionCa = new TlsCertificateAuthority();
+        const upstreamCa = await TlsCertificateAuthority.create();
+        const interceptionCa = await TlsCertificateAuthority.create();
         const events: NetworkProtocolEvent[] = [];
         const f = await fixture(t, {...allowed(), certificateAuthority: interceptionCa, additionalUpstreamCa: upstreamCa.certificatePem,
             authorizeProtocol: (event) => { events.push(event); return true; }}, (socket) => {
@@ -211,8 +211,8 @@ for (const envelope of representatives) {
     });
 
     test(`${protocol}: TLS rejects a trusted certificate for the wrong upstream identity`, {timeout: 6_000}, async (t) => {
-        const upstreamCa = new TlsCertificateAuthority();
-        const interceptionCa = new TlsCertificateAuthority();
+        const upstreamCa = await TlsCertificateAuthority.create();
+        const interceptionCa = await TlsCertificateAuthority.create();
         const events: NetworkProtocolEvent[] = [];
         const f = await fixture(t, {...allowed(), certificateAuthority: interceptionCa, additionalUpstreamCa: upstreamCa.certificatePem,
             authorizeProtocol: (event) => { events.push(event); return true; }}, (socket) => {
@@ -296,7 +296,7 @@ async function fixture(t: TestContext, options: TcpGatewayBrokerOptions, onConne
         accepted.resolve(socket);
         onConnect(socket);
     };
-    const server = tls ? createTlsServer(tls.ca.serverCredentials(tls.hostname), accept) : createServer({allowHalfOpen: true}, accept);
+    const server = tls ? createTlsServer(await tls.ca.serverCredentials(tls.hostname), accept) : createServer({allowHalfOpen: true}, accept);
     server.on("tlsClientError", () => {});
     const gateway = new TcpGatewayBroker({...options, onError: (error) => errors.push(error)});
     t.after(async () => {

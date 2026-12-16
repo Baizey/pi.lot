@@ -95,6 +95,15 @@ impl Drop for Directory {
 struct DirectoryHandle {
     inner: Mutex<Directory>,
 }
+unsafe fn directory_from_fd(fd: Fd) -> Result<*mut libc::DIR, i32> {
+    let directory = libc::fdopendir(fd.0);
+    if directory.is_null() {
+        return Err(-errno());
+    }
+    // On success closedir owns the descriptor.
+    std::mem::forget(fd);
+    Ok(directory)
+}
 
 /// Dispatch a libfuse callback through the internal Rust argument record.
 ///
@@ -200,7 +209,12 @@ unsafe fn dispatch(state: &State, op: Operation, c: &mut Call) -> Result<i32, i3
             cvt(libc::access(p.as_ptr(), c.flags))
         }
         Getattr => {
-            let p = state.node(path)?;
+            if let Some(fd) = state
+                .open_without_symlinks(path, libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)?
+            {
+                return cvt(libc::fstat(fd.0, c.buffer.cast()));
+            }
+            let p = state.node_path(path)?;
             cvt(libc::lstat(p.as_ptr(), c.buffer.cast()))
         }
         Readlink => {
@@ -217,11 +231,14 @@ unsafe fn dispatch(state: &State, op: Operation, c: &mut Call) -> Result<i32, i3
             cvt(libc::statvfs(p.as_ptr(), c.buffer.cast()))
         }
         Opendir => {
-            let p = state.existing(path)?;
-            let directory = libc::opendir(p.as_ptr());
-            if directory.is_null() {
-                return Err(-errno());
-            }
+            let fd = match state.open_without_symlinks(path, DIRECTORY_FLAGS)? {
+                Some(fd) => fd,
+                None => {
+                    let p = state.existing(path)?;
+                    Fd(cvt(libc::open(p.as_ptr(), DIRECTORY_FLAGS))?)
+                }
+            };
+            let directory = directory_from_fd(fd)?;
             let handle = Box::new(DirectoryHandle {
                 inner: Mutex::new(Directory {
                     directory,
@@ -236,6 +253,15 @@ unsafe fn dispatch(state: &State, op: Operation, c: &mut Call) -> Result<i32, i3
             let access = c.flags & libc::O_ACCMODE;
             let readonly = access == libc::O_RDONLY;
             let create = matches!(op, Create);
+            if !create {
+                if let Some(fd) = state.try_open_read(path, c.flags)? {
+                    c.fh = fd.0 as u64;
+                    std::mem::forget(fd); // Release owns the descriptor.
+                    c.direct_io = 0;
+                    c.keep_cache = 0;
+                    return Ok(0);
+                }
+            }
             let p = if access == libc::O_RDWR {
                 authorize_writable_open(state, path, create)?
             } else if create {
@@ -325,7 +351,7 @@ unsafe fn dispatch(state: &State, op: Operation, c: &mut Call) -> Result<i32, i3
         Read | Write => {
             let fd = c.fh as i32;
             if matches!(op, Read) {
-                state.authorize(path, Access::Read, Some(READ_EVENTS), Some(fd), false)?;
+                state.authorize(path, Access::Read, Some(READ_EVENTS), Some(fd))?;
             } else if c.writepage {
                 // With writeback-cache off, kernel-tagged writes are dirty mapping pages.
                 // Check all authorities against the retained backing object before pwrite.
@@ -334,10 +360,9 @@ unsafe fn dispatch(state: &State, op: Operation, c: &mut Call) -> Result<i32, i3
                     &[Access::Write, Access::Read, Access::Mmap],
                     None,
                     Some(fd),
-                    false,
                 )?;
             } else {
-                state.authorize(path, Access::Write, None, Some(fd), false)?;
+                state.authorize(path, Access::Write, None, Some(fd))?;
             }
             count_result(if matches!(op, Read) {
                 libc::pread(c.fh as i32, c.buffer, c.size, c.offset)
@@ -347,7 +372,7 @@ unsafe fn dispatch(state: &State, op: Operation, c: &mut Call) -> Result<i32, i3
         }
         Truncate => {
             if c.has_info != 0 {
-                state.authorize(path, Access::Write, None, Some(c.fh as i32), false)?;
+                state.authorize(path, Access::Write, None, Some(c.fh as i32))?;
                 cvt(libc::ftruncate(c.fh as i32, c.offset))
             } else {
                 state.authorize_path(path, Access::Write, None)?;
@@ -456,9 +481,7 @@ unsafe fn read_directory(state: &State, path: &CStr, c: &Call) -> Result<i32, i3
         .as_ref()
         .ok_or(-libc::EBADF)?;
     let mut handle = handle.inner.lock().map_err(|_| -libc::EBADF)?;
-    let fd = state
-        .authorize(path, Access::Read, Some(READDIR_EVENTS), None, true)?
-        .ok_or(-libc::EACCES)?;
+    let (fd, hidden_child) = state.authorize_directory(path)?;
     let retained = if handle.directory.is_null() {
         -1
     } else {
@@ -473,11 +496,7 @@ unsafe fn read_directory(state: &State, path: &CStr, c: &Call) -> Result<i32, i3
     cvt(libc::fstat(fd.0, &mut authorized_status))?;
     let same = same_inode(&retained_status, &authorized_status);
     if !handle.enumeration_started || (c.offset == 0 && !same) {
-        let replacement = libc::fdopendir(fd.0);
-        if replacement.is_null() {
-            return Err(-errno());
-        }
-        std::mem::forget(fd);
+        let replacement = directory_from_fd(fd)?;
         if libc::closedir(handle.directory) != 0 {
             let error = -errno();
             handle.directory = std::ptr::null_mut();
@@ -498,6 +517,7 @@ unsafe fn read_directory(state: &State, path: &CStr, c: &Call) -> Result<i32, i3
     } else {
         libc::seekdir(directory, c.offset);
     }
+    let prefix_len = path.to_bytes().len() + usize::from(path.to_bytes() != b"/");
     loop {
         set_errno(0);
         let entry = libc::readdir(directory);
@@ -505,15 +525,10 @@ unsafe fn read_directory(state: &State, path: &CStr, c: &Call) -> Result<i32, i3
             return if errno() != 0 { Err(-errno()) } else { Ok(0) };
         }
         let name = CStr::from_ptr((*entry).d_name.as_ptr());
-        let mut child = path.to_bytes().to_vec();
-        if child != b"/" {
-            child.push(b'/');
-        }
-        child.extend(name.to_bytes());
-        if child.len() >= PATH_MAX {
+        if prefix_len + name.to_bytes().len() >= PATH_MAX {
             return Err(-libc::ENAMETOOLONG);
         }
-        if same_or_child(&child, state.hidden_path.to_bytes()) {
+        if hidden_child == Some(name.to_bytes()) {
             continue;
         }
         let offset = libc::telldir(directory);

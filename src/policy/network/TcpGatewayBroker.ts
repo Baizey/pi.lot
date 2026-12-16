@@ -177,7 +177,7 @@ export class TcpGatewayBroker {
     }
 
     private async inspectTls(client: Socket, approval: TcpGatewayApproval, signal: AbortSignal): Promise<void> {
-        const tlsClient = this.createTlsClient(client, approval);
+        const tlsClient = await this.createTlsClient(client, approval, signal);
         const controller = new AbortController();
         const abort = () => controller.abort();
         tlsClient.once("close", abort);
@@ -289,20 +289,24 @@ export class TcpGatewayBroker {
         }
     }
 
-    private createTlsClient(client: Socket, approval: TcpGatewayApproval): TLSSocket {
+    private async createTlsClient(client: Socket, approval: TcpGatewayApproval, signal: AbortSignal): Promise<TLSSocket> {
         const certificateAuthority = this.certificateAuthority;
         if (!certificateAuthority) throw new Error("TLS gateway certificate authority is unavailable");
         const identity = approval.hostname ?? approval.destination.address;
+        const secureContext = await certificateAuthority.secureContext(identity);
+        this.assertFlowActive(client, signal);
         const socket = new TLSSocket(client, {
             isServer: true,
-            secureContext: certificateAuthority.secureContext(identity),
+            secureContext,
             ALPNProtocols: ["h2", "http/1.1"],
-            SNICallback: (servername, callback) => {
+            SNICallback: async (servername, callback) => {
                 try {
                     if (approval.hostname && normalizeServername(servername) !== normalizeServername(approval.hostname)) {
                         throw new Error("TLS gateway SNI differs from its approved hostname");
                     }
-                    callback(null, certificateAuthority.secureContext(servername));
+                    const context = await certificateAuthority.secureContext(servername);
+                    this.assertFlowActive(client, signal);
+                    callback(null, context);
                 } catch (error) {
                     callback(error instanceof Error ? error : new Error(String(error)));
                 }

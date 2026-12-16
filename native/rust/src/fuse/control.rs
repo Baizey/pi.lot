@@ -227,6 +227,13 @@ impl Policy {
                     revents: 0,
                 },
             ];
+            // The broker uses one duplex socket for both directions.
+            let watched = if state.request_fd == state.response_fd {
+                1
+            } else {
+                2
+            };
+            let channels = &mut channels[..watched];
             let result = loop {
                 let r = unsafe { libc::poll(channels.as_mut_ptr(), channels.len() as _, 0) };
                 if r >= 0 || errno() != libc::EINTR {
@@ -345,6 +352,30 @@ mod tests {
         bytes.extend(1u32.to_le_bytes());
         bytes.extend([0, 0, 0, 0, 1, decision, 0, 0, 1, 0, 0, 0, b'/']);
         bytes
+    }
+    #[test]
+    fn drain_observes_updates_and_disconnects_on_a_duplex_socket() {
+        let mut fds = [-1; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        let (socket, peer) = (Fd(fds[0]), Fd(fds[1]));
+        let state = State::new(cstring(b""), cstring(b"/hidden"), socket.0, socket.0);
+        let mut policy = Policy::default();
+        policy.drain(&state).unwrap();
+        let payload = snapshot(1, 2);
+        let mut frame = 1u32.to_le_bytes().to_vec();
+        frame.extend((payload.len() as u32).to_le_bytes());
+        frame.extend(payload);
+        write_exact(peer.0, &frame).unwrap();
+        policy.drain(&state).unwrap();
+        assert_eq!(
+            policy.evaluate(b"/target", Access::Read),
+            Some(Decision::Deny)
+        );
+        drop(peer);
+        assert!(policy.drain(&state).is_err());
     }
     #[test]
     fn once_revisions_accept_identical_duplicates_and_reject_conflicts_and_rollback() {

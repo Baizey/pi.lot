@@ -54,6 +54,7 @@ static void *probe_init(struct fuse_conn_info *connection, struct fuse_config *c
     expected_configuration.direct_io = 0;
     expected_configuration.kernel_cache = 0;
     expected_configuration.auto_cache = 0;
+    expected_configuration.no_rofd_flush = 1;
     void *state = fuse_get_context()->private_data;
     void *initialized = pilot_fuse_init(connection, configuration);
     /* Do not use fuse_get_feature_flag(): 3.18.2 checks capable_ext, not want_ext. */

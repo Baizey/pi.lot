@@ -19,9 +19,9 @@ for (const tls of [false, true]) {
             const sessions = new Set<ServerHttp2Session>();
             let upstreamConnections = 0;
             let upstreamRequests = 0;
-            const upstreamCa = tls ? upstreamAuthority ??= new TlsCertificateAuthority() : undefined;
-            const gatewayCa = tls ? interceptionAuthority ??= new TlsCertificateAuthority() : undefined;
-            const upstream = upstreamCa ? createSecureServer(upstreamCa.serverCredentials("service.test")) : createServer();
+            const upstreamCa = tls ? upstreamAuthority ??= await TlsCertificateAuthority.create() : undefined;
+            const gatewayCa = tls ? interceptionAuthority ??= await TlsCertificateAuthority.create() : undefined;
+            const upstream = upstreamCa ? createSecureServer(await upstreamCa.serverCredentials("service.test")) : createServer();
             upstream.on("connection", (socket: Socket) => {
                 upstreamConnections++;
                 sockets.add(socket);

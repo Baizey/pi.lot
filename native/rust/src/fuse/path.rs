@@ -40,6 +40,40 @@ pub(super) fn realpath(path: &CStr) -> Result<CString, i32> {
     Ok(unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_owned())
 }
 impl State {
+    // On a normalized absolute path a successful no-symlink walk proves that
+    // the checked name is the backing name. O_PATH | O_NOFOLLOW also lets
+    // getattr inspect a final link itself. Keep the canonical resolver for
+    // symlink traversal, older kernels and unsuccessful metadata probes.
+    pub(super) fn open_without_symlinks(&self, path: &CStr, flags: i32) -> Result<Option<Fd>, i32> {
+        self.visible(path)?;
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = flags as u64;
+        how.resolve = libc::RESOLVE_NO_SYMLINKS;
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                &how,
+                std::mem::size_of_val(&how),
+            )
+        } as i32;
+        if fd >= 0 {
+            return Ok(Some(Fd(fd)));
+        }
+        let error = errno();
+        if flags & libc::O_PATH != 0
+            || matches!(
+                error,
+                libc::ELOOP | libc::ENOSYS | libc::EINVAL | libc::E2BIG | libc::EPERM
+            )
+        {
+            return Ok(None);
+        }
+        // Propagate ordinary I/O failures (including interrupted FIFO opens).
+        Err(-error)
+    }
+
     fn visible(&self, path: &CStr) -> Result<(), i32> {
         let bytes = path.to_bytes();
         if bytes.first() != Some(&b'/') {
@@ -93,7 +127,9 @@ impl State {
         }
         Ok(cstring(&resolved))
     }
-    pub fn node(&self, path: &CStr) -> Result<CString, i32> {
+    // Validate the parent without following the final component. Getattr
+    // performs its own lstat directly into the caller's output buffer.
+    pub(super) fn node_path(&self, path: &CStr) -> Result<CString, i32> {
         self.visible(path)?;
         let resolved = if path.to_bytes() == b"/" {
             cstring(b"/")
@@ -101,6 +137,10 @@ impl State {
             self.parent_resolved(path)?
         };
         self.not_hidden(&resolved)?;
+        Ok(resolved)
+    }
+    pub fn node(&self, path: &CStr) -> Result<CString, i32> {
+        let resolved = self.node_path(path)?;
         let mut st = unsafe { std::mem::zeroed() };
         cvt(unsafe { libc::lstat(resolved.as_ptr(), &mut st) })?;
         Ok(resolved)

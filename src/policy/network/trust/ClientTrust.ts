@@ -44,11 +44,13 @@ export class ClientTrust implements WorkerRuntimeResource {
     }
 
     static async create(options: ClientTrustOptions): Promise<ClientTrust> {
-        const [hostCaBundle, systemCaBundleDestinations] = await Promise.all([
-            readHostCaBundle(options.environment),
+        const [certificates, systemCaBundleDestinations] = await Promise.all([
+            readHostCertificates(options.environment),
             resolveSystemCaBundleDestinations(),
         ]);
-        const combinedPem = combineCaBundles(hostCaBundle, options.additionalCa, options.interceptionCa);
+        addCertificates(certificates, options.additionalCa);
+        addCertificates(certificates, options.interceptionCa);
+        const combinedPem = `${[...certificates.values()].join("\n")}\n`;
         const javaTrustStore = createJavaTrustStore(combinedPem, JAVA_TRUST_STORE_PASSWORD);
         const artifacts: ClientTrustArtifactPaths = {
             combinedPem: path.join(options.runtimeDirectory, "ca-bundle.pem"),
@@ -91,29 +93,31 @@ export class ClientTrust implements WorkerRuntimeResource {
     }
 }
 
-async function readHostCaBundle(environment: NodeJS.ProcessEnv | undefined): Promise<string> {
+async function readHostCertificates(environment: NodeJS.ProcessEnv | undefined): Promise<Map<string, string>> {
     const environmentCandidates = clientTrustPemEnvironmentVariables().flatMap((variable) => [
         environment?.[variable],
         process.env[variable],
     ]);
     const candidates = [...environmentCandidates, ...SYSTEM_CA_BUNDLE_CANDIDATES];
     const loadedPaths = new Set<string>();
-    const bundles: string[] = [];
+    const certificates = new Map<string, string>();
     for (const candidate of candidates) {
         if (!candidate) continue;
+        let contents: string;
         try {
             const resolved = await realpath(candidate);
             if (loadedPaths.has(resolved)) continue;
-            const contents = await readFile(resolved, "utf8");
+            contents = await readFile(resolved, "utf8");
             if (!contents.includes("-----BEGIN CERTIFICATE-----")) continue;
             loadedPaths.add(resolved);
-            bundles.push(contents);
         } catch {
-            // Try the next configured or system trust-bundle location.
+            continue;
         }
+        addCertificates(certificates, contents);
     }
-    if (bundles.length === 0) throw new Error("network sandbox could not locate a host CA bundle");
-    return combineCaBundles(...bundles);
+    if (loadedPaths.size === 0) throw new Error("network sandbox could not locate a host CA bundle");
+    if (certificates.size === 0) throw new Error("client trust bundle contains no PEM certificates");
+    return certificates;
 }
 
 async function resolveSystemCaBundleDestinations(): Promise<string[]> {
@@ -129,14 +133,9 @@ async function resolveSystemCaBundleDestinations(): Promise<string[]> {
     return [...destinations].sort();
 }
 
-function combineCaBundles(...bundles: Array<string | undefined>): string {
-    const certificates = new Map<string, string>();
-    for (const bundle of bundles) {
-        for (const certificate of bundle?.match(CERTIFICATE_PATTERN) ?? []) {
-            const normalized = certificate.replace(/-----[^-]+-----|\s/g, "");
-            certificates.set(normalized, certificate.trim());
-        }
+function addCertificates(certificates: Map<string, string>, bundle: string | undefined): void {
+    for (const certificate of bundle?.match(CERTIFICATE_PATTERN) ?? []) {
+        const normalized = certificate.replace(/-----[^-]+-----|\s/g, "");
+        certificates.set(normalized, certificate.trim());
     }
-    if (certificates.size === 0) throw new Error("client trust bundle contains no PEM certificates");
-    return `${[...certificates.values()].join("\n")}\n`;
 }

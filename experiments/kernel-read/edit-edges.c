@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/magic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -164,6 +165,54 @@ static void check_stale(int fd)
 	CHECK(fchown(fd, getuid(), getgid()) < 0);
 }
 
+static void check_rmdir(void)
+{
+	const char lower[] = ROOT "/edge/dest";
+	char name[NAME_MAX + 2];
+	struct stat original, current, parent;
+	int old = open("dest", O_RDONLY | O_DIRECTORY);
+
+	CHECK(old >= 0 && lstat(lower, &original) == 0 && stat(".", &parent) == 0);
+	CHECK(rmdir("dest") == 0);
+	CHECK(lstat(lower, &current) < 0 && errno == ENOENT);
+	CHECK(stat(".", &current) == 0 && current.st_nlink + 1 == parent.st_nlink);
+	CHECK(rmdir("dest") < 0 && errno == ENOENT);
+
+	/* An open descriptor keeps the old inode alive. Reusing the name
+	 * must not redirect operations to the new directory or its children.
+	 */
+	CHECK(mkdir("dest", 0700) == 0 && mkdir("dest/kept", 0700) == 0);
+	CHECK(lstat(lower, &current) == 0 && current.st_ino != original.st_ino);
+	check_stale(old);
+	CHECK(fchdir(old) < 0);
+	CHECK(unlinkat(old, "kept", AT_REMOVEDIR) < 0);
+	CHECK(mkdirat(old, "unexpected", 0700) < 0);
+	CHECK(close(old) == 0);
+	CHECK(rmdir("dest") < 0 && errno == ENOTEMPTY);
+	CHECK(lstat(ROOT "/edge/dest/kept", &original) == 0 && S_ISDIR(original.st_mode));
+	CHECK(rmdir("dest/kept") == 0);
+
+	CHECK(chmod(ROOT "/edge", 0500) == 0);
+	CHECK(rmdir("dest") < 0 && (errno == EACCES || errno == EPERM));
+	CHECK(chmod(ROOT "/edge", 01700) == 0);
+	CHECK(rmdir("dest") < 0 && (errno == EACCES || errno == EPERM));
+	CHECK(chmod(ROOT "/edge", 0700) == 0);
+	CHECK(chmod(lower, 01700) == 0);
+	CHECK(rmdir("dest") < 0 && (errno == EACCES || errno == EPERM));
+	CHECK(lstat(lower, &original) == 0 && original.st_ino == current.st_ino);
+	CHECK(chmod(lower, 0700) == 0);
+
+	/* A name one byte too long must never be truncated to a real target. */
+	memset(name, 'd', NAME_MAX + 1);
+	name[NAME_MAX] = '\0';
+	CHECK(mkdir(name, 0700) == 0);
+	name[NAME_MAX] = 'x';
+	name[NAME_MAX + 1] = '\0';
+	CHECK(rmdir(name) < 0 && errno == ENAMETOOLONG);
+	name[NAME_MAX] = '\0';
+	CHECK(rmdir(name) == 0);
+}
+
 static void check_stale_tree(int dir, int child)
 {
 	char byte;
@@ -234,7 +283,7 @@ int main(int argc, char **argv)
 	CHECK(mkdir("edge", 0700) == 0 && chdir("edge") == 0);
 	CHECK(mkdir("dest", 0700) == 0);
 	CHECK(mkdir("dest", 0700) < 0 && errno == EEXIST);
-	CHECK(rmdir("dest") < 0);
+	check_rmdir();
 	int dir = open("dest", O_RDONLY | O_DIRECTORY);
 	int src = open("source", O_RDWR | O_CREAT | O_EXCL, 0600);
 	int dst = open("dest/item", O_RDWR | O_CREAT | O_EXCL, 0600);
@@ -264,6 +313,8 @@ int main(int argc, char **argv)
 	CHECK(renameat2(dir, "item", AT_FDCWD, "returned", RENAME_NOREPLACE) == 0);
 	check_item("returned", before.st_ino);
 	CHECK(close(dir) == 0 && unlink("returned") == 0);
+	CHECK(rmdir("dest") == 0 && chdir("..") == 0 && rmdir("edge") == 0);
+	CHECK(lstat(ROOT "/edge", &after) < 0 && errno == ENOENT);
 	puts("PASS kernel edit edges");
 	return 0;
 }

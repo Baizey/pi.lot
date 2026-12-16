@@ -15,6 +15,8 @@ for (const marker of [
     "PASS kernel read IO",
     "PASS independent write policy, ONCE, revocation, protected paths and stale targets",
     "PASS kernel write IO",
+    "PASS guest excludes uncoordinated writers before provisioning",
+    "PASS rmdir policy, parent and child replacement and lower permissions",
     "PASS broker tickets, revocation, replacement and cancellation",
     "PASS chmod policy, revocation, stale targets and concurrent operations",
     "PASS kernel edit edges",
@@ -26,6 +28,7 @@ for (const marker of [
     "PASS stock Git writes, pre-launch FUSE fallback and concurrent mixed workers",
     "PASS read-only symlink policy, target checks and replacement",
     "PASS raw, stock and kernel Bash writes",
+    "PASS raw, stock and kernel Git index, restore and clean",
     "PASS interrupted edit preserves completed writes and releases inherited descriptors",
     "PASS read-only mmap and fault-time revocation",
     "PASS stock and hybrid Bash git",
@@ -66,11 +69,14 @@ function batches(name) {
         return values;
     };
 }
-const edits = batches("EDIT_BENCH"), modes = batches("MODE_BENCH");
+const edits = batches("EDIT_BENCH"), modes = batches("MODE_BENCH"), directories = batches("DIR_BENCH");
+const checkouts = batches("CHECKOUT_BENCH");
 for (const label of ["raw", "stock", "edit"]) {
-    const samples = edits(label), modeSamples = modes(label);
+    const samples = edits(label), modeSamples = modes(label), dirSamples = directories(label);
+    const checkoutSamples = checkouts(label);
     console.log(label, JSON.stringify({replace32Ms: median(samples), samples,
-        chmod32Ms: median(modeSamples), modeSamples}));
+        chmod32Ms: median(modeSamples), modeSamples, mkdirRmdir32Ms: median(dirSamples), dirSamples,
+        checkoutMs: median(checkoutSamples), checkoutSamples}));
 }
 for (const label of labels) {
     const rows = samples[label];

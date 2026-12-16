@@ -6,7 +6,7 @@ import {setTimeout as delay} from "node:timers/promises";
 
 export const transport: {
     enable(fd: number): void;
-    service(fd: number, ticket: Buffer, testPhase?: 1 | 2): boolean;
+    service(fd: number, ticket: Buffer, testPhase?: 1 | 2 | 3 | 4 | 5): boolean;
     request(op: number, slot: number, receiveFd?: boolean): number;
     watch(fd: number, callback: ((status: number, message: Buffer) => void) | null): void;
 } = createRequire(import.meta.url)("/pilot-transport.node");

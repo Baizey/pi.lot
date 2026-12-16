@@ -26,6 +26,18 @@ const digest = "bd427141fd67acb320fc3987d16eb4c59018053526ce83e5cd78982d9cf3e898
 const grep = 'export LC_ALL=C; TIMEFORMAT="GREP_TIMES %R %U %S"; { time grep -r --include="*.ts" -hF -- NetworkDecision large; } 2>&1';
 
 export async function benchmark() {
+    const count = total();
+    await testMount("edit", () => testMount("edit", async () => {}));
+    for (const route of [undefined, "mixed", 18] as const) {
+        for (const [first, second] of [[route, "edit"], ["edit", route]] as const) {
+            await testMount(first, async () => {
+                await assert.rejects(testMount(second, async () => assert.fail("Worker launched")),
+                    /Incompatible guest workspace access/);
+            });
+        }
+    }
+    assert.equal(total(), count);
+    console.log("PASS guest excludes uncoordinated writers before provisioning");
     await session(true);
     await session(false);
 }

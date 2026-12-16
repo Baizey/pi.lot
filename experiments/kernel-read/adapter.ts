@@ -16,13 +16,26 @@ export {applyWorkerResourceEnvironment} from "../../src/policy/network/worker/Wo
 // The index is chosen by the trusted harness and scoped to one execute call.
 // No command argument, environment variable or workspace file supplies a path.
 type Selection = number | "edit" | "mixed" | undefined;
-const selected = new AsyncLocalStorage<Selection>();
+const selected = new AsyncLocalStorage<{index: Selection}>();
 const active = new AsyncLocalStorage<WorkerBindMount>();
 const workers = new Set<number>();
 const corpus = "/trees/large";
 
-export function testMount<T>(index: Selection, run: () => Promise<T>) {
-    return selected.run(index, run);
+// Only edit views participate in the kernel name reservations. This guest
+// has one writable tree. Keep every other route, including raw Pi and a
+// possible mixed-to-FUSE fallback, out of it through complete teardown.
+let calls = 0;
+let editing = false;
+export async function testMount<T>(index: Selection, run: () => Promise<T>) {
+    const edit = index === "edit";
+    if (calls && editing !== edit) throw new Error("Incompatible guest workspace access");
+    editing = edit;
+    calls++;
+    try {
+        return await selected.run({index}, run);
+    } finally {
+        calls--;
+    }
 }
 
 // Only this frozen, link-free input is eligible for a mixed worker. A write
@@ -45,7 +58,9 @@ function readOnlyCorpus(view: NativeFilesystemPolicyView) {
 export async function withNativeFuseFilesystem<T>(
     options: NativeFuseMountOptions, run: (context: NativeFuseMountContext) => Promise<T>,
 ): Promise<T> {
-    const index = selected.getStore();
+    const selection = selected.getStore();
+    assert.ok(selection && calls && editing === (selection.index === "edit"), "Untracked guest worker");
+    const {index} = selection;
     if (index === undefined) return withFuse(options, run);
     assert.equal(options.cwd, "/trees");
     const edit = index === "edit";

@@ -4,7 +4,7 @@ import {promisify} from "node:util";
 import {once} from "node:events";
 import {acquire, idle, live, peak, total, transport} from "./lease.js";
 import {constants} from "node:os";
-import {chmod, open, readFile, rename, rmdir} from "node:fs/promises";
+import {chmod, open, readFile, rename} from "node:fs/promises";
 import PolicyRuntime from "../../src/policy/PolicyRuntime.js";
 import {
     PolicyAccessType, PolicyArea, PolicyFallbackResponse, PolicyLifetime, PolicyResponse,
@@ -13,6 +13,7 @@ import {scriptedPolicyApproval} from "../../test/fixtures/QueuedPolicyApproval.j
 import {checkWritePolicy} from "./write-policy.js";
 import {checkOperationPolicy} from "./operation-policy.js";
 import {checkOperationWire} from "./operation-wire.js";
+import {checkRemovalPolicy} from "./removal-policy.js";
 import {checkRenamePolicy} from "./rename-policy.js";
 import {checkTreePolicy} from "./tree-policy.js";
 import {checkLinkPolicy} from "./link-policy.js";
@@ -245,6 +246,8 @@ idle();
 await checkWritePolicy();
 await checkOperationWire();
 await checkOperationPolicy();
+await checkRemovalPolicy();
+console.log("PASS rmdir policy, parent and child replacement and lower permissions");
 await checkRenamePolicy();
 await checkTreePolicy();
 await checkCowPolicy();
@@ -261,9 +264,6 @@ try {
         console.log(result.stdout.trim());
         const edges = await promisify(execFile)("/edit-edges", [source], {timeout: 20_000});
         assert.equal(edges.stdout, "PASS kernel edit edges\n");
-        // The edit mount cannot remove directories. Require both to be empty.
-        await rmdir("/trees/edit/edge/dest");
-        await rmdir("/trees/edit/edge");
         console.log(edges.stdout.trim());
     }, "edit");
 } finally {

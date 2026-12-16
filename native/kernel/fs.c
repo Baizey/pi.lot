@@ -246,7 +246,7 @@ int pilot_permission(struct mnt_idmap *idmap, struct inode *inode, int mask)
 	if ((mask & MAY_EXEC) && !S_ISDIR(inode->i_mode))
 		return -EACCES;
 	node = inode->i_private;
-	if (pilot_retired(node))
+	if (pilot_retired(node) || ((mask & MAY_CHDIR) && pilot_current_path(inode)))
 		return -EACCES;
 	if ((mask & MAY_ACCESS) && (mask & MAY_WRITE) &&
 	    !pilot_allowed(inode->i_sb, node->name, PILOT_WRITE))

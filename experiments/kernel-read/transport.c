@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -91,15 +93,38 @@ static napi_value enable(napi_env env, napi_callback_info info)
 	return result;
 }
 
-static int perform(int fd, const struct pilot_ticket *ticket)
+static bool checked_fd(int fd, struct stat *st)
 {
-	struct stat st;
 	int flags = fcntl(fd, F_GETFL);
 
-	if (flags < 0 || !(flags & O_PATH) || fcntl(fd, F_GETFD) != FD_CLOEXEC ||
-	    fstat(fd, &st) || st.st_uid != getuid() || st.st_gid != getgid() ||
-	    (st.st_mode & 07000) || (!S_ISDIR(st.st_mode) && !(S_ISREG(st.st_mode) && st.st_nlink == 1)))
+	return flags >= 0 && (flags & O_PATH) && fcntl(fd, F_GETFD) == FD_CLOEXEC &&
+		!fstat(fd, st) && st->st_uid == getuid() && st->st_gid == getgid() &&
+		!(st->st_mode & 07000) && (S_ISDIR(st->st_mode) ||
+		(S_ISREG(st->st_mode) && st->st_nlink == 1));
+}
+
+static int perform(int fd, const struct pilot_removal *request)
+{
+	const struct pilot_ticket *ticket = &request->ticket;
+	struct stat st;
+
+	if (!checked_fd(fd, &st))
 		return -EACCES;
+	if (ticket->operation == PILOT_RMDIR && !ticket->value) {
+		const char *leaf = request->leaf;
+		struct stat parent, named;
+
+		/* Both objects are pinned. The guest excludes uncoordinated writers
+		 * and the claim excludes name changes through other edit mounts.
+		 */
+		if (!S_ISDIR(st.st_mode) || !checked_fd(request->parent, &parent) ||
+		    !S_ISDIR(parent.st_mode) || !*leaf || !memchr(leaf, 0, sizeof(request->leaf)) ||
+		    strchr(leaf, '/') || !strcmp(leaf, ".") || !strcmp(leaf, "..") ||
+		    fstatat(request->parent, leaf, &named, AT_SYMLINK_NOFOLLOW) ||
+		    !S_ISDIR(named.st_mode) || named.st_dev != st.st_dev || named.st_ino != st.st_ino)
+			return -EACCES;
+		return unlinkat(request->parent, leaf, AT_REMOVEDIR) ? -errno : 0;
+	}
 	if (ticket->operation == PILOT_CHMOD && ticket->value <= 0777)
 		return syscall(SYS_fchmodat2, fd, "", ticket->value, AT_EMPTY_PATH) ? -errno : 0;
 	if (ticket->operation == PILOT_CHOWN && ticket->value &&
@@ -114,17 +139,94 @@ static int perform(int fd, const struct pilot_ticket *ticket)
 /* Neither a pathname nor an open lower descriptor crosses into JS. Do
  * not retry an uncertain result. A stale claim already woke its waiter.
  */
-static int handle_ticket(int controller, const struct pilot_ticket *ticket)
+static int handle_ticket(int controller, const struct pilot_ticket *ticket, bool claim_only)
 {
 	if (ticket->type != PILOT_OPERATION || ticket->length != sizeof(*ticket) - 8)
 		return -EPROTO;
-	int fd = ioctl(controller, PILOT_CLAIM, ticket);
+	struct pilot_removal request = { .ticket = *ticket, .parent = -1 };
+	bool removal = ticket->operation == PILOT_RMDIR;
+	int fd = ioctl(controller, removal ? PILOT_CLAIM_REMOVAL : PILOT_CLAIM, &request);
 	if (fd < 0)
 		return errno == ESTALE ? 0 : -errno;
-	struct pilot_receipt reply = { .id = ticket->id, .status = perform(fd, ticket) };
+	struct pilot_receipt reply = { .id = ticket->id };
+	if (!claim_only)
+		reply.status = perform(fd, &request);
+	if (removal && close(request.parent) && !reply.status)
+		reply.status = -EIO;
 	if (close(fd) && !reply.status)
 		reply.status = -EIO;
+	if (claim_only)
+		return reply.status ? reply.status : 1;
 	return ioctl(controller, PILOT_COMPLETE, &reply) ? -errno : 1;
+}
+
+/* /proc/self/fd alone cannot detect slots reserved but never installed.
+ * The controller runs these probes with no other allocation in flight.
+ */
+static int next_slots(int controller, int slots[2])
+{
+	slots[0] = fcntl(controller, F_DUPFD_CLOEXEC, 0);
+	if (slots[0] < 0)
+		return -1;
+	slots[1] = fcntl(controller, F_DUPFD_CLOEXEC, 0);
+	close(slots[0]);
+	return slots[1] < 0 ? -1 : close(slots[1]);
+}
+
+/* Make the ticket readable but the result buffer unwritable. Both fd
+ * reservations and the edit reservation must roll back on copy failure.
+ */
+static int fault_removal(int controller, const struct pilot_ticket *ticket)
+{
+	struct pilot_removal *arg = mmap(NULL, sizeof(*arg), PROT_READ | PROT_WRITE,
+					 MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	int before[2], after[2], status = -EIO;
+
+	if (arg == MAP_FAILED)
+		return -errno;
+	arg->ticket = *ticket;
+	arg->parent = -1;
+	if (!mprotect(arg, sizeof(*arg), PROT_READ) && !next_slots(controller, before)) {
+		int fd = ioctl(controller, PILOT_CLAIM_REMOVAL, arg);
+
+		if (fd < 0 && errno == EFAULT && !next_slots(controller, after) &&
+		    !memcmp(before, after, sizeof(before)))
+			status = 1;
+		if (fd >= 0) {
+			close(fd);
+			if (arg->parent >= 0)
+				close(arg->parent);
+		}
+	}
+	return munmap(arg, sizeof(*arg)) ? -errno : status;
+}
+
+/* Give the broker just one slot for the duration of a synchronous claim.
+ * The worker must get EMFILE. Restore the limit before returning to Node.
+ */
+static int one_slot(int controller, const struct pilot_ticket *ticket)
+{
+	struct pilot_removal arg = { .ticket = *ticket, .parent = -1 };
+	struct rlimit limit, saved;
+	int before[2], after[2], fd, err;
+
+	if (getrlimit(RLIMIT_NOFILE, &saved) || next_slots(controller, before))
+		return -EIO;
+	limit = saved;
+	limit.rlim_cur = before[0] + 1;
+	if (setrlimit(RLIMIT_NOFILE, &limit))
+		return -EIO;
+	fd = ioctl(controller, PILOT_CLAIM_REMOVAL, &arg);
+	err = errno;
+	if (setrlimit(RLIMIT_NOFILE, &saved))
+		err = EIO;
+	if (fd >= 0) {
+		close(fd);
+		close(arg.parent);
+		return -EIO;
+	}
+	return err == ESTALE && !next_slots(controller, after) &&
+		!memcmp(before, after, sizeof(before)) ? 1 : -EIO;
 }
 
 /* Manual delivery lets the guest tests pause between read and claim. */
@@ -144,18 +246,20 @@ static napi_value service(napi_env env, napi_callback_info info)
 	    length != sizeof(ticket))
 		return error(env, "Invalid broker arguments");
 	memcpy(&ticket, bytes, sizeof(ticket));
-	/* Simulate a missing receipt without exposing an fd or permitting a
-	 * test to acknowledge a successful mutation that never ran.
-	 */
+	/* Negative tests for the disposable guest. No fd crosses into JS. */
 	int status;
-	if (phase == 1) {
-		int fd = ioctl(controller, PILOT_CLAIM, &ticket);
-		status = fd < 0 || close(fd) ? -EIO : 1;
+	if (phase <= 1) {
+		status = handle_ticket(controller, &ticket, phase == 1);
 	} else if (phase == 2) {
 		struct pilot_receipt reply = { .id = ticket.id, .status = -ECANCELED };
 		status = ioctl(controller, PILOT_COMPLETE, &reply) ? -EIO : 1;
-	} else if (!phase) {
-		status = handle_ticket(controller, &ticket);
+	} else if (phase == 3 && ticket.operation == PILOT_RMDIR) {
+		status = fault_removal(controller, &ticket);
+	} else if (phase == 4 && ticket.operation == PILOT_RMDIR) {
+		struct pilot_receipt reply = { .id = ticket.id };
+		status = ioctl(controller, PILOT_COMPLETE, &reply) < 0 && errno == EPROTO ? 1 : -EIO;
+	} else if (phase == 5 && ticket.operation == PILOT_RMDIR) {
+		status = one_slot(controller, &ticket);
 	} else {
 		return error(env, "Invalid test phase");
 	}
@@ -224,7 +328,7 @@ static void readable(uv_poll_t *poll, int status, int events)
 			if (n < 0 && (errno == EAGAIN || errno == EINTR))
 				return;
 			if (n == sizeof(frame.ticket)) {
-				status = handle_ticket(fd, &frame.ticket);
+				status = handle_ticket(fd, &frame.ticket, false);
 				if (status >= 0)
 					continue;
 			} else if (n > 40) {

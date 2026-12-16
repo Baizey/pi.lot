@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from "node:fs";
+import {cpSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from "node:fs";
 import type {createBashToolDefinition, ExtensionToolContext, ToolDefinition} from "@earendil-works/pi-coding-agent";
 import {checkpoint} from "./resources.js";
 import {testMount, workerCheck} from "./adapter.js";
@@ -69,8 +69,56 @@ const script = String.raw`
             if (round) permissions.push(Number(process.hrtime.bigint() - start) / 1e6);
         }
         console.log("MODE_BENCH", JSON.stringify(permissions));
+        const directories = [];
+        for (let round = 0; round <= ${rounds}; round++) {
+            const start = process.hrtime.bigint();
+            for (let i = 0; i < ${edits}; i++) {
+                const path = "stage/temporary-" + i;
+                fs.mkdirSync(path, {mode: 0o700});
+                fs.rmdirSync(path);
+            }
+            if (round) directories.push(Number(process.hrtime.bigint() - start) / 1e6);
+            assert.deepEqual(fs.readdirSync("stage"), []);
+        }
+        console.log("DIR_BENCH", JSON.stringify(directories));
+        const child = "stage/café work/empty child";
+        fs.mkdirSync(child, {recursive: true, mode: 0o700});
+        assert.throws(() => fs.rmdirSync("stage/café work"), {code: "ENOTEMPTY"});
+        fs.mkdirSync("stage/discard/sub", {recursive: true, mode: 0o700});
+        fs.writeFileSync("stage/discard/item", "one");
+        fs.writeFileSync("stage/discard/sub/name with spaces", "two");
+        assert.throws(() => fs.rmdirSync("stage/discard/sub"), {code: "ENOTEMPTY"});
+        assert.equal(fs.readFileSync("stage/discard/sub/name with spaces", "utf8"), "two");
     '
+    busybox rmdir 'stage/café work/empty child' 'stage/café work'
+    busybox rm -r stage/discard
     cat result.txt
+
+    cd checkout
+    export LC_ALL=C GIT_CONFIG_NOSYSTEM=1
+    git restore --worktree .
+    # A failed lock acquisition must leave both the file and the lock alone.
+    [[ ! -e .git/index.lock ]]
+    printf 'held\n' > .git/index.lock
+    if git mv src/a.txt data/renamed.txt 2>/dev/null; then exit 82; fi
+    [[ -f src/a.txt && ! -e data/renamed.txt && $(<.git/index.lock) == held ]]
+    busybox rm .git/index.lock
+    checkout_round() {
+        git mv src/a.txt data/renamed.txt
+        git rm -q -- data/empty
+        [[ $(git ls-files) == data/renamed.txt ]]
+        printf 'dirty\n' >data/renamed.txt
+        git restore --source=HEAD --staged --worktree .
+        busybox mkdir -p 'build/tmp dir/nested'
+        printf 'discard\n' >'build/tmp dir/nested/file'
+        git clean -qfd
+        [[ ! -e build && ! -e data/renamed.txt && -f data/empty && -f src/a.txt && ! -e .git/index.lock ]]
+    }
+    checkout_round
+    TIMEFORMAT='CHECKOUT_SECONDS %R'
+    for ((i = 0; i < ${rounds}; ++i)); do { time checkout_round; } 2>&1; done
+    git status --porcelain
+    git ls-files
 `;
 
 export async function runWriteWorkloads(
@@ -80,12 +128,15 @@ export async function runWriteWorkloads(
         const tool = label === "raw" ? raw : bash;
         const params = label === "raw" ? {command: script} : {
             command: workerCheck(label === "edit" ? "edit" : "none") + script,
-            purpose: "Check shell output and atomic file replacement",
+            purpose: "Check file replacement, permissions, directory removal and Git index and worktree changes",
         };
         mkdirSync(root);
         try {
             writeFileSync(root + "/draft name.txt", "previous longer contents must disappear\n");
             mkdirSync(root + "/permissions/nested", {recursive: true, mode: 0o700});
+            // Copy only the existing index, refs and objects. Git itself
+            // materializes the two tracked files on the selected filesystem.
+            cpSync("/trees/workload/.git", root + "/checkout/.git", {recursive: true});
             const draft = lstatSync(root + "/draft name.txt");
             const nested = lstatSync(root + "/permissions/nested");
             const result = await testMount(label === "edit" ? "edit" : undefined, () => tool.execute(
@@ -97,7 +148,7 @@ export async function runWriteWorkloads(
             const output = data.output.split("\n");
             if (label === "edit") assert.match(output.shift() ?? "", /^VIEW_CHECK \d+:\d+$/);
             if (label === "stock") assert.equal(output.shift(), "VIEW_CHECK none");
-            for (const key of ["EDIT_BENCH", "MODE_BENCH"]) {
+            for (const key of ["EDIT_BENCH", "MODE_BENCH", "DIR_BENCH"]) {
                 const index = output.findIndex(line => line.startsWith(key + " "));
                 assert.ok(index >= 0);
                 const samples: unknown = JSON.parse(output.splice(index, 1)[0].slice(key.length + 1));
@@ -105,7 +156,20 @@ export async function runWriteWorkloads(
                     samples.every(ms => Number.isFinite(ms) && ms > 0));
                 console.log(key, label, JSON.stringify(samples));
             }
+            const times = output.filter(line => line.startsWith("CHECKOUT_SECONDS "));
+            const ms = times.map(line => Math.round(Number(line.slice("CHECKOUT_SECONDS ".length)) * 1000));
+            assert.ok(ms.length === rounds && ms.every(n => Number.isFinite(n) && n > 0));
+            console.log("CHECKOUT_BENCH", label, JSON.stringify(ms));
             // Check the backing tree after teardown so cached reads cannot mask a lost write.
+            const repo = root + "/checkout";
+            assert.deepEqual(readdirSync(repo).sort(), [".git", "data", "src"]);
+            assert.deepEqual(readdirSync(repo + "/data"), ["empty"]);
+            assert.deepEqual(readdirSync(repo + "/src"), ["a.txt"]);
+            assert.equal(readFileSync(repo + "/src/a.txt", "utf8"), "title\nitem alpha\nitem beta\n");
+            assert.equal(statSync(repo + "/data/empty").size, 0);
+            const git = readdirSync(repo + "/.git", {recursive: true, encoding: "utf8"});
+            assert.deepEqual(git.filter(name => name.endsWith(".lock")), []);
+            assert.ok(git.includes("index"));
             for (const [path, before, mode] of [
                 ["/draft name.txt", draft, 0o100400], ["/permissions/nested", nested, 0o40755],
             ] as const) {
@@ -122,7 +186,7 @@ export async function runWriteWorkloads(
             }
             assert.equal(statSync(root + "/result.txt").mtimeMs, 1700000001000);
             return {
-                output: output.join("\n"),
+                output: output.filter(line => !line.startsWith("CHECKOUT_SECONDS ")).join("\n"),
                 files: readdirSync(root).sort(),
                 draft: readFileSync(root + "/draft name.txt", "utf8"),
                 result: readFileSync(root + "/result.txt", "utf8"),
@@ -133,14 +197,15 @@ export async function runWriteWorkloads(
     };
     const baseline = await run("raw");
     assert.deepEqual(baseline, {
-        output: "FIRST\nSECOND\nTHIRD\n00ff0a\nFIRST\nedited\nTHIRD\nlast\n",
-        files: ["draft name.txt", "permissions", "published", "result.txt", "stage"],
+        output: "FIRST\nSECOND\nTHIRD\n00ff0a\nFIRST\nedited\nTHIRD\nlast\ndata/empty\nsrc/a.txt\n",
+        files: ["checkout", "draft name.txt", "permissions", "published", "result.txt", "stage"],
         draft: "first\nsecond\n",
         result: "FIRST\nedited\nTHIRD\nlast\n",
     });
     assert.deepEqual(await run("stock"), baseline);
     assert.deepEqual(await run("edit"), baseline);
     console.log("PASS raw, stock and kernel Bash writes");
+    console.log("PASS raw, stock and kernel Git index, restore and clean");
 
     const clean = checkpoint();
     const cancel = new AbortController();

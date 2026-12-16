@@ -400,6 +400,31 @@ static int make_regular(struct mnt_idmap *map, struct inode *dir, struct dentry 
 	return create_node(dir, entry, mode, true);
 }
 
+static int remove_dir(struct inode *dir, struct dentry *entry)
+{
+	struct inode *inode = d_inode(entry);
+	struct pilot_node *parent = dir->i_private, *node = inode->i_private;
+	int err;
+
+	if (node->parent != parent || !d_is_dir(entry))
+		return -EACCES;
+	err = pilot_authorize(dir->i_sb, node->name, PILOT_WRITE);
+	if (err)
+		return err;
+	/* A replacement parent can contain the very same child inode. Never
+	 * return ESTALE here, as namei could retry against a replacement.
+	 */
+	if (pilot_current_path(dir) || path_permission(&parent->lower, MAY_WRITE | MAY_EXEC))
+		return -EACCES;
+	err = pilot_dispatch(inode, PILOT_RMDIR, 0);
+	if (!err) {
+		WRITE_ONCE(node->retired, true);
+		clear_nlink(inode);
+		set_nlink(dir, d_inode(parent->lower.dentry)->i_nlink);
+	}
+	return err;
+}
+
 static int remove_file(struct inode *dir, struct dentry *entry)
 {
 	struct pilot_node *parent = dir->i_private;
@@ -547,5 +572,5 @@ const struct inode_operations pilot_edit_dirs = {
 	.permission = pilot_permission, .getattr = pilot_attributes,
 	.lookup = pilot_lookup, .atomic_open = edit_open, .unlink = remove_file,
 	.setattr = edit_attrs, .listxattr = pilot_listxattr,
-	.mkdir = make_dir, .create = make_regular, .rename = move_node,
+	.mkdir = make_dir, .rmdir = remove_dir, .create = make_regular, .rename = move_node,
 };

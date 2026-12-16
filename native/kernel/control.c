@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* A controller is bound to exactly one read-only superblock. The open file
+ * and the mount own independent references. Either endpoint can end access.
+ */
+#include <linux/file.h>
+#include <linux/fs.h>
+#include <linux/kref.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/unaligned.h>
+#include <linux/wait.h>
+
+#include "control.h"
+#include "fs.h"
+#include "policy.h"
+
+/* NativeFilesystemPolicyProtocol. Each read or write is one complete message.
+ * Base snapshots are sent verbatim. STOP explicitly wakes a blocked reader.
+ */
+enum { MISS = 1, DENIAL = 2 };
+enum { ONCE = 1, RESOLUTION = 2, STOP = 3 };
+#define FRAME_HEADER 8
+#define EVENT_HEADER 32
+#define MAX_PENDING_BYTES (64U * 1024)
+
+struct pilot_event {
+	struct list_head link;
+	size_t size;
+	u8 data[];
+};
+
+struct pilot_control {
+	struct kref refs;
+	struct mutex lock;
+	struct mutex misses;
+	wait_queue_head_t wait;
+	bool attached, closed;
+	struct pilot_policy *base, *once;
+	struct list_head events;
+	size_t queued;
+	u64 sequence, pending;
+	bool delivered, approved;
+};
+
+static void shutdown_locked(struct pilot_control *ctl)
+{
+	ctl->closed = true;
+	wake_up_all(&ctl->wait);
+}
+
+static void destroy(struct kref *refs)
+{
+	struct pilot_control *ctl = container_of(refs, struct pilot_control, refs);
+	struct pilot_event *event, *tmp;
+
+	list_for_each_entry_safe(event, tmp, &ctl->events, link) {
+		list_del(&event->link);
+		kfree(event);
+	}
+	pilot_policy_free(ctl->base);
+	pilot_policy_free(ctl->once);
+	kfree(ctl);
+}
+
+static void disconnect(struct pilot_control *ctl)
+{
+	mutex_lock(&ctl->lock);
+	shutdown_locked(ctl);
+	mutex_unlock(&ctl->lock);
+	kref_put(&ctl->refs, destroy);
+}
+
+static int open_controller(struct inode *inode, struct file *file)
+{
+	struct pilot_control *ctl;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	ctl = kzalloc(sizeof(*ctl), GFP_KERNEL_ACCOUNT);
+	if (!ctl)
+		return -ENOMEM;
+	kref_init(&ctl->refs);
+	mutex_init(&ctl->lock);
+	mutex_init(&ctl->misses);
+	init_waitqueue_head(&ctl->wait);
+	INIT_LIST_HEAD(&ctl->events);
+	file->private_data = ctl;
+	return stream_open(inode, file);
+}
+
+static int release_controller(struct inode *inode, struct file *file)
+{
+	disconnect(file->private_data);
+	return 0;
+}
+
+/* The file is owned by the trusted controller. Never allow malformed input
+ * or a failed update to leave an older permissive snapshot in service.
+ */
+static int publish(struct pilot_control *ctl, const u8 *buf, size_t size)
+{
+	const u8 *payload = buf + FRAME_HEADER;
+
+	if (!memcmp(buf, "PILOTNP2", 8))
+		return pilot_policy_replace(&ctl->base, buf, size, true);
+	size -= FRAME_HEADER;
+	if (get_unaligned_le32(buf + 4) != size)
+		return -EINVAL;
+	switch (get_unaligned_le32(buf)) {
+	case ONCE:
+		return pilot_policy_replace(&ctl->once, payload, size, false);
+	case RESOLUTION:
+		if (size != 25 || !ctl->pending || !ctl->delivered ||
+		    get_unaligned_le64(payload) != ctl->pending ||
+		    get_unaligned_le64(payload + 8) != pilot_revision(ctl->base) ||
+		    get_unaligned_le64(payload + 16) != pilot_revision(ctl->once) ||
+		    (payload[24] != PILOT_ALLOW && payload[24] != PILOT_DENY))
+			return -EPROTO;
+		ctl->approved = payload[24] == PILOT_ALLOW;
+		ctl->pending = 0;
+		wake_up_all(&ctl->wait);
+		return 0;
+	case STOP:
+		if (size)
+			return -EINVAL;
+		shutdown_locked(ctl);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static ssize_t control_write(struct file *file, const char __user *data,
+			     size_t size, loff_t *offset)
+{
+	struct pilot_control *ctl = file->private_data;
+	u8 *buf;
+	int err;
+
+	if (size < FRAME_HEADER || size > PILOT_MAX_SNAPSHOT_BYTES + FRAME_HEADER)
+		buf = ERR_PTR(-EINVAL);
+	else
+		buf = vmemdup_user(data, size);
+	mutex_lock(&ctl->lock);
+	if (ctl->closed || !ctl->attached)
+		err = -EPIPE;
+	else if (IS_ERR(buf))
+		err = PTR_ERR(buf);
+	else
+		err = publish(ctl, buf, size);
+	if (err)
+		shutdown_locked(ctl);
+	mutex_unlock(&ctl->lock);
+	if (!IS_ERR(buf))
+		kvfree(buf);
+	return err ? err : (ssize_t)size;
+}
+
+static ssize_t control_read(struct file *file, char __user *data,
+			    size_t size, loff_t *offset)
+{
+	struct pilot_control *ctl = file->private_data;
+	struct pilot_event *event;
+	ssize_t ret;
+
+	for (;;) {
+		mutex_lock(&ctl->lock);
+		if (ctl->closed) {
+			mutex_unlock(&ctl->lock);
+			return 0;
+		}
+		if (!list_empty(&ctl->events))
+			break;
+		mutex_unlock(&ctl->lock);
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		ret = wait_event_interruptible(ctl->wait,
+				READ_ONCE(ctl->closed) || READ_ONCE(ctl->queued));
+		if (ret)
+			return ret;
+	}
+
+	event = list_first_entry(&ctl->events, struct pilot_event, link);
+	if (size < event->size) {
+		mutex_unlock(&ctl->lock);
+		return -EMSGSIZE;
+	}
+	ctl->queued -= event->size;
+	list_del(&event->link);
+	if (get_unaligned_le32(event->data) == MISS)
+		ctl->delivered = true;
+	mutex_unlock(&ctl->lock);
+
+	ret = event->size;
+	if (copy_to_user(data, event->data, ret)) {
+		mutex_lock(&ctl->lock);
+		shutdown_locked(ctl);
+		mutex_unlock(&ctl->lock);
+		ret = -EFAULT;
+	}
+	kfree(event);
+	return ret;
+}
+
+static const struct file_operations ops = {
+	.owner = THIS_MODULE, .open = open_controller, .release = release_controller,
+	.read = control_read, .write = control_write,
+};
+
+static struct miscdevice device = {
+	.minor = MISC_DYNAMIC_MINOR, .name = "pilot_ro", .mode = 0600, .fops = &ops,
+};
+
+int pilot_attach(struct super_block *sb, const char *data)
+{
+	struct pilot_mount *mount = sb->s_fs_info;
+	struct pilot_control *ctl;
+	struct file *file;
+	unsigned int fd;
+	int err = -EBUSY;
+
+	if (strncmp(data, "fd=", 3) || kstrtouint(data + 3, 10, &fd))
+		return -EINVAL;
+	file = fget(fd);
+	if (!file)
+		return -EBADF;
+	if (file->f_op != &ops) {
+		fput(file);
+		return -EINVAL;
+	}
+	ctl = file->private_data;
+	mutex_lock(&ctl->lock);
+	if (!ctl->attached && !ctl->closed) {
+		ctl->attached = true;
+		kref_get(&ctl->refs);
+		mount->control = ctl;
+		err = 0;
+	}
+	mutex_unlock(&ctl->lock);
+	fput(file);
+	return err;
+}
+
+void pilot_detach(struct super_block *sb)
+{
+	struct pilot_mount *mount = sb->s_fs_info;
+
+	disconnect(mount->control);
+}
+
+static void enqueue(struct pilot_control *ctl, const char *path, u32 type, u64 id)
+{
+	struct pilot_event *event;
+	size_t len = strlen(path), size = FRAME_HEADER + EVENT_HEADER + len;
+	u8 *data;
+
+	if (size > MAX_PENDING_BYTES - ctl->queued)
+		goto fail;
+	event = kzalloc(struct_size(event, data, size), GFP_KERNEL_ACCOUNT);
+	if (!event)
+		goto fail;
+	event->size = size;
+	data = event->data;
+	put_unaligned_le32(type, data);
+	put_unaligned_le32(EVENT_HEADER + len, data + 4);
+	put_unaligned_le64(id, data + 8);
+	put_unaligned_le64(pilot_revision(ctl->base), data + 16);
+	put_unaligned_le64(pilot_revision(ctl->once), data + 24);
+	data[32] = 1; /* READ */
+	put_unaligned_le32(len, data + 36);
+	memcpy(data + 40, path, len);
+	list_add_tail(&event->link, &ctl->events);
+	ctl->queued += size;
+	wake_up_all(&ctl->wait);
+	return;
+fail:
+	shutdown_locked(ctl);
+}
+
+/* Never hold the snapshot lock while asking userspace. Serialize only misses
+ * and recheck after waiting for a preceding approval. The reply alone cannot
+ * grant a read, it must be covered by the current snapshots too.
+ */
+int pilot_authorize(struct super_block *sb, const char *path)
+{
+	struct pilot_mount *mount = sb->s_fs_info;
+	struct pilot_control *ctl = mount->control;
+	bool serial = false;
+	int decision, result = -EACCES;
+
+retry:
+	mutex_lock(&ctl->lock);
+	if (ctl->closed || !ctl->base || !ctl->once)
+		goto out;
+	decision = pilot_read_decision(ctl->base, ctl->once, path);
+	if (decision == PILOT_ALLOW) {
+		result = 0;
+		goto out;
+	}
+	if (decision == PILOT_DENY) {
+		enqueue(ctl, path, DENIAL, 0);
+		goto out;
+	}
+	if (!serial) {
+		mutex_unlock(&ctl->lock);
+		if (mutex_lock_interruptible(&ctl->misses))
+			return -EINTR;
+		serial = true;
+		goto retry;
+	}
+	ctl->delivered = false;
+	ctl->approved = false;
+	ctl->pending = ++ctl->sequence;
+	enqueue(ctl, path, MISS, ctl->pending);
+	mutex_unlock(&ctl->lock);
+	decision = wait_event_interruptible(ctl->wait,
+			READ_ONCE(ctl->closed) || !READ_ONCE(ctl->pending));
+	mutex_lock(&ctl->lock);
+	if (decision)
+		shutdown_locked(ctl);
+	if (!ctl->closed && ctl->approved &&
+	    pilot_read_decision(ctl->base, ctl->once, path) == PILOT_ALLOW)
+		result = 0;
+out:
+	mutex_unlock(&ctl->lock);
+	if (serial)
+		mutex_unlock(&ctl->misses);
+	return result;
+}
+
+int pilot_control_start(void) { return misc_register(&device); }
+void pilot_control_stop(void) { misc_deregister(&device); }

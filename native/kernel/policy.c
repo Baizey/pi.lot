@@ -9,11 +9,7 @@
 #include "policy.h"
 
 #define HEADER_BYTES 20
-
-enum {
-	MMAP_ACCESS = 3,
-	PROTECTED_TREE = 0xff,
-};
+#define PROTECTED_TREE 0xff
 
 struct wire_rule {
 	__le32 layer;
@@ -32,6 +28,11 @@ struct pilot_policy {
 	u32 bytes;
 	u8 rules[];
 };
+
+static bool valid_access(enum pilot_access access)
+{
+	return access == PILOT_READ || access == PILOT_WRITE || access == PILOT_MMAP;
+}
 
 static bool validate(struct pilot_policy *policy, u32 count, bool base)
 {
@@ -58,8 +59,7 @@ static bool validate(struct pilot_policy *policy, u32 count, bool base)
 		if (base && i == 0) {
 			if (rule->access != PROTECTED_TREE || layer || rule->decision != PILOT_DENY)
 				return false;
-		} else if (rule->access != PILOT_READ && rule->access != PILOT_WRITE &&
-			   rule->access != MMAP_ACCESS) {
+		} else if (!valid_access(rule->access)) {
 			return false;
 		}
 		rule->reserved = 0;
@@ -162,8 +162,7 @@ int pilot_decide(const struct pilot_policy *base, const struct pilot_policy *onc
 	size_t len;
 	int decision;
 
-	if (!base || !once || !path || path[0] != '/' ||
-	    (access != PILOT_READ && access != PILOT_WRITE))
+	if (!base || !once || !path || path[0] != '/' || !valid_access(access))
 		return PILOT_DENY;
 	len = strnlen(path, PATH_MAX);
 	if (len == PATH_MAX)

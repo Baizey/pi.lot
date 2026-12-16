@@ -63,7 +63,7 @@ async function session(edit: boolean) {
         assert.ok(pid);
         if (edit) {
             const count = total();
-            await runWriteWorkloads(bash, ctx);
+            await runWriteWorkloads(raw, bash, ctx);
             assert.equal(total(), count + 2);
             assert.equal(broker.activeMountCount, 0);
             assert.equal(broker.mountedFilesystemCount, 0);

@@ -4,13 +4,15 @@ import {promisify} from "node:util";
 import {once} from "node:events";
 import {acquire, idle, live, peak, total, transport} from "./lease.js";
 import {constants} from "node:os";
-import {chmod, open, readFile, rename} from "node:fs/promises";
+import {chmod, open, readFile, rename, rmdir} from "node:fs/promises";
 import PolicyRuntime from "../../src/policy/PolicyRuntime.js";
 import {
     PolicyAccessType, PolicyArea, PolicyFallbackResponse, PolicyLifetime, PolicyResponse,
 } from "../../src/policy/types.js";
 import {scriptedPolicyApproval} from "../../test/fixtures/QueuedPolicyApproval.js";
 import {checkWritePolicy} from "./write-policy.js";
+import {checkRenamePolicy} from "./rename-policy.js";
+import {checkCowPolicy} from "./cow-policy.js";
 import {benchmark} from "./benchmark.js";
 import {withController} from "./controller.js";
 import {checkLateApproval, checkWire} from "./wire-checks.js";
@@ -230,6 +232,9 @@ console.log("PASS concurrent views, worker pool progress, capacity and reuse");
 await checkIO();
 idle();
 await checkWritePolicy();
+await checkRenamePolicy();
+await checkCowPolicy();
+idle();
 const writer = new PolicyRuntime(agent, db, scriptedPolicyApproval(() => assert.fail("Unexpected prompt")));
 writer.setDefaultResponse(PolicyArea.fs_read, PolicyFallbackResponse.allow);
 writer.setDefaultResponse(PolicyArea.fs_write, PolicyFallbackResponse.allow);
@@ -240,6 +245,12 @@ try {
         const result = await promisify(execFile)("/write-checks", [source], {timeout: 20_000});
         assert.equal(result.stdout, "PASS kernel write IO\n");
         console.log(result.stdout.trim());
+        const edges = await promisify(execFile)("/edit-edges", [source], {timeout: 20_000});
+        assert.equal(edges.stdout, "PASS kernel edit edges\n");
+        // The edit mount cannot remove directories. Require both to be empty.
+        await rmdir("/trees/edit/edge/dest");
+        await rmdir("/trees/edit/edge");
+        console.log(edges.stdout.trim());
     }, "edit");
 } finally {
     writeView.close();

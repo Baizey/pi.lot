@@ -17,6 +17,8 @@ compile guest pilot-guest
 compile io-checks io-checks
 compile mmap-checks mmap-checks
 compile write-checks write-checks
+compile edit-edges edit-edges
+compile cow-checks cow-checks
 compile transport pilot-transport.node -fPIC -shared -I"${NODE_INCLUDE:-/usr/include/node}" -I"${UV_INCLUDE:-/usr/include}"
 mkdir -p "$out/pilot-test/"{build,src/runtime}
 cp build/{pi-*-native,native-rust.json} "$out/pilot-test/build/"

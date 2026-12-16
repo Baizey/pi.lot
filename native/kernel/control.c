@@ -309,7 +309,7 @@ bool pilot_allowed(struct super_block *sb, const char *path, enum pilot_access a
 	struct pilot_control *ctl = mount->control;
 	bool allowed;
 
-	if (access == PILOT_WRITE && sb_rdonly(sb))
+	if (access == PILOT_MMAP || (access == PILOT_WRITE && sb_rdonly(sb)))
 		return false;
 	mutex_lock(&ctl->lock);
 	allowed = allowed_locked(ctl, path, access);
@@ -317,11 +317,10 @@ bool pilot_allowed(struct super_block *sb, const char *path, enum pilot_access a
 	return allowed;
 }
 
-/* A grant for create or rename may have changed during the other prompt.
- * Require both grants in a single pair of current snapshots.
+/* Private writable mappings require all three grants in the same snapshots.
+ * The caller holds the mmap lock, so never wait for a userspace decision.
  */
-bool pilot_both_allowed(struct super_block *sb, const char *path, const char *other,
-			enum pilot_access second)
+bool pilot_private_allowed(struct super_block *sb, const char *path)
 {
 	struct pilot_mount *mount = sb->s_fs_info;
 	struct pilot_control *ctl = mount->control;
@@ -330,8 +329,28 @@ bool pilot_both_allowed(struct super_block *sb, const char *path, const char *ot
 	if (sb_rdonly(sb))
 		return false;
 	mutex_lock(&ctl->lock);
-	allowed = allowed_locked(ctl, path, PILOT_WRITE) &&
-		  allowed_locked(ctl, other, second);
+	allowed = allowed_locked(ctl, path, PILOT_READ) &&
+		  allowed_locked(ctl, path, PILOT_WRITE) &&
+		  allowed_locked(ctl, path, PILOT_MMAP);
+	mutex_unlock(&ctl->lock);
+	return allowed;
+}
+
+/* A grant for create or rename may have changed during another prompt.
+ * Require all grants in a single pair of current snapshots.
+ */
+bool pilot_read_write_allowed(struct super_block *sb, const char *path, const char *rename_to)
+{
+	struct pilot_mount *mount = sb->s_fs_info;
+	struct pilot_control *ctl = mount->control;
+	bool allowed;
+
+	if (sb_rdonly(sb))
+		return false;
+	mutex_lock(&ctl->lock);
+	allowed = allowed_locked(ctl, path, PILOT_READ) &&
+		  allowed_locked(ctl, path, PILOT_WRITE) &&
+		  (!rename_to || allowed_locked(ctl, rename_to, PILOT_WRITE));
 	mutex_unlock(&ctl->lock);
 	return allowed;
 }

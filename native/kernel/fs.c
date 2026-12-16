@@ -340,10 +340,20 @@ loff_t pilot_seek(struct file *file, loff_t off, int whence)
 }
 
 /* Never ask userspace to resolve a miss while holding the mmap lock. */
-static int mapping_access(struct inode *inode)
+static int mapping_access(struct vm_area_struct *vma)
 {
+	struct inode *inode = file_inode(vma->vm_file);
 	struct pilot_node *node = inode->i_private;
 
+	/* MAYWRITE survives temporary mprotect downgrades. Require the
+	 * original grants even on a read fault in a private writable VMA.
+	 */
+	if (vma->vm_flags & VM_MAYWRITE) {
+		if (!pilot_private_allowed(inode->i_sb, node->name) ||
+		    pilot_recheck_write(inode))
+			return -EACCES;
+		return path_permission(&node->lower, MAY_READ);
+	}
 	if (!pilot_allowed(inode->i_sb, node->name, PILOT_READ))
 		return -EACCES;
 	return recheck_read(inode);
@@ -385,8 +395,9 @@ static vm_fault_t pilot_fault(struct vm_fault *vmf)
 		vma_end_read(vmf->vma);
 		return VM_FAULT_RETRY;
 	}
-	if ((vmf->flags & (FAULT_FLAG_WRITE | FAULT_FLAG_MKWRITE)) ||
-	    vmf->pgoff > (MAX_LFS_FILESIZE >> PAGE_SHIFT) || mapping_access(inode))
+	if ((vmf->flags & FAULT_FLAG_MKWRITE) ||
+	    ((vmf->flags & FAULT_FLAG_WRITE) && !(vmf->vma->vm_flags & VM_MAYWRITE)) ||
+	    vmf->pgoff > (MAX_LFS_FILESIZE >> PAGE_SHIFT) || mapping_access(vmf->vma))
 		return VM_FAULT_SIGBUS;
 
 	filemap_invalidate_lock(mapping);
@@ -416,7 +427,7 @@ static vm_fault_t pilot_fault(struct vm_fault *vmf)
 			goto drop;
 		memset(buf + bytes, 0, PAGE_SIZE - bytes);
 	}
-	if (!cache_current(inode, backing) || mapping_access(inode))
+	if (!cache_current(inode, backing) || mapping_access(vmf->vma))
 		goto drop;
 	if (!folio_test_uptodate(folio))
 		folio_mark_uptodate(folio);
@@ -438,16 +449,24 @@ static const struct vm_operations_struct pilot_vm_ops = {
 
 int pilot_mmap(struct file *file, struct vm_area_struct *vma)
 {
+	vm_flags_t access = vma->vm_flags & VM_ACCESS_FLAGS;
+	vm_flags_t clear = VM_MAYEXEC;
 	int err;
 
-	if ((vma->vm_flags & VM_ACCESS_FLAGS) != VM_READ)
+	/* Only core VM copy-on-write. No writable shared PTE or lower page
+	 * is ever installed. Read-only mappings cannot upgrade later.
+	 */
+	if (access == VM_READ)
+		clear |= VM_MAYWRITE;
+	else if (access != (VM_READ | VM_WRITE) ||
+		 !(vma->vm_flags & VM_MAYWRITE) ||
+		 (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) ||
+		 !(file->f_mode & FMODE_WRITE) || !(file->f_mode & FMODE_READ))
 		return -EACCES;
-	err = mapping_access(file_inode(file));
+	vm_flags_mod(vma, VM_DONTEXPAND | VM_DONTDUMP, clear);
+	err = mapping_access(vma);
 	if (err)
 		return err;
-	/* Prevent subsequent mprotect upgrades, including on private views. */
-	vm_flags_mod(vma, VM_DONTEXPAND | VM_DONTDUMP,
-		     VM_MAYWRITE | VM_MAYEXEC);
 	vma->vm_ops = &pilot_vm_ops;
 	return 0;
 }
@@ -476,6 +495,7 @@ static int list(struct file *file, struct dir_context *ctx)
 static const struct file_operations directory_ops = {
 	.owner = THIS_MODULE, .open = pilot_open, .release = pilot_release,
 	.read = generic_read_dir, .iterate_shared = list, .llseek = pilot_seek,
+	.fsync = pilot_sync_file,
 };
 
 static void evict(struct inode *inode)
@@ -520,6 +540,8 @@ static int fill(struct super_block *sb, void *data, int silent)
 	sb->s_op = &super_ops;
 	sb->s_d_op = &cache_ops;
 	sb->s_stack_depth = 1;
+	if (!sb_rdonly(sb))
+		sb->s_xattr = pilot_xattr_handlers;
 
 	get_fs_root(current->fs, &mount->root);
 	backing = mount->root.dentry->d_sb;
@@ -527,6 +549,10 @@ static int fill(struct super_block *sb, void *data, int silent)
 	    backing->s_stack_depth || sb_has_encoding(backing) ||
 	    mnt_idmap(mount->root.mnt) != &nop_mnt_idmap)
 		return -EXDEV;
+	/* The VFS rounds requested timestamps before calling our setattr. */
+	sb->s_time_gran = backing->s_time_gran;
+	sb->s_time_min = backing->s_time_min;
+	sb->s_time_max = backing->s_time_max;
 	err = lower_lookup(mount, source->name, &lower);
 	if (err)
 		return err;

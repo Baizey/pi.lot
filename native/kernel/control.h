@@ -12,7 +12,7 @@ int pilot_attach(struct super_block *sb, const char *data);
 void pilot_detach(struct super_block *sb);
 int pilot_authorize(struct super_block *sb, const char *path, enum pilot_access access);
 bool pilot_allowed(struct super_block *sb, const char *path, enum pilot_access access);
-bool pilot_both_allowed(struct super_block *sb, const char *path, const char *other,
-			enum pilot_access second);
+bool pilot_private_allowed(struct super_block *sb, const char *path);
+bool pilot_read_write_allowed(struct super_block *sb, const char *path, const char *rename_to);
 
 #endif

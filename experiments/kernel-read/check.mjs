@@ -6,12 +6,19 @@ const lines = log.split("\n");
 for (const marker of [
     "PILOT-DISCONNECT-DONE",
     "PASS 48 kernel reads compared with pi.lot policy decisions",
+    "PASS stale approval rejected and missing grant denied",
+    "PASS snapshot precedence, protected tree, isolation, conflicting and malformed updates",
+    "PASS live PolicyRuntime, ONCE, retained reads, permissions, replacement and links",
+    "PASS cancellation during approval",
     "PASS dropped descriptor, busy unmount and duplicate release",
     "PASS concurrent views, worker pool progress, capacity and reuse",
     "PASS kernel read IO",
     "PASS independent write policy, ONCE, revocation, protected paths and stale targets",
     "PASS kernel write IO",
-    "PASS stock and kernel Bash writes",
+    "PASS kernel edit edges",
+    "PASS private copy-on-write mappings and read, write and mmap revocation",
+    "PASS mkdir, directory sync, cross-directory rename policy and contention",
+    "PASS raw, stock and kernel Bash writes",
     "PASS interrupted edit preserves completed writes and releases inherited descriptors",
     "PASS read-only mmap and fault-time revocation",
     "PASS stock and hybrid Bash git",
@@ -24,6 +31,10 @@ for (const marker of [
     "PILOT-TEARDOWN-DONE",
 ]) assert.equal(lines.filter(line => line === marker).length, 1, marker);
 assert.doesNotMatch(log, /BUG:|WARNING: CPU:|Oops:|Kernel panic|general protection fault|hung_task:|blocked for more than|Out of memory:|KASAN:|UBSAN:/i);
+// The disconnect probe deliberately leaves exactly one child pinning slot zero.
+const recovery = lines.slice(0, lines.indexOf("PILOT-DISCONNECT-DONE"));
+assert.equal(recovery.filter(line => /^Stopping leftover guest child \d+$/.test(line)).length, 1);
+assert.equal(recovery.filter(line => line === "Cleaning up unreleased view /mnt/pilot-0").length, 1);
 assert.doesNotMatch(log.slice(log.indexOf("PILOT-DISCONNECT-DONE")), /Stopping leftover|Cleaning up unreleased|BENCHMARK-RC=[1-9]/);
 const results = lines.filter(line => line.startsWith("PILOT_BENCH ")).map(line => JSON.parse(line.slice(12)));
 assert.equal(results.length, 21);
@@ -34,8 +45,18 @@ const samples = Object.groupBy(measured, r => r.label);
 const median = xs => {
     const sorted = xs.slice().sort((a, b) => a - b);
     assert.ok(sorted.every(x => Number.isFinite(x) && x > 0));
-    return (sorted[2] + sorted[3]) / 2;
+    return (sorted[Math.floor((xs.length - 1) / 2)] + sorted[Math.floor(xs.length / 2)]) / 2;
 };
+const edits = lines.filter(line => line.startsWith("EDIT_BENCH "));
+assert.equal(edits.length, 3);
+for (const label of ["raw", "stock", "edit"]) {
+    const key = "EDIT_BENCH " + label + " ";
+    const line = edits.find(entry => entry.startsWith(key));
+    assert.ok(line, key);
+    const batches = JSON.parse(line.slice(key.length));
+    assert.ok(Array.isArray(batches) && batches.length === 5);
+    console.log(label, JSON.stringify({replace32Ms: median(batches), samples: batches}));
+}
 for (const label of labels) {
     const rows = samples[label];
     assert.deepEqual(rows.map(x => x.round), [1, 2, 3, 4, 5, 6]);

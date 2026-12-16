@@ -10,6 +10,7 @@
 enum pilot_access {
 	PILOT_READ = 1,
 	PILOT_WRITE = 2,
+	PILOT_MMAP = 3,
 };
 
 enum pilot_decision {

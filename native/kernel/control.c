@@ -75,8 +75,7 @@ static int open_controller(struct inode *inode, struct file *file)
 		return -ENOMEM;
 	kref_init(&ctl->refs);
 	mutex_init(&ctl->lock);
-	mutex_init(&ctl->misses);
-	mutex_init(&ctl->operations);
+	mutex_init(&ctl->roundtrip);
 	init_waitqueue_head(&ctl->wait);
 	INIT_LIST_HEAD(&ctl->events);
 	file->private_data = ctl;
@@ -397,9 +396,9 @@ bool pilot_tree_move_allowed(struct super_block *sb, const char *path, const cha
 	return allowed;
 }
 
-/* Never hold the snapshot lock while asking userspace. Serialize only misses
- * and recheck after waiting for a preceding approval. The reply alone cannot
- * grant access. The current snapshots must cover the exact operation too.
+/* Release the snapshot lock while asking userspace. Misses share a queue
+ * with broker tickets. Recheck after waiting for a preceding approval.
+ * The current snapshots must cover the exact operation too.
  */
 int pilot_authorize(struct super_block *sb, const char *path, enum pilot_access access)
 {
@@ -427,7 +426,7 @@ retry:
 	}
 	if (!serial) {
 		mutex_unlock(&ctl->lock);
-		if (mutex_lock_interruptible(&ctl->misses))
+		if (mutex_lock_interruptible(&ctl->roundtrip))
 			return -EINTR;
 		serial = true;
 		goto retry;
@@ -447,7 +446,7 @@ retry:
 out:
 	mutex_unlock(&ctl->lock);
 	if (serial)
-		mutex_unlock(&ctl->misses);
+		mutex_unlock(&ctl->roundtrip);
 	return result;
 }
 

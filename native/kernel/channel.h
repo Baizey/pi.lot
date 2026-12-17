@@ -21,8 +21,7 @@ struct pilot_operation {
 struct pilot_control {
 	struct kref refs;
 	struct mutex lock;
-	struct mutex misses;
-	struct mutex operations;
+	struct mutex roundtrip;
 	wait_queue_head_t wait;
 	bool attached, closed;
 	struct pilot_policy *base, *once;

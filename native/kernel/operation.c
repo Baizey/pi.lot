@@ -106,8 +106,10 @@ static bool permitted(struct pilot_control *ctl, struct pilot_node *node, u32 op
 
 /* The calling VFS operation pins the inode. The channel can borrow its node
  * only under ctl->lock, until the caller clears the slot under that same lock.
- * No lower VFS lock is held during the round trip. Dispatches serialize
- * only within a single controller, independently of policy misses.
+ * No lower VFS lock is held during the round trip. Serialize with misses
+ * on this controller so a concurrent approval cannot advance ONCE between
+ * ticket creation and claim. Independent policy updates still invalidate
+ * outstanding tickets. Recheck the path and grants after acquiring the lock.
  */
 int pilot_dispatch(struct inode *inode, u32 operation, u32 value)
 {
@@ -120,7 +122,7 @@ int pilot_dispatch(struct inode *inode, u32 operation, u32 value)
 
 	if (!guest_identity())
 		return -EACCES;
-	if (mutex_lock_interruptible(&ctl->operations))
+	if (mutex_lock_interruptible(&ctl->roundtrip))
 		return -EINTR;
 	if (pilot_current_path(inode))
 		goto unlock;
@@ -166,7 +168,7 @@ int pilot_dispatch(struct inode *inode, u32 operation, u32 value)
 out:
 	mutex_unlock(&ctl->lock);
 unlock:
-	mutex_unlock(&ctl->operations);
+	mutex_unlock(&ctl->roundtrip);
 	return err;
 }
 

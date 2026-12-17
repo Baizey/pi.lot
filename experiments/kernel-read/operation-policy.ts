@@ -47,16 +47,23 @@ async function checkUnsupported(source: string, tree: string) {
     await checkMode(tree, "/item", 0o644);
 }
 
-async function checkConcurrent(tree: string) {
+async function checkConcurrent(tree: string, prompts: string[]) {
     const change = async (name: string) => {
         for (const mode of [0o400, 0o600, 0o644]) {
             await chmod(tree + name, mode);
             await checkMode(tree, name, mode);
         }
     };
-    // Both operations use the same controller. Drain both workers even if one fails.
-    const results = await Promise.allSettled([change("/one"), change("/two")]);
-    for (const result of results) if (result.status === "rejected") throw result.reason;
+    // Each fresh pair needs two ONCE approvals on one controller. A second
+    // approval must not invalidate the first file's pending chmod ticket.
+    for (let i = 0; i < 8; ++i) {
+        const names = ["/one-" + i, "/two-" + i];
+        for (const name of names) await writeFile(root + name, "original", {mode: 0o600, flag: "wx"});
+        const start = prompts.length;
+        const results = await Promise.allSettled(names.map(change));
+        for (const result of results) if (result.status === "rejected") throw result.reason;
+        assert.deepEqual(prompts.slice(start).sort(), names.map(name => root + name));
+    }
 }
 
 export async function checkOperationPolicy() {
@@ -80,9 +87,7 @@ export async function checkOperationPolicy() {
         await mkdir(root + "/dir", {mode: 0o700});
         await writeFile(root + "/item", "unchanged", {mode: 0o400});
         await writeFile(root + "/replacement", "new", {mode: 0o400});
-        for (const name of ["/stale", "/one", "/two"]) {
-            await writeFile(root + name, "original", {mode: 0o600});
-        }
+        await writeFile(root + "/stale", "original", {mode: 0o600});
         const {uid, gid} = await stat(root + "/item");
         runtime.setDefaultResponse(PolicyArea.fs_read, allow);
         runtime.setDefaultResponse(PolicyArea.fs_write, deny);
@@ -121,8 +126,7 @@ export async function checkOperationPolicy() {
                 assert.deepEqual(prompts, [root + "/item", root + "/stale"]);
                 await checkMode(tree, "/retired", 0o600);
                 await checkMode(tree, "/stale", 0o400);
-                await checkConcurrent(tree);
-                assert.deepEqual(prompts.slice(2).sort(), [root + "/one", root + "/two"]);
+                await checkConcurrent(tree, prompts);
 
                 runtime.setDefaultResponse(PolicyArea.fs_write, allow);
                 await chmod(tree + "/dir", 0o755);

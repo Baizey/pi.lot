@@ -5,6 +5,7 @@ import {createHash} from "node:crypto";
 import {runWriteWorkloads} from "./write-workloads.js";
 import {runMetadataWorkload} from "./metadata-workload.js";
 import {runSharedWorkload} from "./shared-workload.js";
+import {runRevocationWorkload, runRestrictedEdits} from "./revocation-workload.js";
 import {checkRouting} from "./routing-workload.js";
 import {PolicyDao} from "../../src/storage/PolicyDao.js";
 import {runWorkloads} from "./workloads.js";
@@ -42,11 +43,12 @@ export async function benchmark() {
     }
     assert.equal(total(), count);
     console.log("PASS guest excludes uncoordinated writers before provisioning");
-    await session(true);
-    await session(false);
+    await session("revocation");
+    await session("edit");
+    await session("search");
 }
 
-async function session(edit: boolean) {
+async function session(kind: "revocation" | "edit" | "search") {
     assert.notEqual(process.getuid?.(), 0);
     idle();
     const clean = checkpoint();
@@ -57,15 +59,23 @@ async function session(edit: boolean) {
     for (const area of POLICY_AREAS) defaults[area] = PolicyFallbackResponse.deny;
     defaults.fs_read = PolicyFallbackResponse.allow;
     const database = SqliteDatabase.open(":memory:");
-    if (edit) {
-        const grant = (pattern: string, accessType: PolicyAccessType) => ({
+    if (kind !== "search") {
+        const rule = (pattern: string, accessType: PolicyAccessType, status = PolicyResponse.ALLOWED) => ({
             pattern, info: {[accessType]: {
-                accessType, status: PolicyResponse.ALLOWED, lifetime: PolicyLifetime.LOCAL, reason: "Guest edit fixture",
+                accessType, status, lifetime: PolicyLifetime.LOCAL, reason: "Guest fixture",
             }},
         });
-        new PolicyDao(database).upsertPolicies([
-            grant("/trees/edit", PolicyAccessType.FS_WRITE),
-            grant("/trees/edit/shared/allowed", PolicyAccessType.FS_MMAP),
+        // Keep probe and loader faults authorized when the read fallback changes.
+        // A descendant rule below /usr would disable the paired runtime.
+        new PolicyDao(database).upsertPolicies(kind === "revocation" ? [
+            rule("/usr", PolicyAccessType.FS_READ),
+            rule("/mmap-checks", PolicyAccessType.FS_READ),
+            rule("/trees/edit/restricted", PolicyAccessType.FS_WRITE),
+            rule("/trees/edit/restricted/locked", PolicyAccessType.FS_WRITE, PolicyResponse.DENIED),
+            rule("/trees/edit/restricted/locked", PolicyAccessType.FS_READ, PolicyResponse.DENIED),
+        ] : [
+            rule("/trees/edit", PolicyAccessType.FS_WRITE),
+            rule("/trees/edit/shared/allowed", PolicyAccessType.FS_MMAP),
         ]);
     }
     const runtime = new PilotSessionRuntime(ctx, {
@@ -83,7 +93,14 @@ async function session(edit: boolean) {
         const broker = runtime.nativeFuseSessionBroker;
         const pid = broker.pid;
         assert.ok(pid);
-        if (edit) {
+        if (kind === "revocation") {
+            await runRevocationWorkload(bash, ctx, runtime.policyRuntime);
+            await runRestrictedEdits(bash, ctx);
+            assert.equal(broker.activeMountCount, 0);
+            assert.equal(broker.mountedFilesystemCount, 0);
+            return;
+        }
+        if (kind === "edit") {
             const count = total();
             await runWriteWorkloads(raw, bash, ctx);
             assert.equal(total(), count + 2 * 2);

@@ -32,6 +32,8 @@ for (const marker of [
     "PASS raw, stock and kernel Git index, restore and clean",
     "PASS interrupted edit preserves completed writes and releases inherited descriptors",
     "PASS read-only mmap and fault-time revocation",
+    "PASS stock and hybrid Bash live read revocation, mapping faults and recovery",
+    "PASS stock and edit Bash nested denials and writable sibling",
     "PASS stock and hybrid Bash git",
     "PASS stock and hybrid Bash search",
     "PASS stock and hybrid Bash reads",

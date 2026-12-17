@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* The guest controller revokes read access between READY and the stdin byte. */
+/* Direct mount and registered Bash worker checks in the disposable guest. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -92,6 +94,54 @@ static void check_changes(void)
 	CHECK(unlink(path) == 0);
 }
 
+/* Only the runner writes the two markers, after publishing each policy.
+ * The worker uses existence checks so it needs no read grant on the markers.
+ */
+static void wait_for_marker(const char *event, const char *path)
+{
+	alarm(15);
+	CHECK(puts(event) >= 0 && fflush(stdout) == 0);
+	while (access(path, F_OK) < 0) {
+		CHECK(errno == ENOENT);
+		usleep(10000);
+	}
+	alarm(0);
+}
+
+static void worker_revocation(void)
+{
+	/* Keep the last page beyond readahead from the first. */
+	enum { LENGTH = 8 * 1024 * 1024 };
+	const char *file = "/trees/edit/revocation/data";
+	struct statfs fs;
+	struct stat st;
+	char byte;
+	int fd = open(file, O_RDONLY | O_NOFOLLOW);
+
+	CHECK(fd >= 0 && fstatfs(fd, &fs) == 0);
+	CHECK(fs.f_type == FUSE_SUPER_MAGIC || fs.f_type == 0x50494c54);
+	CHECK(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == LENGTH);
+	volatile char *p = mmap(NULL, LENGTH, PROT_READ, MAP_SHARED, fd, 0);
+	CHECK(p != MAP_FAILED && pread(fd, &byte, 1, 0) == 1 && byte == 'A' && p[0] == 'A');
+	wait_for_marker("READ_READY", "/trees/edit/revocation/revoked");
+
+	/* Installed PTEs survive on both. Only stock FUSE can serve a warm
+	 * pread without a fresh authorization. Check it before any reopen. */
+	CHECK(p[0] == 'A');
+	if (fs.f_type == FUSE_SUPER_MAGIC)
+		CHECK(pread(fd, &byte, 1, 0) == 1 && byte == 'A');
+	else
+		CHECK(pread(fd, &byte, 1, 0) < 0 && errno == EACCES);
+	CHECK(pread(fd, &byte, 1, LENGTH - 1) < 0 &&
+	      (errno == EACCES || (fs.f_type == FUSE_SUPER_MAGIC && errno == EIO)));
+	CHECK(open(file, O_RDONLY | O_NOFOLLOW) < 0 && errno == EACCES);
+	expect_bus(p + LENGTH - 1);
+	wait_for_marker("READ_DENIED", "/trees/edit/revocation/restored");
+	CHECK(pread(fd, &byte, 1, LENGTH - 1) == 1 && byte == 'Z' && p[LENGTH - 1] == 'Z');
+	CHECK(munmap((void *)p, LENGTH) == 0 && close(fd) == 0);
+	puts(fs.f_type == FUSE_SUPER_MAGIC ? "READ_RESTORED fuse" : "READ_RESTORED pilot");
+}
+
 int main(int argc, char **argv)
 {
 	struct statfs fs;
@@ -101,6 +151,10 @@ int main(int argc, char **argv)
 	CHECK(getuid() == 1000 && geteuid() == 1000);
 	CHECK(prctl(PR_SET_DUMPABLE, 0) == 0);
 	CHECK(sysconf(_SC_PAGESIZE) == PAGE);
+	if (argc == 2 && !strcmp(argv[1], "--worker")) {
+		worker_revocation();
+		return 0;
+	}
 	CHECK(argc == 2 && argv[1][0] == '/' && chdir(argv[1]) == 0);
 	int fd = open("io/pattern", O_RDONLY);
 	CHECK(fd >= 0 && fstatfs(fd, &fs) == 0 && fs.f_type == 0x50494c54);

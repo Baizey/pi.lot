@@ -44,6 +44,36 @@ static void regular_node(void)
 	CHECK(unlink("node") == 0);
 }
 
+static void readonly_create(void)
+{
+	struct stat st;
+	char data[4];
+	int fd = open("object", O_CREAT | O_EXCL | O_RDWR, 0444);
+
+	CHECK(fd >= 0);
+	CHECK(fstat(fd, &st) == 0 && (st.st_mode & 07777) == 0400);
+	CHECK(write(fd, "test", 4) == 4 && fsync(fd) == 0);
+	CHECK(lseek(fd, 0, SEEK_SET) == 0 && read(fd, data, 4) == 4 && !memcmp(data, "test", 4));
+	CHECK(ftruncate(fd, 0) < 0 && errno == EACCES);
+	CHECK(mmap(NULL, 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED);
+	CHECK(open("object", O_WRONLY | O_TRUNC) < 0 && errno == EACCES);
+	CHECK(open("object", O_RDWR | O_CREAT | O_EXCL, 0444) < 0 && errno == EEXIST);
+	CHECK(open("object", O_RDWR | O_CREAT, 0444) < 0 && errno == EACCES);
+	CHECK(close(fd) == 0);
+	CHECK(open("object", O_RDWR) < 0 && errno == EACCES);
+	fd = open("object", O_RDONLY);
+	CHECK(fd >= 0 && read(fd, data, 4) == 4 && !memcmp(data, "test", 4));
+	CHECK(close(fd) == 0 && unlink("object") == 0);
+
+	/* A non-exclusive creation cannot leave a file behind on rejection. */
+	CHECK(open("rejected", O_RDWR | O_CREAT, 0444) < 0 && errno == EACCES);
+	CHECK(lstat("rejected", &st) < 0 && errno == ENOENT);
+	rejected_create(O_RDWR | O_TRUNC, 0444);
+	rejected_create(O_RDWR | O_APPEND, 0444);
+	rejected_create(O_RDWR, 0500);
+	rejected_create(O_RDWR, 0000);
+}
+
 static void positions(int fd)
 {
 	struct iovec parts[] = { { "AB", 2 }, { "cd", 2 } };
@@ -138,6 +168,7 @@ int main(int argc, char **argv)
 	CHECK(statfs(".", &fs) == 0 && fs.f_type == 0x50494c54 && !(fs.f_flags & ST_RDONLY));
 	umask(0077);
 	regular_node();
+	readonly_create();
 	CHECK(mkfifo("node", 0600) < 0);
 	CHECK(mknod("node", S_IFREG | 0400, 0) < 0);
 	CHECK(lstat("node", &st) < 0 && errno == ENOENT);

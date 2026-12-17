@@ -39,12 +39,28 @@ int pilot_recheck_write(struct inode *inode)
 	return S_ISREG(inode->i_mode) ? pilot_recheck_metadata_write(inode) : -EACCES;
 }
 
-int pilot_permit_write(struct inode *inode)
+int pilot_permit_write(struct inode *inode, struct file *file)
 {
 	struct pilot_node *node = inode->i_private;
 	int err = pilot_authorize(inode->i_sb, node->name, PILOT_WRITE);
 
-	return err ? err : pilot_recheck_write(inode);
+	if (err)
+		return err;
+	if (file && pilot_initial_writer(file)) {
+		struct inode *backing = d_inode(node->lower.dentry);
+
+		/* Like an exclusive open on the lower fs, only the creating
+		 * handle can populate this read-only file. Recheck both grants,
+		 * the precise mode, ownership and the pinned single-link inode.
+		 */
+		if (pilot_current_path(inode) || !writable_metadata(backing) ||
+		    backing->i_mode != node->creator_mode ||
+		    !uid_eq(backing->i_uid, current_fsuid()) ||
+		    !pilot_read_write_allowed(inode->i_sb, node->name, NULL))
+			return -EACCES;
+		return path_permission(&node->lower, MAY_READ);
+	}
+	return pilot_recheck_write(inode);
 }
 
 /* Never propagate new timestamps into an existing upper mapping cache
@@ -77,7 +93,7 @@ static ssize_t write_iter(struct kiocb *io, struct iov_iter *src)
 
 	if (!is_sync_kiocb(io) || (io->ki_flags & (IOCB_NOWAIT | IOCB_DIRECT)))
 		return -EOPNOTSUPP;
-	ret = pilot_permit_write(inode);
+	ret = pilot_permit_write(inode, file);
 	if (ret)
 		return ret;
 	/* The lower filesystem owns EOF. In particular do not emulate append
@@ -211,7 +227,7 @@ static int edit_attrs(struct mnt_idmap *idmap, struct dentry *entry, struct iatt
 			       ATTR_CTIME | ATTR_KILL_SUID | ATTR_KILL_SGID |
 			       ATTR_KILL_PRIV | ATTR_FORCE))
 		return -EOPNOTSUPP;
-	err = pilot_permit_write(inode);
+	err = pilot_permit_write(inode, NULL);
 	if (!err)
 		err = vfs_truncate(&node->lower, attr->ia_size);
 	if (!err)
@@ -279,16 +295,20 @@ static void unlock_parent(struct pilot_node *parent)
 	mnt_drop_write(parent->lower.mnt);
 }
 
+enum create_access { CREATE_WRITE, CREATE_BOTH, CREATE_READONLY_OBJECT };
+
 /* Preallocate both pieces of the upper inode before changing the lower
  * directory. After creation attach that precise lower dentry.
  */
-static int create_node(struct inode *dir, struct dentry *entry, umode_t mode, bool need_read)
+static int create_node(struct inode *dir, struct dentry *entry, umode_t mode,
+		       enum create_access access)
 {
 	struct pilot_node *parent = dir->i_private;
 	struct pilot_node *node = pilot_alloc_node(parent, entry->d_name.name);
 	struct dentry *lower;
 	struct inode *inode;
 	bool directory = S_ISDIR(mode);
+	bool need_read = access != CREATE_WRITE;
 	int err;
 
 	if (IS_ERR(node))
@@ -334,6 +354,8 @@ static int create_node(struct inode *dir, struct dentry *entry, umode_t mode, bo
 		node->lower = (struct path){ .mnt = parent->lower.mnt, .dentry = lower };
 		path_get(&node->lower);
 		pilot_init_inode(inode, node);
+		if (access == CREATE_READONLY_OBJECT)
+			node->creator_mode = mode;
 		d_instantiate(entry, inode);
 	}
 release:
@@ -366,16 +388,23 @@ static int edit_open(struct inode *dir, struct dentry *entry, struct file *file,
 	if (d_is_negative(entry) && (flags & O_CREAT)) {
 		unsigned int original = file->f_flags;
 		unsigned int access = original & O_ACCMODE;
+		enum create_access create = access == O_RDONLY ? CREATE_BOTH : CREATE_WRITE;
 
-		/* The VFS can normalize flags for atomic_open. Reject modes that
-		 * would fail our subsequent backing open before creating anything.
+		/* Git creates loose objects exclusively with O_RDWR and 0444.
+		 * Never temporarily make the backing file writable. Reject other
+		 * incompatible opens before changing the lower directory.
 		 */
 		if (original & O_DIRECT || access == O_ACCMODE ||
 		    (access == O_RDONLY && (original & O_TRUNC)) ||
-		    (access != O_WRONLY && !(mode & S_IRUSR)) ||
-		    (access != O_RDONLY && !(mode & S_IWUSR)))
+		    (access != O_WRONLY && !(mode & S_IRUSR)))
 			return -EACCES;
-		err = create_node(dir, entry, S_IFREG | (mode & 0777), access == O_RDONLY);
+		if (access != O_RDONLY && !(mode & S_IWUSR)) {
+			if (access != O_RDWR || !(original & O_EXCL) ||
+			    (original & (O_TRUNC | O_APPEND)) || (mode & 07333))
+				return -EACCES;
+			create = CREATE_READONLY_OBJECT;
+		}
+		err = create_node(dir, entry, S_IFREG | (mode & 0777), create);
 		if (err)
 			return err;
 		file->f_mode |= FMODE_CREATED;
@@ -385,7 +414,7 @@ static int edit_open(struct inode *dir, struct dentry *entry, struct file *file,
 
 static int make_dir(struct mnt_idmap *map, struct inode *dir, struct dentry *entry, umode_t mode)
 {
-	return create_node(dir, entry, S_IFDIR | (mode & 01777), false);
+	return create_node(dir, entry, S_IFDIR | (mode & 01777), CREATE_WRITE);
 }
 
 /* Linux dispatches mknod(S_IFREG) through .create. Unlike atomic_open this
@@ -397,7 +426,7 @@ static int make_regular(struct mnt_idmap *map, struct inode *dir, struct dentry 
 {
 	if (!S_ISREG(mode) || (mode & 07000) || (mode & 0600) != 0600)
 		return -EACCES;
-	return create_node(dir, entry, mode, true);
+	return create_node(dir, entry, mode, CREATE_BOTH);
 }
 
 static int remove_dir(struct inode *dir, struct dentry *entry)

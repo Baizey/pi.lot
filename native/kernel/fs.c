@@ -158,6 +158,7 @@ void pilot_init_inode(struct inode *inode, struct pilot_node *node)
 		inode->i_fop = &directory_ops;
 	} else {
 		/* Faults fill order-zero file-cache pages with kernel_read(). */
+		node->creator_mode = 0;
 		mapping_set_gfp_mask(inode->i_mapping, GFP_USER);
 		inode->i_op = ro ? &regular_inode_ops : &pilot_edit_files;
 		inode->i_fop = ro ? &regular_ops : &pilot_edit_ops;
@@ -256,6 +257,7 @@ int pilot_permission(struct mnt_idmap *idmap, struct inode *inode, int mask)
 {
 	struct pilot_mount *mount = inode->i_sb->s_fs_info;
 	struct pilot_node *node;
+	int requested = mask & (MAY_READ | MAY_WRITE);
 
 	if (mask & MAY_NOT_BLOCK)
 		return -ECHILD;
@@ -270,9 +272,21 @@ int pilot_permission(struct mnt_idmap *idmap, struct inode *inode, int mask)
 	}
 	if (pilot_retired(node) || ((mask & MAY_CHDIR) && pilot_current_path(inode)))
 		return -EACCES;
-	if ((mask & MAY_ACCESS) && (mask & MAY_WRITE) &&
-	    !pilot_allowed(inode->i_sb, node->name, PILOT_WRITE))
-		return -EACCES;
+	/* access(2) probes must not prompt or combine grants from different
+	 * snapshots. Leave existence and directory search to the lower VFS.
+	 * AT_EMPTY_PATH may refer to a retained descriptor after replacement.
+	 */
+	if ((mask & MAY_ACCESS) && requested) {
+		if (pilot_current_path(inode))
+			return -EACCES;
+		if (requested == (MAY_READ | MAY_WRITE)) {
+			if (!pilot_read_write_allowed(inode->i_sb, node->name, NULL))
+				return -EACCES;
+		} else if (!pilot_allowed(inode->i_sb, node->name,
+					  requested == MAY_READ ? PILOT_READ : PILOT_WRITE)) {
+			return -EACCES;
+		}
+	}
 	return path_permission(&node->lower, mask);
 }
 
@@ -374,7 +388,7 @@ int pilot_permit_file(struct file *file)
 {
 	struct inode *inode = file_inode(file);
 
-	return file->f_mode & FMODE_WRITE ? pilot_permit_write(inode) : permit(inode);
+	return file->f_mode & FMODE_WRITE ? pilot_permit_write(inode, file) : permit(inode);
 }
 
 int pilot_open(struct inode *inode, struct file *file)
@@ -404,7 +418,7 @@ int pilot_open(struct inode *inode, struct file *file)
 	 * Do not pass O_TRUNC or O_CREAT through to the backing open.
 	 */
 	err = pilot_permit_file(file);
-	if (!err && (writing || (mask & MAY_EXEC)))
+	if (!err && ((writing && !pilot_initial_writer(file)) || (mask & MAY_EXEC)))
 		err = path_permission(&node->lower, mask);
 	if (err)
 		return err;

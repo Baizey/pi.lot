@@ -109,7 +109,7 @@ async function session(kind: "revocation" | "edit" | "search") {
             await runSharedWorkload(bash, ctx);
             assert.equal(total(), count + 2 * 5);
             await checkRouting(bash, ctx, runtime.policyRuntime);
-            assert.equal(total(), count + 2 * 8 + 1); // One workspace-only fallback.
+            assert.equal(total(), count + 2 * 9 + 1); // One workspace-only fallback.
             assert.equal(broker.activeMountCount, 0);
             assert.equal(broker.mountedFilesystemCount, 0);
             return;

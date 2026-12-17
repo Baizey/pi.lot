@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {execFile} from "node:child_process";
 import {constants, writeSync} from "node:fs";
-import {chmod, link, mkdir, open, readFile, rename, rm, symlink, unlink, writeFile} from "node:fs/promises";
+import {access, chmod, link, mkdir, open, readFile, rename, rm, stat, symlink, unlink, writeFile} from "node:fs/promises";
 import {constants as os} from "node:os";
 import {promisify} from "node:util";
 import PolicyRuntime from "../../src/policy/PolicyRuntime.js";
@@ -24,8 +24,62 @@ const stale = (error: unknown) => error instanceof Error && "errno" in error &&
 const truncating = constants.O_WRONLY | constants.O_TRUNC;
 
 // Close even an unexpectedly successful open before failing the assertion.
-async function probe(path: string, flags: number) {
-    await (await open(path, flags)).close();
+async function probe(path: string, flags: number, mode?: number) {
+    await (await open(path, flags, mode)).close();
+}
+
+async function checkCreator(runtime: PolicyRuntime, path: string) {
+    const {allow, deny} = PolicyFallbackResponse;
+    const {R_OK, W_OK, O_CREAT, O_EXCL, O_RDWR} = constants;
+    const flags = O_CREAT | O_EXCL | O_RDWR;
+    const name = path + "-object";
+    const backing = target + "-object";
+    await access(path, R_OK | W_OK);
+    for (const area of [PolicyArea.fs_read, PolicyArea.fs_write]) {
+        runtime.setDefaultResponse(area, deny);
+        await access(path, area === PolicyArea.fs_read ? W_OK : R_OK);
+        await assert.rejects(access(path, R_OK | W_OK), denied);
+        await assert.rejects(probe(name, flags, 0o444), denied);
+        await assert.rejects(stat(backing), {code: "ENOENT"});
+        runtime.setDefaultResponse(area, allow);
+    }
+    const file = await open(name, flags, 0o444);
+    try {
+        assert.equal((await stat(backing)).mode & 0o777, 0o444);
+        await access(name, R_OK);
+        await assert.rejects(access(name, W_OK), denied);
+        assert.equal((await file.write("ok", 0)).bytesWritten, 2);
+        for (const area of [PolicyArea.fs_read, PolicyArea.fs_write]) {
+            runtime.setDefaultResponse(area, deny);
+            await assert.rejects(file.write("bad", 0), denied);
+            await assert.rejects(file.sync(), denied);
+            runtime.setDefaultResponse(area, allow);
+        }
+        assert.equal((await file.write("!", 2)).bytesWritten, 1);
+        await link(backing, backing + "-alias");
+        await assert.rejects(file.write("bad", 0), stale);
+        await unlink(backing + "-alias");
+        await chmod(backing, 0o400);
+        await assert.rejects(file.write("bad", 0), denied);
+        await chmod(backing, 0o444);
+        await rename(backing, backing + "-moved");
+        await writeFile(backing, "other", {mode: 0o444});
+        await assert.rejects(file.write("bad", 0), stale);
+        assert.equal(await readFile(backing + "-moved", "utf8"), "ok!");
+        assert.equal(await readFile(backing, "utf8"), "other");
+    } finally {
+        await file.close();
+    }
+    // FMODE_CREATED on a normally writable file conveys no special rights.
+    const ordinary = await open(name + "-normal", flags, 0o600);
+    try {
+        await chmod(backing + "-normal", 0o444);
+        await assert.rejects(ordinary.write("bad", 0), denied);
+        assert.equal((await stat(backing + "-normal")).size, 0);
+    } finally {
+        await ordinary.close();
+    }
+    console.log("PASS exclusive read-only creation, revocation and handle isolation");
 }
 
 async function checkProtection(runtime: PolicyRuntime) {
@@ -42,6 +96,7 @@ async function checkProtection(runtime: PolicyRuntime) {
             protect(target, 1);
             const once = encodeNativeFilesystemOnceSnapshotMessage(view.onceSnapshot());
             assert.equal(writeSync(lease.fd, once), once.length);
+            await assert.rejects(access(path, constants.R_OK | constants.W_OK), denied);
             await assert.rejects(probe(path, truncating), denied);
             await probe(path + "-other", constants.O_WRONLY);
             await assert.rejects(unlink(path), denied);
@@ -156,6 +211,7 @@ export async function checkWritePolicy() {
 
         runtime.setDefaultResponse(PolicyArea.fs_read, allow);
         runtime.setDefaultResponse(PolicyArea.fs_write, allow);
+        await mounted(69, path => checkCreator(runtime, path));
         await checkProtection(runtime);
         runtime.setDefaultResponse(PolicyArea.fs_read, deny);
         await mounted(66, async path => {

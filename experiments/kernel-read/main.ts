@@ -4,7 +4,7 @@ import {promisify} from "node:util";
 import {once} from "node:events";
 import {acquire, idle, live, peak, total, transport} from "./lease.js";
 import {constants} from "node:os";
-import {chmod, open, readFile, rename} from "node:fs/promises";
+import {access, chmod, constants as fs, open, readFile, rename} from "node:fs/promises";
 import PolicyRuntime from "../../src/policy/PolicyRuntime.js";
 import {
     PolicyAccessType, PolicyArea, PolicyFallbackResponse, PolicyLifetime, PolicyResponse,
@@ -55,16 +55,26 @@ async function checkRuntime() {
     try {
         set(PolicyFallbackResponse.ask_user);
         await mounted(5, async path => {
+            // Probes cannot ask for access or install a call-local decision.
+            await access(path, fs.F_OK);
+            await assert.rejects(access(path, fs.R_OK), denied);
+            assert.deepEqual(prompts, []);
             assert.equal(await readFile(path, "utf8"), "ok");
+            await access(path, fs.R_OK);
             assert.equal(await readFile(path, "utf8"), "ok");
             assert.equal(prompts.length, 1);
             // A new base decision outranks the existing call-local grant.
             set(PolicyFallbackResponse.deny);
+            await access(path, fs.F_OK);
+            await assert.rejects(access(path, fs.R_OK), denied);
             await assert.rejects(readFile(path), denied);
         });
         set(PolicyFallbackResponse.ask_user);
         await mounted(6, async path => {
+            await assert.rejects(access(path, fs.R_OK), denied);
+            assert.equal(prompts.length, 1);
             await assert.rejects(readFile(path), denied);
+            await assert.rejects(access(path, fs.R_OK), denied);
             assert.equal(prompts.length, 2);
         });
         set(PolicyFallbackResponse.allow);
@@ -79,12 +89,15 @@ async function checkRuntime() {
                 await assert.rejects(file.sync(), denied);
                 await assert.rejects(file.datasync(), denied);
                 set(PolicyFallbackResponse.allow);
+                await access(path, fs.R_OK);
                 assert.equal(await readFile(path, "utf8"), "ok");
                 await chmod(target, 0);
+                await assert.rejects(access(path, fs.R_OK), denied);
                 await assert.rejects(file.read(Buffer.alloc(2), 0, 2, 0), denied);
                 await assert.rejects(file.sync(), denied);
                 await assert.rejects(readFile(path), denied);
                 await chmod(target, 0o644);
+                await access(path, fs.R_OK);
                 assert.equal((await file.read(Buffer.alloc(2), 0, 2, 0)).bytesRead, 2);
                 await rename("/trees/policy/replacement", target);
                 await assert.rejects(file.read(Buffer.alloc(2), 0, 2, 0), {errno: -constants.errno.ESTALE});

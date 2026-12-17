@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {mkdirSync, readdirSync, readFileSync, rmSync} from "node:fs";
+import {lstatSync, mkdirSync, readdirSync, readFileSync, rmSync} from "node:fs";
 import type {ExtensionToolContext, ToolDefinition} from "@earendil-works/pi-coding-agent";
 import type PolicyRuntime from "../../src/policy/PolicyRuntime.js";
 import {PolicyArea, PolicyFallbackResponse} from "../../src/policy/types.js";
@@ -11,11 +11,17 @@ import {checkpoint} from "./resources.js";
 const script = String.raw`
     set -euo pipefail
     export LC_ALL=C GIT_CONFIG_NOSYSTEM=1
+    # Keep both commit IDs reproducible across worker launches.
+    export GIT_AUTHOR_DATE=2024-01-01T00:00:00Z GIT_COMMITTER_DATE=2024-01-01T00:00:00Z
     git init --quiet --template= .
     grep -rhF --include='*.ts' -- NetworkDecision /trees/large/p1 | wc -l >> count
     git add -- count
     git -c user.email=guest@example.invalid -c user.name=Guest commit --quiet -m initial
-    git rev-parse HEAD^{tree}
+    printf 'verified\n' >> count
+    git -c user.email=guest@example.invalid -c user.name=Guest commit --quiet -am update
+    git fsck --strict --full --no-progress
+    git rev-parse HEAD~1 HEAD~1^{tree} HEAD~1:count HEAD HEAD^{tree} HEAD:count
+    git show HEAD~1:count
     git show HEAD:count
     git status --porcelain
     printf 'changed\n' > count
@@ -23,31 +29,50 @@ const script = String.raw`
     cat count
 `;
 
+// Inspect the backing tree after teardown, independently of the worker's view.
+function checkRepository(path: string, ids: string[]) {
+    assert.equal(new Set(ids).size, 6);
+    for (const id of ids) assert.match(id, /^[0-9a-f]{40}$/);
+    const objects = new Set(ids.map(id => ".git/objects/" + id.slice(0, 2) + "/" + id.slice(2)));
+    assert.deepEqual(readdirSync(path).sort(), [".git", "count"]);
+    for (const name of readdirSync(path, {recursive: true, encoding: "utf8"})) {
+        assert.doesNotMatch(name, /\.lock$|(^|\/)\.?tmp/);
+        const stat = lstatSync(path + "/" + name);
+        if (stat.isDirectory()) continue;
+        assert.ok(stat.isFile() && stat.nlink === 1, name);
+        if (name.startsWith(".git/objects/")) {
+            assert.ok(objects.delete(name), name);
+            assert.equal(stat.mode & 0o222, 0, name);
+        }
+    }
+    assert.equal(objects.size, 0);
+    assert.equal(readFileSync(path + "/count", "utf8"), "109\nverified\n");
+}
+
 export async function checkRouting(bash: ToolDefinition, ctx: ExtensionToolContext, policy: PolicyRuntime) {
     const root = "/trees/edit/git-";
     const before = total();
     const clean = checkpoint();
-    async function run(id: "stock" | "fallback" | "a" | "b" | "c") {
+    async function run(id: "stock" | "fallback" | "a" | "b" | "c" | "edit") {
         const path = root + id;
-        const mixed = id !== "stock" && id !== "fallback";
-        const command = workerCheck(mixed ? "mixed" : "none") + "\ncd " + path + " || exit 96\n" + script;
+        const mount = id === "stock" ? undefined : id === "edit" ? "edit" : "mixed";
+        const expected = id === "fallback" ? "none" : mount ?? "none";
+        const command = workerCheck(expected) + "\ncd " + path + " || exit 96\n" + script;
         mkdirSync(path, {mode: 0o700});
         try {
-            const result = await testMount(id === "stock" ? undefined : "mixed", () => bash.execute(
+            const result = await testMount(mount, () => bash.execute(
                 "git-" + id, {command, purpose: "Index, commit and restore a repository search result"},
                 AbortSignal.timeout(90_000), undefined, ctx,
             ));
             const data = result.structuredContent;
             assert.ok(data && typeof data === "object" && "output" in data && typeof data.output === "string");
             assert.ok(data.exit_code === 0 && !data.truncated, JSON.stringify(result.content).slice(0, 1000));
-            const [view, tree, ...contents] = data.output.trimEnd().split("\n");
-            assert.match(view, mixed ? /^VIEW_CHECK \d+:\d+$/ : /^VIEW_CHECK none$/);
-            assert.match(tree, /^[0-9a-f]{40}$/);
-            assert.deepEqual(contents, ["109", "109"]);
-            assert.deepEqual(readdirSync(path).sort(), [".git", "count"]);
-            assert.equal(readFileSync(path + "/count", "utf8"), "109\n");
-            assert.deepEqual(readdirSync(path + "/.git", {recursive: true, encoding: "utf8"}).filter(p => p.endsWith(".lock")), []);
-            return tree;
+            const [view, ...lines] = data.output.trimEnd().split("\n");
+            assert.match(view, expected === "none" ? /^VIEW_CHECK none$/ : /^VIEW_CHECK \d+:\d+$/);
+            const ids = lines.slice(0, 6);
+            assert.deepEqual(lines.slice(6), ["109", "109", "verified", "109", "verified"]);
+            checkRepository(path, ids);
+            return ids;
         } finally {
             rmSync(path, {recursive: true, force: true});
         }
@@ -59,7 +84,7 @@ export async function checkRouting(bash: ToolDefinition, ctx: ExtensionToolConte
             if (result.status === "rejected") throw result.reason;
             return result.value;
         });
-        assert.equal(left, right);
+        assert.deepEqual(left, right);
         return left;
     }
     const baseline = await pair("stock", "a");
@@ -68,7 +93,7 @@ export async function checkRouting(bash: ToolDefinition, ctx: ExtensionToolConte
     // Unknown authority must select FUSE before a kernel lease is acquired.
     policy.setDefaultResponse(PolicyArea.fs_mmap_paths, PolicyFallbackResponse.ask_user);
     try {
-        assert.equal(await run("fallback"), baseline);
+        assert.deepEqual(await run("fallback"), baseline);
         assert.equal(total(), before + 2);
         // The workspace can still be selected independently. Unresolved
         // runtime authority must keep all system files on the FUSE root.
@@ -84,8 +109,13 @@ export async function checkRouting(bash: ToolDefinition, ctx: ExtensionToolConte
     }
     assert.equal(total(), before + 3);
     await clean();
-    assert.equal(await pair("b", "c"), baseline);
+    assert.deepEqual(await pair("b", "c"), baseline);
     assert.equal(total(), before + 7);
     await clean();
     console.log("PASS stock Git writes, pre-launch FUSE fallback and concurrent mixed workers");
+    // Both mixed workers must release their views before the edit mount starts.
+    assert.deepEqual(await run("edit"), baseline);
+    assert.equal(total(), before + 9);
+    await clean();
+    console.log("PASS stock and kernel edit Git commits, object integrity and restore");
 }

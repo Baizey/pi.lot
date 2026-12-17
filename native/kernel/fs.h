@@ -17,11 +17,26 @@ struct pilot_node {
 	struct pilot_node *parent;
 	refcount_t refs;
 	bool retired;
-	u16 name_len;
+	/* Only directories supply a prefix for child policy keys. */
+	union {
+		u16 name_len;
+		umode_t creator_mode;
+	};
 	struct path lower;
 	u64 version;
 	char name[];
 };
+
+/* FMODE_CREATED belongs to the original open description. A chmod on a
+ * normally writable create must never turn it into a read-only create.
+ */
+static inline bool pilot_initial_writer(struct file *file)
+{
+	struct pilot_node *node = file_inode(file)->i_private;
+
+	return (file->f_mode & FMODE_CREATED) && (file->f_mode & FMODE_WRITE) &&
+		S_ISREG(file_inode(file)->i_mode) && node->creator_mode;
+}
 
 int pilot_statfs(struct dentry *entry, struct kstatfs *st);
 bool pilot_retired(const struct pilot_node *node);
@@ -48,5 +63,5 @@ int pilot_attributes(struct mnt_idmap *idmap, const struct path *path, struct ks
 struct dentry *pilot_lookup(struct inode *parent, struct dentry *entry, unsigned int flags);
 int pilot_no_change(struct mnt_idmap *idmap, struct dentry *entry, struct iattr *attrs);
 int pilot_permit_file(struct file *file);
-int pilot_permit_write(struct inode *inode);
+int pilot_permit_write(struct inode *inode, struct file *file);
 #endif

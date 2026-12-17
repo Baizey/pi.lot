@@ -83,9 +83,13 @@ static void check_changes(void)
 	CHECK(p[PAGE] == 'D' && p[PAGE + 1] == 0);
 	expect_bus(p + 2 * PAGE);
 
+	int pin = open("io/change", O_PATH | O_NOFOLLOW);
+	CHECK(pin >= 0 && faccessat(pin, "", R_OK, AT_EMPTY_PATH) == 0);
 	lower = open(next, O_CREAT | O_EXCL | O_WRONLY, 0600);
 	CHECK(lower >= 0 && pwrite(lower, "E", 1, PAGE) == 1);
 	CHECK(close(lower) == 0 && rename(next, path) == 0);
+	CHECK(faccessat(pin, "", R_OK, AT_EMPTY_PATH) < 0 && errno == EACCES);
+	CHECK(close(pin) == 0 && access("io/change", R_OK) == 0);
 	CHECK(madvise(p, 3 * PAGE, MADV_DONTNEED) == 0);
 	expect_bus(p + PAGE);
 	char *fresh = map_change();
@@ -121,6 +125,7 @@ static void worker_revocation(void)
 	CHECK(fd >= 0 && fstatfs(fd, &fs) == 0);
 	CHECK(fs.f_type == FUSE_SUPER_MAGIC || fs.f_type == 0x50494c54);
 	CHECK(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == LENGTH);
+	CHECK(access(file, R_OK) == 0);
 	volatile char *p = mmap(NULL, LENGTH, PROT_READ, MAP_SHARED, fd, 0);
 	CHECK(p != MAP_FAILED && pread(fd, &byte, 1, 0) == 1 && byte == 'A' && p[0] == 'A');
 	wait_for_marker("READ_READY", "/trees/edit/revocation/revoked");
@@ -134,9 +139,13 @@ static void worker_revocation(void)
 		CHECK(pread(fd, &byte, 1, 0) < 0 && errno == EACCES);
 	CHECK(pread(fd, &byte, 1, LENGTH - 1) < 0 &&
 	      (errno == EACCES || (fs.f_type == FUSE_SUPER_MAGIC && errno == EIO)));
+	CHECK(access(file, F_OK) == 0);
+	if (fs.f_type != FUSE_SUPER_MAGIC)
+		CHECK(access(file, R_OK) < 0 && errno == EACCES);
 	CHECK(open(file, O_RDONLY | O_NOFOLLOW) < 0 && errno == EACCES);
 	expect_bus(p + LENGTH - 1);
 	wait_for_marker("READ_DENIED", "/trees/edit/revocation/restored");
+	CHECK(access(file, R_OK) == 0);
 	CHECK(pread(fd, &byte, 1, LENGTH - 1) == 1 && byte == 'Z' && p[LENGTH - 1] == 'Z');
 	CHECK(munmap((void *)p, LENGTH) == 0 && close(fd) == 0);
 	puts(fs.f_type == FUSE_SUPER_MAGIC ? "READ_RESTORED fuse" : "READ_RESTORED pilot");

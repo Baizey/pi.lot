@@ -15,6 +15,14 @@ export const live = () => transport.request(3, 0);
 export const peak = () => transport.request(4, 0);
 export const total = () => transport.request(5, 0);
 
+// Only an explicit capacity answer may select a fallback. A failed mount
+// or a lost response could already have created state in the broker.
+export function hasCapacity() {
+    const remaining = transport.request(8, 0);
+    assert.ok(remaining >= 0, "Failed to query guest capacity: " + remaining);
+    return remaining > 0;
+}
+
 export function descriptors() {
     const descriptors = [];
     for (const fd of readdirSync("/proc/self/fd")) {

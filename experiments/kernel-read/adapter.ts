@@ -7,6 +7,7 @@ import {
     type WorkerBindMount, workerBindMountArguments as bind,
 } from "../../src/policy/network/worker/WorkerRuntimeResource.js";
 import {withController} from "./controller.js";
+import {hasCapacity} from "./lease.js";
 import {protectedMemoryDirectory} from "../../src/policy/path/MemoryAccess.js";
 import {PolicyAccessType, PolicyResponse} from "../../src/policy/types.js";
 import type {NativeFilesystemPolicyView} from "../../src/policy/path/native/NativeFilesystemPolicyView.js";
@@ -17,7 +18,7 @@ export {applyWorkerResourceEnvironment} from "../../src/policy/network/worker/Wo
 // No command argument, environment variable or workspace file supplies a path.
 type Selection = number | "edit" | "mixed" | undefined;
 const selected = new AsyncLocalStorage<{index: Selection}>();
-const active = new AsyncLocalStorage<readonly WorkerBindMount[]>();
+const active = new AsyncLocalStorage<() => readonly WorkerBindMount[]>();
 const workers = new Set<number>();
 const corpus = "/trees/large";
 const runtimeDirs = ["/bin", "/lib64", "/lib/x86_64-linux-gnu"];
@@ -60,14 +61,28 @@ export async function withNativeFuseFilesystem<T>(
     options: NativeFuseMountOptions, run: (context: NativeFuseMountContext) => Promise<T>,
 ): Promise<T> {
     const selection = selected.getStore();
-    assert.ok(selection && calls && editing === (selection.index === "edit"), "Untracked guest worker");
-    const {index} = selection;
+    // A nested tool call must never inherit the parent's selection, mount
+    // sources or policy. Restore the parent scope when the nested call ends.
+    const invoke = () => selected.exit(() => active.exit(() => runSelected(selection?.index, options, run)));
+    // A separate mount changes find -xdev and cross-directory operations
+    // even on immutable inputs. Ordinary Bash has no such workload contract.
+    // Include it in the same writer exclusion through FUSE teardown.
+    if (!selection) return testMount(undefined, invoke);
+    assert.ok(calls && editing === (selection.index === "edit"), "Untracked guest worker");
+    return invoke();
+}
+
+async function runSelected<T>(index: Selection, options: NativeFuseMountOptions,
+    run: (context: NativeFuseMountContext) => Promise<T>): Promise<T> {
     if (index === undefined) return withFuse(options, run);
-    assert.equal(options.cwd, "/trees");
     const edit = index === "edit";
     const mixed = index === "mixed";
     assert.ok(edit || mixed || (Number.isInteger(index) && index >= 10 && index <= 23));
-    if (mixed && !readOnlyInput(options.policyView, corpus)) return withFuse(options, run);
+    const eligible = () => options.cwd === "/trees" && readOnlyInput(options.policyView, corpus);
+    // The guest has one requesting event loop. There is no await between
+    // each capacity check and its synchronous acquisition.
+    if (mixed && (!eligible() || !hasCapacity())) return withFuse(options, run);
+    assert.equal(options.cwd, "/trees");
     // Keep distinct controller slots for concurrent workers. The broker
     // independently enforces the limit across all kinds of test view.
     let slot = 75;
@@ -81,15 +96,23 @@ export async function withNativeFuseFilesystem<T>(
         return await withController(slot, options, (signal, source) => {
             const mount = mixed ? {source: source + "/large", destination: corpus, readOnly: true} :
                 {source, destination: edit ? "/trees/edit" : "/trees", readOnly: !edit};
-            const launch = (signal: AbortSignal, mounts: WorkerBindMount[]) =>
-                withFuse({...options, signal}, context => active.run(mounts, () => run(context)));
-            if (!readOnlyInput(options.policyView, "/usr")) return launch(signal, [mount]);
+            const runtimeEligible = () => readOnlyInput(options.policyView, "/usr");
+            const launch = (signal: AbortSignal, runtime?: string) => {
+                // FUSE and network setup can await policy changes. Decide the
+                // actual bind list when constructing the worker, before exec.
+                const mounts = () => {
+                    if (mixed && !eligible()) return [];
+                    if (!runtime || !runtimeEligible()) return [mount];
+                    return [mount, ...runtimeDirs.map(dir => ({
+                        source: runtime + dir, destination: "/usr" + dir, readOnly: true,
+                    }))];
+                };
+                return withFuse({...options, signal}, context => active.run(mounts, () => run(context)));
+            };
+            if (!runtimeEligible() || (mixed && (!eligible() || !hasCapacity()))) return launch(signal);
             // One runtime controller per call, regardless of tool count.
             // Slots 42–55 and 107–122 never overlap the workspace slots.
-            return withController(slot + 32, {...options, signal}, (runtimeSignal, runtime) =>
-                launch(runtimeSignal, [mount, ...runtimeDirs.map(dir => ({
-                    source: runtime + dir, destination: "/usr" + dir, readOnly: true,
-                }))]), "runtime");
+            return withController(slot + 32, {...options, signal}, launch, "runtime");
         }, edit ? "edit" : "read");
     } finally {
         workers.delete(slot);
@@ -97,7 +120,7 @@ export async function withNativeFuseFilesystem<T>(
 }
 
 export function workerBindMountArguments(mounts: readonly WorkerBindMount[]) {
-    const views = active.getStore() ?? [];
+    const views = active.getStore()?.() ?? [];
     // The FUSE daemon also sees the guest broker namespace. Always hide
     // staging paths, even when only a different worker has a kernel view.
     return [...bind([...views, ...mounts]), "--tmpfs", "/mnt", "--remount-ro", "/mnt"];

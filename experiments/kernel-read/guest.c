@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 enum { BROKER_FD = 3, SLOTS = 128, MAX_LIVE = 16, ABANDONED = 73 };
-enum { ACQUIRE = 1, RELEASE, LIVE, PEAK, TOTAL, ACQUIRE_EDIT, ACQUIRE_RUNTIME };
+enum { ACQUIRE = 1, RELEASE, LIVE, PEAK, TOTAL, ACQUIRE_EDIT, ACQUIRE_RUNTIME, AVAILABLE };
 
 union fd_control {
 	struct cmsghdr align;
@@ -132,6 +132,7 @@ static int request(uint32_t op, uint32_t slot, int *fd)
 	case LIVE: return live;
 	case PEAK: return peak;
 	case TOTAL: return total;
+	case AVAILABLE: return MAX_LIVE - live;
 	default: return -EINVAL;
 	}
 }

@@ -19,7 +19,17 @@ The edit mount requires a separate broker operation. The module refuses any othe
 
 ## Choosing the filesystem before launch
 
-The harness explicitly selects a workload. It never interprets arbitrary Bash text to predict filesystem calls. Only the fixed, link-free Git archive qualifies as the optional input in a mixed call. It must have a known read grant, denied write and mmap permissions, no nested rules in either snapshot and no protected memory below it. An ineligible input leaves the entire call on FUSE without acquiring a kernel view. Policy enforcement stays live in both backends. No command is retried after launch.
+Ordinary Bash uses the stock pi.lot FUSE runner and acquires no kernel views. Only the trusted harness can request acceleration for a known workload. The adapter never tries to predict filesystem calls from shell text. It keeps ordinary calls under the same writer exclusion as explicitly selected FUSE calls. A nested call starts without the parent's workload selection or mount list.
+
+A read grant alone cannot establish functional parity. For example, on stock pi.lot the following command prints `/trees/large/p1`. With a separate kernel mount at `/trees/large`, it prints nothing. Both exit successfully because `-xdev` skips the other filesystem.
+
+```bash
+find /trees -xdev -maxdepth 2 -path /trees/large/p1 -print -quit
+```
+
+Only the fixed, link-free Git archive qualifies as the optional input in a mixed call from `/trees`. It must have a known read grant, denied write and mmap permissions, no nested rules in either snapshot and no overlap with protected memory. An ineligible input or a full broker leaves the entire call on FUSE without acquiring a kernel view. With one free slot, the input gets that slot and the runtime stays on FUSE. Each capacity check and acquisition runs synchronously on the guest's single requesting event loop.
+
+The adapter checks eligibility again when building the worker's bind arguments. If the input no longer qualifies, it omits both views. If just the runtime no longer qualifies, it omits that view. It releases any acquired controllers on teardown. Policy enforcement stays live after launch. Mount, transport and teardown errors propagate to the caller. No command is retried.
 
 The mixed worker keeps all writable paths together on stock FUSE. That preserves operations such as chmod, chown, rmdir, linked files and shared mapped writes. The guest verifies the actual mount layout and the FUSE backing of mapped output files. This division only works when input and output trees are separate. A job that may need the same mount for both belongs entirely on FUSE.
 
@@ -62,6 +72,8 @@ This only targets the controlled guest. The upper file goes through normal kerne
 
 The edit controller can opt into three operations that need lower path security hooks unavailable to this external module. The existing unprivileged Node controller runs the broker in its native poll callback. It starts no extra process or thread. The privileged mount provider only provisions views. Ordinary I/O does not send operation requests.
 
+Each controller serializes policy misses and broker tickets together. This keeps a second file's ONCE approval from changing the revision while the first file's ticket awaits a claim. A prompt can therefore delay a metadata operation on the same controller. Known reads and writes bypass this queue. Publishing a new snapshot remains independent and still invalidates outstanding unclaimed tickets.
+
 1. The kernel checks the requested operation, caller, write policy and pinned object. Only guest-owned, single-link regular files and directories below the edit root qualify. A directory with nested policies cannot change permissions or be removed, even when empty. The edit root, ownership transfers and special mode bits stay denied.
 2. The controller reads a 24-byte ticket containing an operation, its argument and a unique request ID. It contains no path. Each controller permits one outstanding operation. A queued ticket reserves no names.
 3. Only the registered controller thread with guest UID and GID 1000 and no effective or permitted capabilities can claim the ticket. The kernel resolves the name in the broker's namespace without following links or crossing mounts. It compares the mount, dentry, name, ownership, both policy revisions and current grant before installing a close-on-exec `O_PATH` descriptor in the controller. For directory removal it also checks the pinned parent, write and search permissions, and supplies a second descriptor for that parent and a single kernel-derived name component.
@@ -75,7 +87,9 @@ The upper checks run as the worker. The lower syscall runs in the broker's secur
 ## What the guest checks
 
 - A running Bash worker opens and maps a file before the controller revokes read access. Stock FUSE and the kernel view must reject a cold read, a fresh open and a new page fault, then recover after the grant returns. An already mapped page stays readable on both. The kernel view also rejects a warm positional read that stock FUSE can serve from cache.
-- With a writable parent and a denied child directory, the stock and edit views must reject reads, writes, truncation, mode and timestamp changes, removal, renames in both directions and creation inside the child. The harness checks the denial reports, backing data, metadata and directory contents. A sibling with the same name prefix must remain writable.
+- With a writable parent and a denied child directory, explicitly selected FUSE, ordinary Bash and the edit view must reject reads, writes, truncation, mode and timestamp changes, removal, renames in both directions and creation inside the child. The harness checks the denial reports, backing data, metadata and directory contents. A sibling with the same name prefix must remain writable.
+- Ordinary Bash and explicitly selected FUSE must both find the same path with `find -xdev` without allocating a view, including when nested in a mixed call. Mixed calls run with all 16 slots occupied, one slot free, an eligibility change during setup and normal capacity after recovery. The tests inspect the actual worker mounts, pre-cancel a call and check for exactly one append and exit status 23 on each completed call.
+- Eight pairs of concurrent `chmod` calls use fresh files. Each pair must prompt once per file, preserve both grants and match the backing mode through three changes per file.
 - The broker first simulates a failed client with an orphaned child pinning a view. Only this test expects the two cleanup diagnostics. It checks the exit status, reaps the child, verifies there are no other children, unmounts without lazy detach and removes the mount point.
 - The policy checks compare 48 reads with the TypeScript evaluator and exercise malformed or conflicting updates, missing or stale grants, queue overflow, prompt cancellation, retained handles, permission changes, links and replacement. The concurrency checks run six controllers on the default Node pool and exercise a truncated descriptor transfer, busy unmount, stale duplicate release, invalid slot and over-capacity requests.
 - The runtime probe checks execution, specific and default read denials, unresolved access, revoked executable faults, private copies, write protection and denial of the setuid helper. The harness also exercises a busy second slot, a lost runtime descriptor and FUSE fallback. It compares digests of the loader, libc, Bash, BusyBox, Git, grep and ripgrep across the run.

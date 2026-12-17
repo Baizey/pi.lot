@@ -7,6 +7,7 @@ import {runMetadataWorkload} from "./metadata-workload.js";
 import {runSharedWorkload} from "./shared-workload.js";
 import {runRevocationWorkload, runRestrictedEdits} from "./revocation-workload.js";
 import {checkRouting} from "./routing-workload.js";
+import {checkFallback} from "./fallback-workload.js";
 import {PolicyDao} from "../../src/storage/PolicyDao.js";
 import {runWorkloads} from "./workloads.js";
 import {idle, total} from "./lease.js";
@@ -110,6 +111,7 @@ async function session(kind: "revocation" | "edit" | "search") {
             assert.equal(total(), count + 2 * 5);
             await checkRouting(bash, ctx, runtime.policyRuntime);
             assert.equal(total(), count + 2 * 9 + 1); // One workspace-only fallback.
+            await checkFallback(bash, ctx, runtime.policyRuntime, broker);
             assert.equal(broker.activeMountCount, 0);
             assert.equal(broker.mountedFilesystemCount, 0);
             return;

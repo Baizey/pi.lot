@@ -94,19 +94,21 @@ export async function runRestrictedEdits(bash: ToolDefinition, ctx: ExtensionToo
         '
     `;
     const clean = checkpoint();
-    for (const edit of [false, true]) {
+    for (const route of ["stock", "ordinary", "edit"] as const) {
+        const edit = route === "edit";
         const count = total();
         mkdirSync(dir, {mode: 0o700});
         try {
             mkdirSync(dir + "/locked", {mode: 0o700});
             writeFileSync(protectedFile, "untouched", {mode: 0o600, flag: "wx"});
             const before = lstatSync(protectedFile, {bigint: true});
-            const result = await testMount(edit ? "edit" : undefined, () => bash.execute(
-                "restricted-" + edit, {
+            const run = () => bash.execute(
+                "restricted-" + route, {
                     command: workerCheck(edit ? "edit" : "none") + probe,
                     purpose: "Verify nested denials under a writable parent",
                 }, AbortSignal.timeout(60_000), undefined, ctx,
-            ));
+            );
+            const result = await (route === "ordinary" ? run() : testMount(edit ? "edit" : undefined, run));
             const data = result.structuredContent;
             assert.ok(data && typeof data === "object" && "output" in data && typeof data.output === "string");
             assert.ok(data.exit_code === 0 && !data.truncated, data.output);
@@ -126,5 +128,5 @@ export async function runRestrictedEdits(bash: ToolDefinition, ctx: ExtensionToo
         }
         await clean();
     }
-    console.log("PASS stock and edit Bash nested denials and writable sibling");
+    console.log("PASS stock, ordinary and edit Bash nested denials and writable sibling");
 }

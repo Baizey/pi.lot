@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -140,6 +141,42 @@ static void readonly(int fd)
 	}
 }
 
+/* Relative opens fit in the syscall buffer. The full policy key also
+ * includes /trees/io, so only the first of these two lengths can fit.
+ */
+static void path_limit(void)
+{
+	char path[PATH_MAX + 1] = "/trees/io";
+	const size_t base = strlen(path);
+	size_t len = base;
+	char byte;
+	int fd;
+
+	while (PATH_MAX - 1 - len > NAME_MAX + 1) {
+		path[len++] = '/';
+		memset(path + len, 'd', NAME_MAX);
+		len += NAME_MAX;
+		path[len] = '\0';
+		CHECK(mkdir(path, 0700) == 0);
+	}
+	path[len] = '/';
+	memset(path + len + 1, 'f', PATH_MAX - len - 2);
+	path[PATH_MAX - 1] = '\0';
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	CHECK(fd >= 0 && write(fd, "x", 1) == 1 && close(fd) == 0);
+	fd = open(path + base + 1, O_RDONLY);
+	CHECK(fd >= 0 && read(fd, &byte, 1) == 1 && byte == 'x' && close(fd) == 0);
+	CHECK(unlink(path) == 0);
+	path[PATH_MAX - 1] = 'g';
+	path[PATH_MAX] = '\0';
+	CHECK(open(path + base + 1, O_RDONLY) < 0 && errno == ENAMETOOLONG);
+	while (len > base) {
+		path[len] = '\0';
+		CHECK(rmdir(path) == 0);
+		len -= NAME_MAX + 1;
+	}
+}
+
 int main(int argc, char **argv)
 {
 	struct statfs fs;
@@ -154,6 +191,7 @@ int main(int argc, char **argv)
 	check_read_attrs("pattern", "/trees/io/pattern");
 	check_read_attrs("sub", "/trees/io/sub");
 	directories();
+	path_limit();
 	CHECK(close(fd) == 0);
 	puts("PASS kernel read IO");
 	return 0;

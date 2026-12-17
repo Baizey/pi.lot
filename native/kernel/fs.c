@@ -112,11 +112,12 @@ static const struct dentry_operations cache_ops = { .d_revalidate = revalidate }
 
 struct pilot_node *pilot_alloc_node(struct pilot_node *parent, const char *name)
 {
-	size_t len = strlen(name);
+	size_t prefix = parent ? parent->name_len + 1 : 0;
+	size_t component = strlen(name);
+	size_t len = prefix + component;
 	struct pilot_node *node;
 
-	if (parent)
-		len += strlen(parent->name) + 1;
+	static_assert(PATH_MAX - 1 <= U16_MAX);
 	if (len >= PATH_MAX)
 		return ERR_PTR(-ENAMETOOLONG);
 	node = kmalloc(struct_size(node, name, len + 1), GFP_KERNEL);
@@ -125,10 +126,13 @@ struct pilot_node *pilot_alloc_node(struct pilot_node *parent, const char *name)
 	node->version = 0;
 	node->parent = parent;
 	node->retired = false;
-	if (parent)
-		snprintf(node->name, len + 1, "%s/%s", parent->name, name);
-	else
-		memcpy(node->name, name, len + 1);
+	/* The policy key is immutable, even when an edit retires this node. */
+	node->name_len = len;
+	if (parent) {
+		memcpy(node->name, parent->name, parent->name_len);
+		node->name[parent->name_len] = '/';
+	}
+	memcpy(node->name + prefix, name, component + 1);
 	return node;
 }
 
@@ -171,7 +175,7 @@ static struct inode *wrap(struct super_block *sb, struct pilot_node *parent,
 	if (IS_ERR(node))
 		return ERR_CAST(node);
 	if (parent) {
-		struct dentry *actual;
+		struct dentry *child;
 		bool matches;
 
 		err = -EACCES;
@@ -180,9 +184,13 @@ static struct inode *wrap(struct super_block *sb, struct pilot_node *parent,
 		err = lower_lookup(mount, node->name, &node->lower);
 		if (err)
 			goto discard;
-		actual = dget_parent(node->lower.dentry);
-		matches = actual == parent->lower.dentry;
-		dput(actual);
+		/* Both paths are pinned. Compare d_parent under the child's
+		 * d_lock without retaining a third reference after unlocking.
+		 */
+		child = node->lower.dentry;
+		spin_lock(&child->d_lock);
+		matches = child->d_parent == parent->lower.dentry;
+		spin_unlock(&child->d_lock);
 		err = -ESTALE;
 		if (!matches)
 			goto release;

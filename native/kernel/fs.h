@@ -17,6 +17,7 @@ struct pilot_node {
 	struct pilot_node *parent;
 	refcount_t refs;
 	bool retired;
+	u16 name_len;
 	struct path lower;
 	u64 version;
 	char name[];

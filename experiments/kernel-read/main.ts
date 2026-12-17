@@ -14,6 +14,7 @@ import {checkWritePolicy} from "./write-policy.js";
 import {checkOperationPolicy} from "./operation-policy.js";
 import {checkOperationWire} from "./operation-wire.js";
 import {checkRemovalPolicy} from "./removal-policy.js";
+import {checkRuntimePolicy} from "./runtime-policy.js";
 import {checkRenamePolicy} from "./rename-policy.js";
 import {checkTreePolicy} from "./tree-policy.js";
 import {checkLinkPolicy} from "./link-policy.js";
@@ -148,6 +149,7 @@ async function checkBroker() {
     assert.equal(transport.request(1, 128), -EINVAL);
     // Simulate descriptor exhaustion without changing process limits.
     assert.equal(transport.request(1, 42, false), -EPROTO);
+    assert.equal(transport.request(7, 42, false), -EPROTO);
     idle();
     const old = acquire(42);
     const pin = await open(old.source, 0x200000); // Linux O_PATH pins the mount without a read grant.
@@ -248,6 +250,7 @@ await checkOperationWire();
 await checkOperationPolicy();
 await checkRemovalPolicy();
 console.log("PASS rmdir policy, parent and child replacement and lower permissions");
+await checkRuntimePolicy();
 await checkRenamePolicy();
 await checkTreePolicy();
 await checkCowPolicy();

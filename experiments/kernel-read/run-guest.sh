@@ -20,6 +20,19 @@ cleanup() {
     return "$status"
 }
 trap cleanup EXIT
+# The runtime view is for the private guest's flat, canonical directories.
+# Require single-link root-owned files. The privileged FUSE helper stays
+# outside the worker runtime's supported files and is tested for denial.
+for dir in /usr/bin /usr/lib64 /usr/lib/x86_64-linux-gnu; do
+    test -d "$dir" && test ! -L "$dir"
+    invalid="$(/usr/bin/find "$dir" \( ! -uid 0 -o -perm /022 -o \( ! -type d ! \( -type f -links 1 \) \) \) -print -quit)"
+    test -z "$invalid"
+done
+runtime_digest() {
+    sha256sum /usr/bin/busybox /usr/bin/bash /usr/bin/git /usr/bin/grep /usr/bin/rg \
+        /usr/lib64/ld-linux-x86-64.so.2 /usr/lib/x86_64-linux-gnu/libc.so.6
+}
+initial="$(runtime_digest)"
 # Only the frozen archive qualifies as the read-only input for mixed jobs.
 # Validate it once before spawning an unprivileged process or taking timings.
 invalid="$(find /trees/large ! -type d ! \( -type f -links 1 \) -print -quit)"
@@ -50,7 +63,10 @@ busybox sh /workloads-fixture.sh
 busybox insmod /pilot_ro.ko
 loaded=yes
 timeout 20 /pilot-guest --check-disconnect
-timeout 480 /pilot-guest
+# Includes two complete search matrices under CPU emulation.
+timeout 720 /pilot-guest
+test "$(runtime_digest)" = "$initial"
+echo "PASS runtime program and library digests unchanged"
 busybox rmdir /tmp/pilot-outputs
 busybox rmdir /trees/edit
 cleanup

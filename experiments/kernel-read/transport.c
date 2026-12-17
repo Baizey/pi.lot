@@ -39,7 +39,7 @@ static int request(uint32_t op, uint32_t slot, bool receive_fd)
 		return -errno;
 	int code = n == sizeof(result) ? (int32_t)le32toh(result) : -EPROTO;
 	struct cmsghdr *header = CMSG_FIRSTHDR(&msg);
-	bool acquired = (op == 1 || op == 6) && code == 0;
+	bool acquired = (op == 1 || op == 6 || op == 7) && code == 0;
 	if (!acquired && !header && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
 		return code;
 

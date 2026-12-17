@@ -22,7 +22,7 @@ function snapshot() {
     }
     const files = ["/trees/edit", "/tmp", "/var/tmp", "/run/user/1000", "/home/pilot", "/dev/shm"]
         .flatMap(dir => readdirSync(dir, {recursive: true}).map(name => dir + "/" + name));
-    const mounts = readFileSync("/proc/self/mountinfo", "utf8").split("\n").filter(line => / - (fuse|pilot_ro|pilot_edit)/.test(line));
+    const mounts = readFileSync("/proc/self/mountinfo", "utf8").split("\n").filter(line => / - (fuse|pilot_ro|pilot_edit|pilot_runtime)/.test(line));
     return {processes, descriptors: descriptors(), files: files.sort(), mounts};
 }
 
@@ -76,7 +76,7 @@ export async function interruptionChecks(bash: ToolDefinition, ctx: ExtensionToo
     const data = result.structuredContent;
     assert.ok(data && typeof data === "object" && "exit_code" in data && data.exit_code === 0);
     assert.match(String(data.output), /^VIEW_CHECK \d+:\d+\nnew$/);
-    assert.equal(total(), before + 4);
+    assert.equal(total(), before + 8);
     await clean();
     const parallel = await Promise.all([22, 23].map(slot => testMount(slot, () => bash.execute(
         "parallel-" + slot, {command: workerCheck("hybrid") + "cat policy/plain", purpose: "Check independent workers"},
@@ -87,7 +87,7 @@ export async function interruptionChecks(bash: ToolDefinition, ctx: ExtensionToo
         assert.ok(data && typeof data === "object" && "exit_code" in data && data.exit_code === 0);
         assert.match(String(data.output), /^VIEW_CHECK \d+:\d+\nnew$/);
     }
-    assert.equal(total(), before + 6);
+    assert.equal(total(), before + 12);
     await clean();
     console.log("PASS parallel Bash workers");
     console.log("PASS pre-cancel, nonzero exit, running child cancellation, timeout and recovery");

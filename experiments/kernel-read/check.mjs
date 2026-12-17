@@ -13,6 +13,7 @@ for (const marker of [
     "PASS dropped descriptor, busy unmount and duplicate release",
     "PASS concurrent views, worker pool progress, capacity and reuse",
     "PASS kernel read IO",
+    "PASS runtime execution, private mappings, write protection and read revocation",
     "PASS independent write policy, ONCE, revocation, protected paths and stale targets",
     "PASS kernel write IO",
     "PASS guest excludes uncoordinated writers before provisioning",
@@ -38,6 +39,7 @@ for (const marker of [
     "PASS pre-cancel, nonzero exit, running child cancellation, timeout and recovery",
     "PASS no leftover processes, zombies, descriptors, files or mounts",
     "PASS kernel read experiment",
+    "PASS runtime program and library digests unchanged",
     "PILOT-TEARDOWN-DONE",
 ]) assert.equal(lines.filter(line => line === marker).length, 1, marker);
 assert.doesNotMatch(log, /BUG:|WARNING: CPU:|Oops:|Kernel panic|general protection fault|hung_task:|blocked for more than|Out of memory:|KASAN:|UBSAN:/i);
@@ -47,11 +49,9 @@ assert.equal(recovery.filter(line => /^Stopping leftover guest child \d+$/.test(
 assert.equal(recovery.filter(line => line === "Cleaning up unreleased view /mnt/pilot-0").length, 1);
 assert.doesNotMatch(log.slice(log.indexOf("PILOT-DISCONNECT-DONE")), /Stopping leftover|Cleaning up unreleased|BENCHMARK-RC=[1-9]/);
 const results = lines.filter(line => line.startsWith("PILOT_BENCH ")).map(line => JSON.parse(line.slice(12)));
-assert.equal(results.length, 21);
+assert.equal(results.length, 42);
 
 const labels = ["raw", "stock", "hybrid"];
-const measured = results.filter(r => r.round > 0);
-const samples = Object.groupBy(measured, r => r.label);
 const median = xs => {
     const sorted = xs.slice().sort((a, b) => a - b);
     assert.ok(sorted.every(x => Number.isFinite(x) && x > 0));
@@ -70,24 +70,30 @@ function batches(name) {
     };
 }
 const edits = batches("EDIT_BENCH"), modes = batches("MODE_BENCH"), directories = batches("DIR_BENCH");
-const checkouts = batches("CHECKOUT_BENCH");
+const checkouts = batches("CHECKOUT_BENCH"), launches = batches("LAUNCH_BENCH");
 for (const label of ["raw", "stock", "edit"]) {
     const samples = edits(label), modeSamples = modes(label), dirSamples = directories(label);
-    const checkoutSamples = checkouts(label);
+    const checkoutSamples = checkouts(label), launchSamples = launches(label);
     console.log(label, JSON.stringify({replace32Ms: median(samples), samples,
         chmod32Ms: median(modeSamples), modeSamples, mkdirRmdir32Ms: median(dirSamples), dirSamples,
-        checkoutMs: median(checkoutSamples), checkoutSamples}));
+        checkoutMs: median(checkoutSamples), checkoutSamples, launchMs: median(launchSamples), launchSamples}));
 }
-for (const label of labels) {
-    const rows = samples[label];
-    assert.deepEqual(rows.map(x => x.round), [1, 2, 3, 4, 5, 6]);
-    console.log(label, JSON.stringify({
-        grepMs: median(rows.map(x => x.grepMs)),
-        toolMs: median(rows.map(x => x.ms)),
-        samples: rows.map(x => x.grepMs),
-    }));
+for (const program of ["grep", "rg"]) {
+    const calls = results.filter(r => r.program === program);
+    assert.equal(calls.length, 21);
+    assert.deepEqual(calls.filter(r => r.round === 0).map(r => r.label), labels);
+    const measured = calls.filter(r => r.round > 0);
+    const orders = Object.values(Object.groupBy(measured, r => r.round)).map(rows => rows.map(r => r.label).join());
+    assert.equal(new Set(orders).size, 6);
+    for (const label of labels) {
+        const rows = measured.filter(row => row.label === label);
+        assert.deepEqual(rows.map(x => x.round), [1, 2, 3, 4, 5, 6]);
+        const samples = rows.map(x => x.searchMs), toolSamples = rows.map(x => x.ms);
+        console.log(program, label, JSON.stringify({
+            searchMs: median(samples), toolMs: median(toolSamples), samples, toolSamples,
+        }));
+    }
 }
-assert.deepEqual(results.filter(r => !r.round).map(r => r.label), labels);
 for (const row of results) {
     if (row.label === "hybrid") {
         assert.match(row.view, /^\d+:\d+$/);
@@ -99,5 +105,3 @@ for (const row of results) {
     assert.equal(row.sha256, "bd427141fd67acb320fc3987d16eb4c59018053526ce83e5cd78982d9cf3e898");
     assert.equal(row.lines, 1090);
 }
-const orders = Object.values(Object.groupBy(measured, r => r.round)).map(rows => rows.map(r => r.label).join());
-assert.equal(new Set(orders).size, 6);

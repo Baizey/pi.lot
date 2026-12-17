@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 enum { BROKER_FD = 3, SLOTS = 128, MAX_LIVE = 16, ABANDONED = 73 };
-enum { ACQUIRE = 1, RELEASE, LIVE, PEAK, TOTAL, ACQUIRE_EDIT };
+enum { ACQUIRE = 1, RELEASE, LIVE, PEAK, TOTAL, ACQUIRE_EDIT, ACQUIRE_RUNTIME };
 
 union fd_control {
 	struct cmsghdr align;
@@ -38,6 +38,14 @@ struct view {
 static struct view views[SLOTS];
 static int live, peak, total;
 
+static bool trusted_directory(const char *path)
+{
+	struct stat st;
+
+	return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
+		st.st_uid == 0 && !(st.st_mode & 0022);
+}
+
 static bool test_guest(void)
 {
 	struct stat st;
@@ -45,14 +53,12 @@ static bool test_guest(void)
 	return getuid() == 0 && geteuid() == 0 &&
 		lstat("/run/pilot-kernel-test", &st) == 0 &&
 		S_ISREG(st.st_mode) && st.st_uid == 0 && (st.st_mode & 07777) == 0600 &&
-		lstat("/trees", &st) == 0 && S_ISDIR(st.st_mode) &&
-		st.st_uid == 0 && !(st.st_mode & 0022) &&
+		trusted_directory("/trees") &&
 		lstat("/trees/edit", &st) == 0 && S_ISDIR(st.st_mode) &&
 		st.st_uid == 1000 && (st.st_mode & 07777) == 0700 &&
 		lstat("/trees/large", &st) == 0 && S_ISDIR(st.st_mode) &&
 		st.st_uid == 0 && !(st.st_mode & 0222) &&
-		lstat("/mnt", &st) == 0 && S_ISDIR(st.st_mode) &&
-		st.st_uid == 0 && !(st.st_mode & 0022);
+		trusted_directory("/mnt");
 }
 
 /* Retain ownership on error so shutdown can retry. Never detach a busy view. */
@@ -72,7 +78,7 @@ static int release(struct view *view)
 	return 0;
 }
 
-static int acquire(unsigned slot, int *fd, bool edit)
+static int acquire(unsigned slot, int *fd, const char *source, const char *type, unsigned long flags)
 {
 	struct view *view = &views[slot];
 	char options[32];
@@ -91,9 +97,7 @@ static int acquire(unsigned slot, int *fd, bool edit)
 	int controller = open("/dev/pilot_ro", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
 	if (controller >= 0)
 		snprintf(options, sizeof(options), "fd=%d", controller);
-	if (controller < 0 || mount(edit ? "/trees/edit" : "/trees", view->target,
-			edit ? "pilot_edit" : "pilot_ro",
-			(edit ? 0 : MS_RDONLY) | MS_NOSUID | MS_NODEV | MS_NOEXEC, options) < 0) {
+	if (controller < 0 || mount(source, view->target, type, flags | MS_NOSUID | MS_NODEV, options) < 0) {
 		int error = -errno;
 		if (controller >= 0)
 			close(controller);
@@ -114,8 +118,16 @@ static int request(uint32_t op, uint32_t slot, int *fd)
 	if (slot >= SLOTS)
 		return -EINVAL;
 	switch (op) {
-	case ACQUIRE: return acquire(slot, fd, false);
-	case ACQUIRE_EDIT: return acquire(slot, fd, true);
+	case ACQUIRE:
+		return acquire(slot, fd, "/trees", "pilot_ro", MS_RDONLY | MS_NOEXEC);
+	case ACQUIRE_EDIT:
+		return acquire(slot, fd, "/trees/edit", "pilot_edit", MS_NOEXEC);
+	case ACQUIRE_RUNTIME:
+		/* Only the fixed guest runtime can supply executables. Verify
+		 * every path component before allocating the controller. */
+		if (!trusted_directory("/") || !trusted_directory("/usr"))
+			return -EACCES;
+		return acquire(slot, fd, "/usr", "pilot_runtime", MS_RDONLY);
 	case RELEASE: return release(&views[slot]);
 	case LIVE: return live;
 	case PEAK: return peak;

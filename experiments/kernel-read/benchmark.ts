@@ -23,7 +23,11 @@ import {testMount, workerCheck} from "./adapter.js";
 const cwd = "/trees";
 const labels = ["raw", "stock", "hybrid"] as const;
 const digest = "bd427141fd67acb320fc3987d16eb4c59018053526ce83e5cd78982d9cf3e898";
-const grep = 'export LC_ALL=C; TIMEFORMAT="GREP_TIMES %R %U %S"; { time grep -r --include="*.ts" -hF -- NetworkDecision large; } 2>&1';
+const searches = {
+    grep: 'grep -r --include="*.ts" -hF -- NetworkDecision large',
+    rg: 'rg --no-config --hidden --no-ignore --threads 2 --color never --no-heading --no-line-number ' +
+        '--no-filename -g "*.ts" -F -- NetworkDecision large',
+};
 
 export async function benchmark() {
     const count = total();
@@ -82,13 +86,13 @@ async function session(edit: boolean) {
         if (edit) {
             const count = total();
             await runWriteWorkloads(raw, bash, ctx);
-            assert.equal(total(), count + 2);
+            assert.equal(total(), count + 2 * 2);
             await runMetadataWorkload(bash, ctx);
-            assert.equal(total(), count + 3);
+            assert.equal(total(), count + 2 * 3);
             await runSharedWorkload(bash, ctx);
-            assert.equal(total(), count + 5);
+            assert.equal(total(), count + 2 * 5);
             await checkRouting(bash, ctx, runtime.policyRuntime);
-            assert.equal(total(), count + 8);
+            assert.equal(total(), count + 2 * 8 + 1); // One workspace-only fallback.
             assert.equal(broker.activeMountCount, 0);
             assert.equal(broker.mountedFilesystemCount, 0);
             return;
@@ -96,20 +100,27 @@ async function session(edit: boolean) {
         await runWorkloads(bash, ctx);
         await interruptionChecks(bash, ctx);
         const cleaned = checkpoint();
-        // Warm up all three, then rotate the first call in each timed round.
+        // Warm up each pair. Alternate the first search program and run
+        // all six backend orders for each program on the same corpus.
         for (let round = 0; round < 7; round++) {
             const offset = round ? (round - 1) % labels.length : 0;
             const order = [...labels.slice(offset), ...labels.slice(0, offset)];
             if (round > labels.length) order.reverse();
-            for (const label of order) {
+            const programs = Object.entries(searches);
+            if (round % 2) programs.reverse();
+            const jobs = programs.flatMap(([program, search]) => order.map(label => ({program, search, label})));
+            for (const {program, search, label} of jobs) {
                 const mount = label === "hybrid" ? 10 + round : undefined;
                 const count = total();
                 const tool = label === "raw" ? raw : bash;
-                const params = label === "raw" ? {command: grep} :
-                    {command: workerCheck(mount ? "hybrid" : "none") + grep, purpose: "Measure recursive grep over the fixed TypeScript corpus"};
+                const command = 'export LC_ALL=C; TIMEFORMAT="SEARCH_TIMES %R %U %S"; { time ' + search + '; } 2>&1';
+                const params = label === "raw" ? {command} : {
+                    command: workerCheck(mount ? "hybrid" : "none") + command,
+                    purpose: "Measure " + program + " over the fixed TypeScript corpus",
+                };
                 const start = performance.now();
                 const result: Awaited<ReturnType<ToolDefinition["execute"]>> = await testMount(mount, () => tool.execute(
-                    `grep-${label}-${round}`, params, AbortSignal.timeout(180_000), undefined, ctx,
+                    `${program}-${label}-${round}`, params, AbortSignal.timeout(180_000), undefined, ctx,
                 ));
                 const ms = +(performance.now() - start).toFixed(3);
                 const data = result.structuredContent;
@@ -132,10 +143,10 @@ async function session(edit: boolean) {
                 if (mount) assert.match(view ?? "", /^\d+:\d+$/);
                 else assert.equal(view, "none");
                 idle();
-                assert.equal(total(), count + (mount ? 1 : 0));
-                const timing = /^GREP_TIMES (\d+\.\d+) (\d+\.\d+) (\d+\.\d+)$/.exec(lines.pop() ?? "");
-                assert.ok(timing, "Missing grep timing");
-                const [grepMs, userMs, sysMs] = timing.slice(1).map(s => Math.round(Number(s) * 1000));
+                assert.equal(total(), count + (mount ? 2 : 0));
+                const timing = /^SEARCH_TIMES (\d+\.\d+) (\d+\.\d+) (\d+\.\d+)$/.exec(lines.pop() ?? "");
+                assert.ok(timing, "Missing " + program + " timing");
+                const [searchMs, userMs, sysMs] = timing.slice(1).map(s => Math.round(Number(s) * 1000));
                 const sha256 = createHash("sha256").update(lines.sort().join("\n") + "\n").digest("hex");
                 assert.equal(lines.length, 1090);
                 assert.equal(sha256, digest);
@@ -144,7 +155,7 @@ async function session(edit: boolean) {
                 assert.equal(broker.mountedFilesystemCount, 0);
                 await cleaned();
                 console.log("PILOT_BENCH " + JSON.stringify({
-                    label, event: "result", round, mount, view, ms, grepMs, userMs, sysMs, lines: lines.length, sha256,
+                    program, label, event: "result", round, mount, view, ms, searchMs, userMs, sysMs, lines: lines.length, sha256,
                 }));
             }
         }

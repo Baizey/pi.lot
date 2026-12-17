@@ -63,19 +63,29 @@ export async function checkRouting(bash: ToolDefinition, ctx: ExtensionToolConte
         return left;
     }
     const baseline = await pair("stock", "a");
-    assert.equal(total(), before + 1);
+    assert.equal(total(), before + 2);
     await clean();
     // Unknown authority must select FUSE before a kernel lease is acquired.
     policy.setDefaultResponse(PolicyArea.fs_mmap_paths, PolicyFallbackResponse.ask_user);
     try {
         assert.equal(await run("fallback"), baseline);
+        assert.equal(total(), before + 2);
+        // The workspace can still be selected independently. Unresolved
+        // runtime authority must keep all system files on the FUSE root.
+        const result = await testMount(10, () => bash.execute("runtime-fallback", {
+            command: workerCheck("hybrid", false) + "busybox true",
+            purpose: "Verify runtime fallback before worker launch",
+        }, AbortSignal.timeout(30_000), undefined, ctx));
+        const data = result.structuredContent;
+        assert.ok(data && typeof data === "object" && "exit_code" in data && data.exit_code === 0);
+        assert.match(String(data.output), /^VIEW_CHECK \d+:\d+\s*$/);
     } finally {
         policy.setDefaultResponse(PolicyArea.fs_mmap_paths, PolicyFallbackResponse.deny);
     }
-    assert.equal(total(), before + 1);
+    assert.equal(total(), before + 3);
     await clean();
     assert.equal(await pair("b", "c"), baseline);
-    assert.equal(total(), before + 3);
+    assert.equal(total(), before + 7);
     await clean();
     console.log("PASS stock Git writes, pre-launch FUSE fallback and concurrent mixed workers");
 }

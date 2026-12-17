@@ -17,9 +17,10 @@ export {applyWorkerResourceEnvironment} from "../../src/policy/network/worker/Wo
 // No command argument, environment variable or workspace file supplies a path.
 type Selection = number | "edit" | "mixed" | undefined;
 const selected = new AsyncLocalStorage<{index: Selection}>();
-const active = new AsyncLocalStorage<WorkerBindMount>();
+const active = new AsyncLocalStorage<readonly WorkerBindMount[]>();
 const workers = new Set<number>();
 const corpus = "/trees/large";
+const runtimeDirs = ["/bin", "/lib64", "/lib/x86_64-linux-gnu"];
 
 // Only edit views participate in the kernel name reservations. This guest
 // has one writable tree. Keep every other route, including raw Pi and a
@@ -38,20 +39,20 @@ export async function testMount<T>(index: Selection, run: () => Promise<T>) {
     }
 }
 
-// Only this frozen, link-free input is eligible for a mixed worker. A write
-// grant, an unresolved decision or any nested policy keeps the entire call
-// on stock FUSE. This is a compatibility check, never an authorization.
-function readOnlyCorpus(view: NativeFilesystemPolicyView) {
+// Only fixed guest inputs qualify. A write grant, an unresolved decision
+// or any nested policy keeps that input on FUSE. Live kernel checks still
+// authorize each open, read and fault independently.
+function readOnlyInput(view: NativeFilesystemPolicyView, root: string) {
     const {FS_READ, FS_WRITE, FS_MMAP} = PolicyAccessType;
     const {ALLOWED, DENIED} = PolicyResponse;
     const memory = protectedMemoryDirectory();
-    if (memory === "/" || memory === corpus || memory.startsWith(corpus + "/") ||
-        corpus.startsWith(memory + "/")) return false;
-    if (view.currentPolicyResult(corpus, FS_READ)?.matchedStatus !== ALLOWED ||
-        view.currentPolicyResult(corpus, FS_WRITE)?.matchedStatus !== DENIED ||
-        view.currentPolicyResult(corpus, FS_MMAP)?.matchedStatus !== DENIED) return false;
+    if (memory === "/" || memory === root || memory.startsWith(root + "/") ||
+        root.startsWith(memory + "/")) return false;
+    if (view.currentPolicyResult(root, FS_READ)?.matchedStatus !== ALLOWED ||
+        view.currentPolicyResult(root, FS_WRITE)?.matchedStatus !== DENIED ||
+        view.currentPolicyResult(root, FS_MMAP)?.matchedStatus !== DENIED) return false;
     return [view.baseSnapshot(), view.onceSnapshot()].every(snapshot => snapshot.layers.every(
-        layer => layer.policies.every(policy => !policy.pattern.startsWith(corpus + "/")),
+        layer => layer.policies.every(policy => !policy.pattern.startsWith(root + "/")),
     ));
 }
 
@@ -66,7 +67,7 @@ export async function withNativeFuseFilesystem<T>(
     const edit = index === "edit";
     const mixed = index === "mixed";
     assert.ok(edit || mixed || (Number.isInteger(index) && index >= 10 && index <= 23));
-    if (mixed && !readOnlyCorpus(options.policyView)) return withFuse(options, run);
+    if (mixed && !readOnlyInput(options.policyView, corpus)) return withFuse(options, run);
     // Keep distinct controller slots for concurrent workers. The broker
     // independently enforces the limit across all kinds of test view.
     let slot = 75;
@@ -80,7 +81,15 @@ export async function withNativeFuseFilesystem<T>(
         return await withController(slot, options, (signal, source) => {
             const mount = mixed ? {source: source + "/large", destination: corpus, readOnly: true} :
                 {source, destination: edit ? "/trees/edit" : "/trees", readOnly: !edit};
-            return withFuse({...options, signal}, context => active.run(mount, () => run(context)));
+            const launch = (signal: AbortSignal, mounts: WorkerBindMount[]) =>
+                withFuse({...options, signal}, context => active.run(mounts, () => run(context)));
+            if (!readOnlyInput(options.policyView, "/usr")) return launch(signal, [mount]);
+            // One runtime controller per call, regardless of tool count.
+            // Slots 42–55 and 107–122 never overlap the workspace slots.
+            return withController(slot + 32, {...options, signal}, (runtimeSignal, runtime) =>
+                launch(runtimeSignal, [mount, ...runtimeDirs.map(dir => ({
+                    source: runtime + dir, destination: "/usr" + dir, readOnly: true,
+                }))]), "runtime");
         }, edit ? "edit" : "read");
     } finally {
         workers.delete(slot);
@@ -88,15 +97,15 @@ export async function withNativeFuseFilesystem<T>(
 }
 
 export function workerBindMountArguments(mounts: readonly WorkerBindMount[]) {
-    const mount = active.getStore();
+    const views = active.getStore() ?? [];
     // The FUSE daemon also sees the guest broker namespace. Always hide
     // staging paths, even when only a different worker has a kernel view.
-    return [...bind(mount ? [mount, ...mounts] : mounts), "--tmpfs", "/mnt", "--remount-ro", "/mnt"];
+    return [...bind([...views, ...mounts]), "--tmpfs", "/mnt", "--remount-ro", "/mnt"];
 }
 
 // Check the actual command namespace before timing. A failed bind must never
 // turn into a plausible-looking stock sample.
-export function workerCheck(device: "hybrid" | "none" | "edit" | "mixed") {
+export function workerCheck(device: "hybrid" | "none" | "edit" | "mixed", runtime = device !== "none") {
     const edit = device === "edit";
     const mixed = device === "mixed";
     return `
@@ -104,9 +113,23 @@ export function workerCheck(device: "hybrid" | "none" | "edit" | "mixed") {
         root_fuse=0
         staging_hidden=0
         view=none
+        runtime_mounts=0
+        runtime_dev=
         while read -r id pid dev root where flags tail; do
             if [[ "$where" == / && " $tail " == *" - fuse"* ]]; then root_fuse=1; fi
             if [[ "$where" == /mnt && ",$flags," == *,ro,* && " $tail " == *" - tmpfs "* ]]; then staging_hidden=1; fi
+            if [[ " $tail " == *" - pilot_runtime "* ]]; then
+                [[ "$where" == "/usr$root" && ( -z "$runtime_dev" || "$dev" == "$runtime_dev" ) ]] || exit 81
+                for flag in ro nodev nosuid; do [[ ",$flags," == *",$flag,"* ]] || exit 82; done
+                [[ ",$flags," != *,noexec,* ]] || exit 83
+                case "$root" in
+                    /bin) ((runtime_mounts |= 1)) ;;
+                    /lib64) ((runtime_mounts |= 2)) ;;
+                    /lib/x86_64-linux-gnu) ((runtime_mounts |= 4)) ;;
+                    *) exit 84 ;;
+                esac
+                runtime_dev=$dev
+            fi
             if [[ "$where" == /trees || "$where" == /trees/* ]]; then
                 [[ "$where" == ${edit ? "/trees/edit" : mixed ? "/trees/large" : "/trees"} ]] || exit 95
                 [[ "$view" == none && "$root" == ${mixed ? "/large" : "/"} && " $tail " == *" - ${edit ? "pilot_edit" : "pilot_ro"} "* ]] || exit 91
@@ -116,7 +139,7 @@ export function workerCheck(device: "hybrid" | "none" | "edit" | "mixed") {
                 view=$dev
             fi
         done < /proc/self/mountinfo
-        [[ "$PWD" == /trees && "$root_fuse" == 1 && "$staging_hidden" == 1 ]] || exit 93
+        [[ "$PWD" == /trees && "$root_fuse" == 1 && "$staging_hidden" == 1 && "$runtime_mounts" == ${runtime ? 7 : 0} ]] || exit 93
         compgen -G '/mnt/pilot-*' >/dev/null && exit 97
         ${device !== "none" ? '[[ "$view" =~ ^[0-9]+:[0-9]+$ ]]' : '[[ "$view" == none ]]'} || exit 94
         echo "VIEW_CHECK $view"

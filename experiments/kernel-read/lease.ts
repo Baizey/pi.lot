@@ -31,12 +31,15 @@ export function idle() {
     assert.equal(live(), 0);
     assert.ok(!descriptors().includes("/dev/pilot_ro"));
     assert.deepEqual(readdirSync("/mnt").filter(name => /^pilot-\d+$/.test(name)), []);
-    assert.doesNotMatch(readFileSync("/proc/self/mountinfo", "utf8"), / - pilot_(?:ro|edit) /);
+    assert.doesNotMatch(readFileSync("/proc/self/mountinfo", "utf8"), / - pilot_(?:ro|edit|runtime) /);
 }
 
-export function acquire(slot: number, mode: "read" | "edit" = "read") {
+const acquireOperation = {read: 1, edit: 6, runtime: 7} as const;
+export type ViewMode = keyof typeof acquireOperation;
+
+export function acquire(slot: number, mode: ViewMode = "read") {
     const source = "/mnt/pilot-" + slot;
-    const fd = transport.request(mode === "edit" ? 6 : 1, slot);
+    const fd = transport.request(acquireOperation[mode], slot);
     assert.equal(fd, 100 + slot, "Guest refused view " + slot + " with result " + fd);
     let connected = true;
     let released = false;

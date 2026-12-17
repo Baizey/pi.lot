@@ -1,4 +1,4 @@
-import {acquire, transport} from "./lease.js";
+import {acquire, transport, type ViewMode} from "./lease.js";
 import {isUtf8} from "node:buffer";
 import {writeSync} from "node:fs";
 import {PassThrough, Writable} from "node:stream";
@@ -31,7 +31,7 @@ export async function withController<T>(
     index: number,
     options: NativeFuseMountOptions,
     run: (signal: AbortSignal, source: string) => Promise<T>,
-    mode: "read" | "edit" = "read",
+    mode: ViewMode = "read",
 ): Promise<T> {
     const view = options.policyView;
     options.signal?.throwIfAborted();

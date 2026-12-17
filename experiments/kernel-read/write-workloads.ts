@@ -117,6 +117,15 @@ const script = String.raw`
     checkout_round
     TIMEFORMAT='CHECKOUT_SECONDS %R'
     for ((i = 0; i < ${rounds}; ++i)); do { time checkout_round; } 2>&1; done
+    # Match the five Git processes and one BusyBox in each worktree
+    # iteration, but do no repository work inside the timed interval.
+    launch_round() {
+        for n in 1 2 3 4 5; do git --version >/dev/null; done
+        busybox true
+    }
+    launch_round
+    TIMEFORMAT='LAUNCH_SECONDS %R'
+    for ((i = 0; i < ${rounds}; ++i)); do { time launch_round; } 2>&1; done
     git status --porcelain
     git ls-files
 `;
@@ -156,10 +165,17 @@ export async function runWriteWorkloads(
                     samples.every(ms => Number.isFinite(ms) && ms > 0));
                 console.log(key, label, JSON.stringify(samples));
             }
-            const times = output.filter(line => line.startsWith("CHECKOUT_SECONDS "));
-            const ms = times.map(line => Math.round(Number(line.slice("CHECKOUT_SECONDS ".length)) * 1000));
-            assert.ok(ms.length === rounds && ms.every(n => Number.isFinite(n) && n > 0));
-            console.log("CHECKOUT_BENCH", label, JSON.stringify(ms));
+            for (const key of ["CHECKOUT", "LAUNCH"]) {
+                const prefix = key + "_SECONDS ";
+                const index = output.findIndex(line => line.startsWith(prefix));
+                assert.ok(index >= 0);
+                const ms = output.splice(index, rounds).map(line => {
+                    assert.ok(line.startsWith(prefix));
+                    return Math.round(Number(line.slice(prefix.length)) * 1000);
+                });
+                assert.ok(ms.length === rounds && ms.every(n => Number.isFinite(n) && n > 0));
+                console.log(key + "_BENCH", label, JSON.stringify(ms));
+            }
             // Check the backing tree after teardown so cached reads cannot mask a lost write.
             const repo = root + "/checkout";
             assert.deepEqual(readdirSync(repo).sort(), [".git", "data", "src"]);
@@ -186,7 +202,7 @@ export async function runWriteWorkloads(
             }
             assert.equal(statSync(root + "/result.txt").mtimeMs, 1700000001000);
             return {
-                output: output.filter(line => !line.startsWith("CHECKOUT_SECONDS ")).join("\n"),
+                output: output.join("\n"),
                 files: readdirSync(root).sort(),
                 draft: readFileSync(root + "/draft name.txt", "utf8"),
                 result: readFileSync(root + "/result.txt", "utf8"),

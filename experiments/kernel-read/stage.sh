@@ -15,6 +15,7 @@ compile() {
 }
 compile guest pilot-guest
 compile io-checks io-checks
+compile runtime-checks runtime-checks
 compile mmap-checks mmap-checks
 compile write-checks write-checks
 compile edit-edges edit-edges

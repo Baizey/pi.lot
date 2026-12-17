@@ -10,6 +10,7 @@ struct pilot_mount {
 	struct pilot_control *control;
 	struct path root;
 	struct path source;
+	bool runtime;
 };
 
 struct pilot_node {

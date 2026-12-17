@@ -25,6 +25,7 @@ struct pilot_source {
 
 static const struct file_operations directory_ops, regular_ops;
 static const struct inode_operations directory_inode_ops, regular_inode_ops, link_ops;
+static struct file_system_type runtime_fs;
 
 /* An absolute name is also a policy key. Never normalize a supplied key. */
 static bool canonical_source(const char *name)
@@ -53,6 +54,14 @@ static bool supported(const struct pilot_mount *mount, const struct path *path, 
 {
 	struct inode *inode = d_inode(path->dentry);
 
+	/* Only the fixed, root-maintained runtime may back code. Check again
+	 * on retained descriptors and faults, not just at initial lookup.
+	 */
+	if (mount->runtime &&
+	    (!uid_eq(inode->i_uid, GLOBAL_ROOT_UID) || (inode->i_mode & 07022) ||
+	     S_ISLNK(inode->i_mode) || (path->mnt->mnt_flags & MNT_NOEXEC) ||
+	     (inode->i_sb->s_iflags & SB_I_NOEXEC)))
+		return false;
 	return path->mnt == mount->source.mnt && path_is_under(path, &mount->source) &&
 		!IS_ENCRYPTED(inode) && (S_ISDIR(inode->i_mode) ||
 			((S_ISREG(inode->i_mode) || (links && S_ISLNK(inode->i_mode))) &&
@@ -237,15 +246,20 @@ int pilot_no_change(struct mnt_idmap *map, struct dentry *d, struct iattr *attrs
  */
 int pilot_permission(struct mnt_idmap *idmap, struct inode *inode, int mask)
 {
+	struct pilot_mount *mount = inode->i_sb->s_fs_info;
 	struct pilot_node *node;
 
 	if (mask & MAY_NOT_BLOCK)
 		return -ECHILD;
 	if ((mask & MAY_WRITE) && sb_rdonly(inode->i_sb))
 		return -EROFS;
-	if ((mask & MAY_EXEC) && !S_ISDIR(inode->i_mode))
-		return -EACCES;
 	node = inode->i_private;
+	if ((mask & MAY_EXEC) && !S_ISDIR(inode->i_mode)) {
+		if (!mount->runtime || !pilot_allowed(inode->i_sb, node->name, PILOT_READ) ||
+		    pilot_current_path(inode))
+			return -EACCES;
+		mask |= MAY_READ;
+	}
 	if (pilot_retired(node) || ((mask & MAY_CHDIR) && pilot_current_path(inode)))
 		return -EACCES;
 	if ((mask & MAY_ACCESS) && (mask & MAY_WRITE) &&
@@ -337,9 +351,14 @@ static int recheck_read(struct inode *inode)
 
 static int permit(struct inode *inode)
 {
+	struct pilot_mount *mount = inode->i_sb->s_fs_info;
 	struct pilot_node *node = inode->i_private;
-	int err = pilot_authorize(inode->i_sb, node->name, PILOT_READ);
+	int err;
 
+	/* The loader must never wait for an interactive approval. */
+	if (mount->runtime)
+		return pilot_allowed(inode->i_sb, node->name, PILOT_READ) ? recheck_read(inode) : -EACCES;
+	err = pilot_authorize(inode->i_sb, node->name, PILOT_READ);
 	return err ? err : recheck_read(inode);
 }
 
@@ -352,14 +371,18 @@ int pilot_permit_file(struct file *file)
 
 int pilot_open(struct inode *inode, struct file *file)
 {
+	struct pilot_mount *mount = inode->i_sb->s_fs_info;
 	struct pilot_node *node = inode->i_private;
 	struct file *lower;
 	bool writing = file->f_mode & FMODE_WRITE;
 	int mask = ACC_MODE(file->f_flags);
 	int err;
 
-	if (file->f_mode & FMODE_EXEC)
-		return -EACCES;
+	if (file->f_mode & FMODE_EXEC) {
+		if (!mount->runtime || !S_ISREG(inode->i_mode) || writing)
+			return -EACCES;
+		mask |= MAY_EXEC | MAY_READ;
+	}
 	if (sb_rdonly(inode->i_sb) && (writing || (file->f_flags & (O_TRUNC | O_CREAT))))
 		return -EROFS;
 	if (!writing && (file->f_flags & O_TRUNC))
@@ -373,11 +396,11 @@ int pilot_open(struct inode *inode, struct file *file)
 	 * Do not pass O_TRUNC or O_CREAT through to the backing open.
 	 */
 	err = pilot_permit_file(file);
-	if (!err && writing)
+	if (!err && (writing || (mask & MAY_EXEC)))
 		err = path_permission(&node->lower, mask);
 	if (err)
 		return err;
-	lower = dentry_open(&node->lower, (file->f_flags & O_ACCMODE) |
+	lower = dentry_open(&node->lower, (file->f_flags & (O_ACCMODE | __FMODE_EXEC)) |
 			    O_NONBLOCK | O_LARGEFILE, current_cred());
 	if (IS_ERR(lower))
 		return PTR_ERR(lower);
@@ -432,8 +455,14 @@ loff_t pilot_seek(struct file *file, loff_t off, int whence)
 static int mapping_access(struct vm_area_struct *vma)
 {
 	struct inode *inode = file_inode(vma->vm_file);
+	struct pilot_mount *mount = inode->i_sb->s_fs_info;
 	struct pilot_node *node = inode->i_private;
 
+	/* Runtime descriptors are strictly read-only. Private ELF data
+	 * relocations change anonymous copies and cannot dirty a file.
+	 */
+	if (mount->runtime)
+		return permit(inode);
 	/* MAYWRITE survives temporary mprotect downgrades. Require the
 	 * original grants even on a read fault in a private writable VMA.
 	 */
@@ -538,6 +567,7 @@ static const struct vm_operations_struct pilot_vm_ops = {
 
 int pilot_mmap(struct file *file, struct vm_area_struct *vma)
 {
+	struct pilot_mount *mount = file_inode(file)->i_sb->s_fs_info;
 	vm_flags_t access = vma->vm_flags & VM_ACCESS_FLAGS;
 	vm_flags_t clear = VM_MAYEXEC;
 	int err;
@@ -545,13 +575,26 @@ int pilot_mmap(struct file *file, struct vm_area_struct *vma)
 	/* Only core VM copy-on-write. No writable shared PTE or lower page
 	 * is ever installed. Read-only mappings cannot upgrade later.
 	 */
-	if (access == VM_READ)
+	if (access == VM_READ) {
 		clear |= VM_MAYWRITE;
-	else if (access != (VM_READ | VM_WRITE) ||
-		 !(vma->vm_flags & VM_MAYWRITE) ||
-		 (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) ||
-		 !(file->f_mode & FMODE_WRITE) || !(file->f_mode & FMODE_READ))
+	} else if (mount->runtime) {
+		if ((vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) ||
+		    !(file->f_mode & FMODE_READ) || (file->f_mode & FMODE_WRITE))
+			return -EACCES;
+		/* Do not let mprotect turn an executable page writable or
+		 * a private relocation into code. Neither view of /trees
+		 * can enter this branch.
+		 */
+		if (access == (VM_READ | VM_EXEC))
+			clear = VM_MAYWRITE;
+		else if (access != (VM_READ | VM_WRITE))
+			return -EACCES;
+	} else if (access != (VM_READ | VM_WRITE) ||
+		   !(vma->vm_flags & VM_MAYWRITE) ||
+		   (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) ||
+		   !(file->f_mode & FMODE_WRITE) || !(file->f_mode & FMODE_READ)) {
 		return -EACCES;
+	}
 	vm_flags_mod(vma, VM_DONTEXPAND | VM_DONTDUMP, clear);
 	err = mapping_access(vma);
 	if (err)
@@ -627,7 +670,10 @@ static int fill(struct super_block *sb, void *data, int silent)
 		return -ENOMEM;
 	sb->s_fs_info = mount;
 	/* mount_nodev carries the validated mode into this superblock. */
-	sb->s_iflags |= SB_I_NOEXEC | SB_I_NODEV | SB_I_NOIDMAP;
+	mount->runtime = sb->s_type == &runtime_fs;
+	sb->s_iflags |= SB_I_NODEV | SB_I_NOIDMAP;
+	if (!mount->runtime)
+		sb->s_iflags |= SB_I_NOEXEC;
 	sb->s_magic = 0x50494c54;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_op = &super_ops;
@@ -693,6 +739,8 @@ static struct dentry *pilot_mount_tree(struct file_system_type *type, int flags,
 			return ERR_PTR(-EPERM);
 	} else if (!(flags & SB_RDONLY)) {
 		return ERR_PTR(-EROFS);
+	} else if (type == &runtime_fs && strcmp(source, "/usr")) {
+		return ERR_PTR(-EPERM);
 	}
 	return mount_nodev(type, flags, &params, fill);
 }
@@ -707,6 +755,11 @@ static struct file_system_type edit_fs = {
 	.mount = pilot_mount_tree, .kill_sb = unmount,
 };
 
+static struct file_system_type runtime_fs = {
+	.owner = THIS_MODULE, .name = "pilot_runtime",
+	.mount = pilot_mount_tree, .kill_sb = unmount,
+};
+
 static int __init start(void)
 {
 	int err = pilot_control_start();
@@ -714,18 +767,25 @@ static int __init start(void)
 	if (err)
 		return err;
 	err = register_filesystem(&pilot_fs);
-	if (!err) {
-		err = register_filesystem(&edit_fs);
-		if (err)
-			unregister_filesystem(&pilot_fs);
-	}
 	if (err)
-		pilot_control_stop();
+		goto stop_control;
+	err = register_filesystem(&edit_fs);
+	if (err)
+		goto remove_read;
+	err = register_filesystem(&runtime_fs);
+	if (!err)
+		return 0;
+	unregister_filesystem(&edit_fs);
+remove_read:
+	unregister_filesystem(&pilot_fs);
+stop_control:
+	pilot_control_stop();
 	return err;
 }
 
 static void __exit stop(void)
 {
+	unregister_filesystem(&runtime_fs);
 	unregister_filesystem(&edit_fs);
 	unregister_filesystem(&pilot_fs);
 	pilot_control_stop();

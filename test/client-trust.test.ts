@@ -13,7 +13,7 @@ import {
 } from "../src/policy/network/trust/ClientTrustAdapters.js";
 import {ClientTrust} from "../src/policy/network/trust/ClientTrust.js";
 import {TlsCertificateAuthority} from "../src/policy/network/TlsCertificateAuthority.js";
-import {JAVA_TRUST_STORE_PASSWORD} from "../src/policy/network/trust/JavaTrustStore.js";
+import {createJavaTrustStore, JAVA_TRUST_STORE_PASSWORD} from "../src/policy/network/trust/JavaTrustStore.js";
 
 const JAVA_TRUSTED_KEY_USAGE_OID = "2.16.840.1.113894.746875.1.1";
 const ANY_EXTENDED_KEY_USAGE_OID = "2.5.29.37.0";
@@ -127,6 +127,31 @@ test("client trust materializes a read-only PEM bundle and Java trusted-certific
     } finally {
         rmSync(workspace, {recursive: true, force: true});
     }
+});
+
+test("Java trust reuses only identical certificate bags and authenticates each new store", async (t) => {
+    const host = readFileSync(new URL("./fixtures/pilot-test-ca.pem", import.meta.url), "utf8");
+    const command = (await TlsCertificateAuthority.create()).certificatePem;
+    const first = createJavaTrustStore(host + "\n" + command);
+    const parse = t.mock.method(forge.asn1, "fromDer");
+    const again = createJavaTrustStore(command + "\n" + host + "\n" + command);
+    const rotated = createJavaTrustStore(host, "new-password");
+    const repeated = createJavaTrustStore(host, "new-password");
+    assert.equal(parse.mock.callCount(), 0);
+    parse.mock.restore();
+    assert.deepEqual(again.aliases, [...first.aliases].reverse());
+    assert.deepEqual(rotated.aliases, first.aliases.slice(0, 1));
+    assert.notDeepEqual(repeated.bytes, rotated.bytes);
+    const read = (password: string) => forge.pkcs12.pkcs12FromAsn1(
+        forge.asn1.fromDer(rotated.bytes.toString("binary")), password,
+    );
+    assert.throws(() => read(JAVA_TRUST_STORE_PASSWORD), /MAC/);
+    const bags = read("new-password").getBags({bagType: forge.pki.oids.certBag})[forge.pki.oids.certBag];
+    assert.equal(bags?.length, 1);
+    assert.equal(bags?.[0]?.cert?.serialNumber, forge.pki.certificateFromPem(host).serialNumber);
+    assert.throws(() => createJavaTrustStore(host + "\n-----BEGIN CERTIFICATE-----BQ A=-----END CERTIFICATE-----"),
+        /invalid DER certificate/);
+    assert.throws(() => createJavaTrustStore(""), /requires at least one/);
 });
 
 test("client trust re-reads changed host roots and deduplicates the current command's CAs", async (t) => {

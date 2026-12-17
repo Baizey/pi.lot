@@ -20,6 +20,7 @@ async function sample() {
         for (const helper of helpers) resolveNativeExecutable(helper);
         const verified = performance.now();
         const ca = await TlsCertificateAuthority.create();
+        const signed = performance.now();
         const trust = await ClientTrust.create({runtimeDirectory, interceptionCa: ca.certificatePem});
         const ready = performance.now();
         await ca.secureContext("first.test");
@@ -29,6 +30,8 @@ async function sample() {
         return {
             roots: trust.javaTrustStoreAliases.length,
             verification: verified - start,
+            authority: signed - verified,
+            clientTrust: ready - signed,
             trustSetup: ready - verified,
             setup: ready - start,
             firstTlsContext: first - ready,
@@ -48,7 +51,7 @@ for (let i = -warmups; i < samples; i++) {
 const helperBytes = helpers.reduce((total, name) => total + statSync(resolveNativeExecutable(name)).size, 0);
 console.log({node: process.version, samples, warmups, extraHosts, helperBytes, roots: results[0].roots});
 for (const metric of [
-    "verification", "trustSetup", "setup", "firstTlsContext", "setupWithFirstTlsContext", "perAdditionalHost",
+    "verification", "authority", "clientTrust", "trustSetup", "setup", "firstTlsContext", "setupWithFirstTlsContext", "perAdditionalHost",
 ] as const) {
     const times = results.map((result) => result[metric]).sort((a, b) => a - b);
     const percentile = (fraction: number) => times[Math.ceil(samples * fraction) - 1].toFixed(2);

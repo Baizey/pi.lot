@@ -12,7 +12,7 @@ import {ManagedChildProcess, type ManagedChildProcessOptions} from "../src/runti
 import {ApprovalWaitScope} from "../src/runtime/ApprovalWaitScope.js";
 
 const stalledStages = [
-    "network sandbox worker", "configure gateway links and IPv4 address", "TCP gateway ingress", "network queue helper", "slirp4netns",
+    "network sandbox worker", "configure gateway links and addresses", "TCP gateway ingress", "network queue helper", "slirp4netns",
 ] as const;
 type StalledStage = typeof stalledStages[number];
 type Cancellation = "abort" | "timeout";
@@ -51,19 +51,30 @@ test("network runtime launches all three verified Rust helpers from this extensi
     await checkCancellation(t, "network queue helper", "abort");
 });
 
-for (const failure of ["delivery", "command"] as const) {
+for (const failure of ["delivery", "command", "last route"] as const) {
     test(`ip batch ${failure} failure stops setup before the worker can run`, async (t) => {
         const originalSpawn = ManagedChildProcess.spawn;
         const processes: ManagedChildProcess[] = [];
         let released = false;
         t.mock.method(ManagedChildProcess, "spawn", (options: ManagedChildProcessOptions) => {
             const worker = options.name === "network sandbox worker";
+            const gateway = options.name === "configure gateway links and addresses";
+            let script = 'read -r first && read -r second || exit 99; while read -r extra; do :; done; '
+                + 'echo "Command failed -:2" >&2; exit 1';
+            if (failure === "last route") {
+                script = gateway ? "while read -r line; do :; done" : [
+                    'while read -r line; do last="$line"; done',
+                    'test "$last" = "route add ::/0 via fd42:7069::1 dev pi-work0" || exit 99',
+                    'echo "Command failed -:6" >&2',
+                    'exit 1',
+                ].join("\n");
+            }
             const child = originalSpawn({
                 ...options,
                 command: worker ? process.execPath : "/bin/sh",
                 arguments: worker
                     ? ["-e", 'require("node:fs").writeSync(3, JSON.stringify({"child-pid":process.pid,"mnt-namespace":1})+"\\n");setInterval(() => {}, 1000);']
-                    : ["-c", 'read -r first && read -r second || exit 99; while read -r extra; do :; done; echo "Command failed -:2" >&2; exit 1'],
+                    : ["-c", script],
             });
             processes.push(child);
             if (worker) {
@@ -83,8 +94,9 @@ for (const failure of ["delivery", "command"] as const) {
                 timeoutSeconds: 10,
                 decide: () => NetworkDecision.DENY,
             }), failure === "delivery" ? /failed to write batch/
-                : /configure gateway links and IPv4 address failed: exit code 1.*Command failed -:2/);
-            assert.equal(processes.length, 2, "no later setup command may run after a partial batch");
+                : failure === "last route" ? /configure worker links, addresses and routes failed: exit code 1.*Command failed -:6/
+                : /configure gateway links and addresses failed: exit code 1.*Command failed -:2/);
+            assert.equal(processes.length, failure === "last route" ? 3 : 2, "no later setup command may run after a partial batch");
             assert.equal(released, false);
             for (const child of processes) assert.ok(!child.pid || !isRunning(child.pid));
         } finally {
@@ -351,7 +363,7 @@ async function checkCancellation(
         assert.ok(Date.now() - cancelledAt < 6000);
         assert.ok(runtimeDirectory);
         assert.equal(existsSync(runtimeDirectory), false, "runtime files should be removed");
-        if (stage === "configure gateway links and IPv4 address") {
+        if (stage === "configure gateway links and addresses") {
             assert.deepEqual(namespaceTargets, new Set([gatewayPid]));
             assert.equal(ipCalls.length, 1, "no further setup after cancellation");
             const helper = processes[1];
@@ -380,13 +392,12 @@ async function checkCancellation(
 function assertIpSetup(calls: IpCall[], gatewayPid: number, workerPid: number, gatewayConfigured: boolean): void {
     const topology: IpCall[] = [
         [gatewayPid, "-batch -", `link add pi-gate0 type veth peer name pi-work0 netns ${workerPid}\n`
-            + "link set lo up\naddress add 10.200.0.1/30 dev pi-gate0\n"],
-        [gatewayPid, "-6 address add fd42:7069::1/64 dev pi-gate0 nodad", ""],
-        [gatewayPid, "link set pi-gate0 up", ""],
-        [workerPid, "-batch -", "link set lo up\naddress add 10.200.0.2/30 dev pi-work0\n"],
-        [workerPid, "-6 address add fd42:7069::2/64 dev pi-work0 nodad", ""],
-        [workerPid, "-batch -", "link set pi-work0 up\nroute add default via 10.200.0.1 dev pi-work0\n"],
-        [workerPid, "-6 route add default via fd42:7069::1 dev pi-work0", ""],
+            + "link set lo up\naddress add 10.200.0.1/30 dev pi-gate0\n"
+            + "address add fd42:7069::1/64 dev pi-gate0 nodad\nlink set pi-gate0 up\n"],
+        [workerPid, "-batch -", "link set lo up\naddress add 10.200.0.2/30 dev pi-work0\n"
+            + "address add fd42:7069::2/64 dev pi-work0 nodad\nlink set pi-work0 up\n"
+            + "route add 0.0.0.0/0 via 10.200.0.1 dev pi-work0\n"
+            + "route add ::/0 via fd42:7069::1 dev pi-work0\n"],
     ];
     if (gatewayConfigured) {
         const rule = "rule add priority 100 fwmark 0x50490006 table 100\n";

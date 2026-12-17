@@ -15,9 +15,15 @@ export type JavaTrustStore = {
 };
 
 type TrustCertificate = {
-    der: string;
+    bag: forge.asn1.Asn1;
     alias: string;
 };
+
+// Only retain the previous call's small public certificate bags. Membership,
+// ordering, the MAC and its salt are derived anew for every store.
+const MAX_CACHED_CERTIFICATES = 256;
+const MAX_CACHED_DER_BYTES = 4096;
+let previousBags = new Map<string, TrustCertificate>();
 
 export function createJavaTrustStore(
     certificateBundlePem: string,
@@ -30,7 +36,7 @@ export function createJavaTrustStore(
         forge.asn1.Class.UNIVERSAL,
         forge.asn1.Type.SEQUENCE,
         true,
-        certificates.map(certificateSafeBag),
+        certificates.map(({bag}) => bag),
     );
     const authenticatedSafe = forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SEQUENCE, true, [
         dataContentInfo(forge.asn1.toDer(safeContents).getBytes()),
@@ -54,30 +60,41 @@ export function createJavaTrustStore(
 
 function parseTrustCertificates(certificateBundlePem: string): TrustCertificate[] {
     const unique = new Map<string, TrustCertificate>();
+    const nextBags = new Map<string, TrustCertificate>();
     for (const match of certificateBundlePem.matchAll(CERTIFICATE_PATTERN)) {
         const encoded = match[1]?.replace(/\s/g, "");
         if (!encoded) throw new Error("client trust bundle contains an empty PEM certificate");
         const derBuffer = Buffer.from(encoded, "base64");
         const der = derBuffer.toString("binary");
-        try {
-            const certificate = forge.asn1.fromDer(der);
-            if (
-                certificate.tagClass !== forge.asn1.Class.UNIVERSAL
-                || certificate.type !== forge.asn1.Type.SEQUENCE
-                || !certificate.constructed
-            ) {
-                throw new Error("X.509 certificate is not an ASN.1 sequence");
-            }
-        } catch (error) {
-            throw new Error("client trust bundle contains an invalid DER certificate", {cause: error});
+        if (unique.has(der)) continue;
+        const certificate = previousBags.get(der) ?? parseCertificate(der);
+        unique.set(der, certificate);
+        if (nextBags.size < MAX_CACHED_CERTIFICATES && der.length <= MAX_CACHED_DER_BYTES) {
+            nextBags.set(der, certificate);
         }
-        const fingerprint = createHash("sha256").update(derBuffer).digest("hex");
-        unique.set(fingerprint, {der, alias: `pilot-ca-${fingerprint}`});
     }
+    previousBags = nextBags;
     return [...unique.values()];
 }
 
-function certificateSafeBag(certificate: TrustCertificate): forge.asn1.Asn1 {
+function parseCertificate(der: string): TrustCertificate {
+    try {
+        const certificate = forge.asn1.fromDer(der);
+        if (
+            certificate.tagClass !== forge.asn1.Class.UNIVERSAL
+            || certificate.type !== forge.asn1.Type.SEQUENCE
+            || !certificate.constructed
+        ) {
+            throw new Error("X.509 certificate is not an ASN.1 sequence");
+        }
+    } catch (error) {
+        throw new Error("client trust bundle contains an invalid DER certificate", {cause: error});
+    }
+    const alias = `pilot-ca-${createHash("sha256").update(der, "binary").digest("hex")}`;
+    return {alias, bag: certificateSafeBag(der, alias)};
+}
+
+function certificateSafeBag(der: string, alias: string): forge.asn1.Asn1 {
     return forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SEQUENCE, true, [
         oid(forge.pki.oids.certBag),
         forge.asn1.create(forge.asn1.Class.CONTEXT_SPECIFIC, 0, true, [
@@ -88,12 +105,12 @@ function certificateSafeBag(certificate: TrustCertificate): forge.asn1.Asn1 {
                         forge.asn1.Class.UNIVERSAL,
                         forge.asn1.Type.OCTETSTRING,
                         false,
-                        certificate.der,
+                        der,
                     ),
                 ]),
             ]),
         ]),
-        trustedCertificateAttributes(certificate.alias),
+        trustedCertificateAttributes(alias),
     ]);
 }
 

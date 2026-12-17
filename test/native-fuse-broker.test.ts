@@ -47,8 +47,9 @@ function dead(pid: number): boolean {
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return true; throw error; }
 }
 
-test("FUSE broker stops and reaps blocked workers and kills workers on parent death", {timeout: 10_000}, async () => {
+test("FUSE broker stops and reaps blocked workers and kills workers on parent death", {timeout: 10_000}, async (t) => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "pilot-fuse-broker-"));
+    t.after(() => rmSync(directory, {recursive: true, force: true}));
     const endpoint = path.join(directory, "controller.sock");
     const sockets: Socket[] = [];
     const received: string[] = [];
@@ -101,6 +102,5 @@ test("FUSE broker stops and reaps blocked workers and kills workers on parent de
         if (worker && !dead(worker)) { try { process.kill(worker, "SIGKILL"); } catch {} }
         for (const socket of sockets) socket.destroy();
         await new Promise<void>((resolve) => server.close(() => resolve()));
-        rmSync(directory, {recursive: true, force: true});
     }
 });

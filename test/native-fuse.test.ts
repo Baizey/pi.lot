@@ -25,6 +25,7 @@ import {
     PolicyResponse,
 } from "../src/policy/types.js";
 import {runNativeFuseSandboxedCommand} from "../src/policy/path/native/native-fuse-runner.js";
+import {ManagedChildProcess, type ManagedChildProcessOptions} from "../src/runtime/ManagedChildProcess.js";
 import type {PolicyDaoInterface} from "../src/storage/PolicyDao.js";
 import {RevocableReadPolicy} from "./fixtures/RevocableReadPolicy.js";
 
@@ -467,11 +468,61 @@ test("native FUSE reports known policy denials with the standard message", async
     }
 });
 
+for (const stage of ["spawn", "ready byte"]) {
+    test(`native FUSE aborts during mount startup at ${stage} and reaps the daemon`, async (t) => {
+        const workspace = mkdtempSync(path.join(os.tmpdir(), "pi-native-fuse-startup-"));
+        t.after(() => rmSync(workspace, {recursive: true, force: true}));
+        const runtime = new PolicyRuntime(AGENT, policyDao(), decisionFlow());
+        const view = runtime.beginNativeFilesystemToolCall(AGENT, {toolName: "native-fuse-test"});
+        t.after(() => view.close());
+        const controller = new AbortController();
+        const spawn = ManagedChildProcess.spawn;
+        let daemonPid: number | undefined;
+        let directory: string | undefined;
+        let abortedAt: number | undefined;
+        let workerStarted = false;
+        t.mock.method(ManagedChildProcess, "spawn", (options: ManagedChildProcessOptions) => {
+            const child = spawn(options);
+            if (options.name === "native FUSE sandbox worker") workerStarted = true;
+            if (options.name === "native FUSE daemon") {
+                daemonPid = child.pid;
+                directory = options.arguments?.[1];
+                const abort = () => {
+                    abortedAt = performance.now();
+                    controller.abort();
+                };
+                // At the ready byte, the mount is live but the runner hasn't observed it yet.
+                if (stage === "spawn") abort();
+                else child.readable(3)!.once("data", abort);
+            }
+            return child;
+        });
+        await assert.rejects(runNativeFuseSandboxedCommand({
+            command: ["/bin/true"], cwd: workspace, policyView: view, signal: controller.signal,
+        }), /aborted/);
+        assert.ok(abortedAt && performance.now() - abortedAt < 2_000);
+        assert.equal(workerStarted, false);
+        assert.ok(daemonPid && directory);
+        assert.equal(existsSync(`/proc/${daemonPid}`), false);
+        assert.equal(existsSync(directory), false);
+    });
+}
+
 test("native FUSE aborts a pending policy miss and leaves the filesystem unchanged", async () => {
     const workspace = mkdtempSync(path.join(os.tmpdir(), "pi-native-fuse-abort-"));
     const target = path.join(workspace, "pending.txt");
+    const controller = new AbortController();
+    let abortedAt: number | undefined;
     const pendingFlow: QueuedPolicyApproval = {
-        resolveQueuedPolicy: () => new Promise(() => undefined),
+        resolveQueuedPolicy: (uri, access) => {
+            assert.equal(uri, target);
+            assert.equal(access, PolicyAccessType.FS_WRITE);
+            setImmediate(() => {
+                abortedAt = performance.now();
+                controller.abort();
+            });
+            return new Promise(() => undefined);
+        },
     };
     // This deliberately non-cooperative flow outlives source cancellation. Keep its real
     // watchdog short so the test process does not wait for the production 300-second deadline.
@@ -480,9 +531,6 @@ test("native FUSE aborts a pending policy miss and leaves the filesystem unchang
         {userApprovalTimeoutMilliseconds: 1_000},
     );
     const view = runtime.beginNativeFilesystemToolCall(AGENT, {toolName: "native-fuse-test"});
-    const controller = new AbortController();
-    const started = performance.now();
-    const timeout = setTimeout(() => controller.abort(), 100);
 
     try {
         await assert.rejects(
@@ -496,9 +544,8 @@ test("native FUSE aborts a pending policy miss and leaves the filesystem unchang
             /aborted/,
         );
         assert.equal(existsSync(target), false);
-        assert.equal(performance.now() - started < 2_000, true);
+        assert.ok(abortedAt && performance.now() - abortedAt < 2_000);
     } finally {
-        clearTimeout(timeout);
         view.close();
         rmSync(workspace, {recursive: true, force: true});
     }

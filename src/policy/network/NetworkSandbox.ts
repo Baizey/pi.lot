@@ -102,6 +102,7 @@ export type NetworkRunOptions = {
   cwd: string;
   mediatedHostRoot?: string;
   kernelSearch?: KernelSearchMount;
+  timeoutRemainingMs?: number;
   env?: NodeJS.ProcessEnv;
   dnsUpstream?: {address: string; port: number};
   additionalUpstreamCa?: string;
@@ -883,7 +884,7 @@ class NetworkSandboxRunner {
         this.timedOut = true;
         this.decisionAbort.abort();
         this.terminate();
-      }, this.options.timeoutSeconds * 1000);
+      }, this.options.timeoutRemainingMs ?? this.options.timeoutSeconds * 1000);
     }
   }
 

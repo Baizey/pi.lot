@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {constants} from "node:fs";
-import {link, lstat, mkdir, readFile, readdir, readlink, rm, stat, statfs, symlink, writeFile} from "node:fs/promises";
+import {chmod, link, lstat, mkdir, readFile, readdir, readlink, rm, stat, statfs, symlink, writeFile} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, {after, before} from "node:test";
@@ -458,14 +458,42 @@ test("readdir filters the hidden subtree boundary, not denied visible children o
         const policies = [policy(directory), policy(path.join(directory, "denied-child"), PolicyResponse.DENIED, PolicyResponse.DENIED)];
         const result = await probe(directory, policies, "names", directory);
         assert.equal(result.result, 0);
-        assert.equal(result.nameOnly, true);
-        assert.deepEqual(result.names.sort(), [".", "..", "denied-child", "hidden-sibling", "policy.snapshot", "visible-alias"].sort());
+        assert.equal(result.typesOnly, true);
+        assert.deepEqual(result.names.slice().sort(), [".", "..", "denied-child", "hidden-sibling", "policy.snapshot", "visible-alias"].sort());
+        assert.equal(result.types[result.names.indexOf("visible-alias")], constants.S_IFLNK);
+        assert.equal(result.types[result.names.indexOf("hidden-sibling")], constants.S_IFREG);
         assert.deepEqual(result.denials, []);
         assert.equal(await readFile(path.join(directory, "hidden", "secret"), "utf8"), "secret");
         const denied = await probe(directory, [policy(directory, PolicyResponse.DENIED)], "names", directory);
         assert.equal(denied.result, -errno.EACCES);
         assertDenied(denied, directory, NativeFilesystemAccess.READ);
         assert.deepEqual(denied.names, []);
+    });
+});
+
+test("readdir falls back to names when directory search permission is revoked", async (t) => {
+    await withFixture(async (directory) => {
+        const target = path.join(directory, "listed");
+        const child = path.join(target, "child");
+        await mkdir(target);
+        await mkdir(child);
+        const list = () => probe(directory, [policy(directory)], "names", target);
+        const before = await list();
+        assert.equal(before.types[before.names.indexOf("child")], constants.S_IFDIR);
+        try {
+            await chmod(target, 0o400);
+            if (await lstat(child).then(() => true, error => {
+                assert.equal(error.code, "EACCES");
+                return false;
+            })) return t.skip("Process can bypass directory search permissions");
+            const result = await list();
+            assert.equal(result.result, 0);
+            assert.deepEqual(result.names.sort(), [".", "..", "child"]);
+            assert.equal(result.typesOnly, true);
+            assert.deepEqual(result.types, [0, 0, 0]);
+        } finally {
+            await chmod(target, 0o700);
+        }
     });
 });
 
@@ -594,7 +622,8 @@ type ProbeResult = {
     position: number;
     flushResult: number;
     dataResult: number;
-    nameOnly: boolean;
+    typesOnly: boolean;
+    types: number[];
     names: string[];
     denials: NativeFilesystemPolicyMiss[];
 };

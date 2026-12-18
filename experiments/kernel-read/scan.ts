@@ -1,9 +1,10 @@
 // Bundle this entry directly, without the experimental import redirects. The
 // stock bundle uses the same entry and checkpoint with the base commit's src.
 import assert from "node:assert/strict";
+import {createHook} from "node:async_hooks";
 import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {closeSync, lstatSync, openSync, readFileSync, readSync, rmSync, statfsSync, symlinkSync} from "node:fs";
+import {closeSync, lstatSync, openSync, readFileSync, readSync, rmSync, statfsSync, symlinkSync, writeSync} from "node:fs";
 import {createRequire} from "node:module";
 import {mock} from "node:test";
 import {
@@ -20,13 +21,19 @@ import {SqliteDatabase} from "../../src/storage/sqlite.js";
 import {BashTool} from "../../src/tools/builtin/BashTool.js";
 import {ToolDisplayRows} from "../../src/tui/tool/ToolDisplayRows.js";
 import {checkpoint} from "./checkpoint.js";
+import {checkMutation, runDirty, runMutableProbe, seedDirtyPolicies} from "./mutable.js";
 
 const label = process.argv[2];
 const rounds = Number(process.argv[3] ?? 2);
 assert.ok(["stock", "auto", "checks", "off", "raw"].includes(label));
 assert.ok(Number.isSafeInteger(rounds) && rounds > 0);
 assert.equal(process.getuid?.(), 1000);
-const cwd = "/trees";
+const workload = process.argv[4] ?? "frozen";
+assert.ok(["frozen", "changes", "dirty", "mutable", "live"].includes(workload));
+const cwd = workload === "frozen" ? "/trees" : "/trees/edit";
+const input = workload === "frozen" ? "/trees/large" : cwd;
+const expectedHash = "bd427141fd67acb320fc3987d16eb4c59018053526ce83e5cd78982d9cf3e898";
+const digest = (lines: string[]) => createHash("sha256").update(lines.sort().join("\n") + "\n").digest("hex");
 const sessionManager: ExtensionToolContext["sessionManager"] = SessionManager.inMemory(cwd);
 const ctx = {cwd, sessionManager, hasUI: false} as ExtensionToolContext;
 const searches = {
@@ -45,7 +52,7 @@ const observer = mock.method(ManagedChildProcess, "spawn", (options: Parameters<
         const args = options.arguments!;
         const root = args.indexOf("--bind");
         assert.ok(root >= 0 && args[root + 2] === "/" && statfsSync(args[root + 1]).type === 0x65735546);
-        const views = args.flatMap((arg, i) => arg === "/trees/large" ? [i] : []);
+        const views = args.flatMap((arg, i) => arg === input && args[i - 1] !== "--chdir" ? [i] : []);
         assert.ok(views.length <= 1);
         for (const i of views) {
             assert.equal(args[i - 2], "--ro-bind");
@@ -73,9 +80,9 @@ async function exercise(tool: ToolDefinition | ReturnType<typeof createBashToolD
     const broker = runtime?.nativeFuseSessionBroker;
     const pid = broker?.pid;
     let id = 0;
-    function execute(command: string, signal = AbortSignal.timeout(90_000), update?: Parameters<ToolDefinition["execute"]>[3]) {
+    function execute(command: string, signal = AbortSignal.timeout(90_000), update?: Parameters<ToolDefinition["execute"]>[3], timeout?: number) {
         launches.length = 0;
-        const params = {command, purpose: "Verify repository scans"};
+        const params = {command, purpose: "Verify repository scans", timeout};
         return tool.execute("scan-" + ++id, params, signal, update, ctx);
     }
     async function run(command: string, accelerated = false, exit = 0) {
@@ -95,16 +102,108 @@ async function exercise(tool: ToolDefinition | ReturnType<typeof createBashToolD
     }
 
     await run("true"); // Establish session-scoped policy files.
+    if (workload === "dirty") return runDirty(label, run);
+    if (workload === "changes") {
+        checkGrant = checkMutation;
+        try {
+            return await runMutableProbe(label, run);
+        } finally {
+            checkGrant = undefined;
+        }
+    }
     const clean = checkpoint();
+    if (workload === "live") {
+        // This compound command must stay on FUSE. Time the actual traversal
+        // inside one Bash call to exclude sandbox setup and teardown.
+        const walk = await run("LC_ALL=C; set -o pipefail; TIMEFORMAT='%R'; " +
+            "for i in 0 1 2 3; do { time find large -type f -name '*.ts' -print | wc -l; } 2>&1 || exit 1; done");
+        const rows = walk.output.trim().split("\n");
+        assert.equal(rows.length, 8, walk.output);
+        for (let round = 0; round < 4; ++round) {
+            assert.equal(rows[2 * round].trim(), "4130");
+            const seconds = rows[2 * round + 1];
+            assert.match(seconds, /^\d+\.\d+$/);
+            console.log("WALK_BENCH " + JSON.stringify({label, round, ms: Math.round(Number(seconds) * 1000)}));
+        }
+        await clean();
+        // Change just one byte after Bash starts streaming real matches.
+        // Either complete version can be observed, depending on walk order.
+        const suffix = "/large/p1/active-writer.ts";
+        const before = "NetworkDecision active-writer A";
+        const after = "NetworkDecision active-writer B";
+        const fd = openSync(cwd + suffix, "wx", 0o600);
+        let changed = false;
+        let source: string | undefined;
+        checkGrant = mount => { source = mount; };
+        try {
+            writeSync(fd, before + "\n");
+            const result = await execute(searches.grep, undefined, update => {
+                if (changed || !update.content.some(c => c.type === "text" && c.text.includes("NetworkDecision"))) return;
+                changed = true;
+                assert.equal(writeSync(fd, "B", before.length - 1), 1);
+                if (source) assert.equal(readFileSync(source + suffix, "utf8"), after + "\n");
+            });
+            assert.ok(changed);
+            assert.deepEqual(launches, broker ? [label === "auto"] : []);
+            const data = result.structuredContent;
+            assert.ok(data && typeof data === "object" && "output" in data && typeof data.output === "string");
+            assert.ok(data.exit_code === 0 && !data.truncated);
+            consumeLog(result.details, data.output);
+            const lines = data.output.trimEnd().split("\n");
+            const stable = lines.filter(line => line !== before && line !== after);
+            assert.equal(lines.length, 1091);
+            assert.equal(stable.length, 1090);
+            assert.equal(digest(stable), expectedHash);
+            assert.equal(readFileSync(cwd + suffix, "utf8"), after + "\n");
+        } finally {
+            checkGrant = undefined;
+            closeSync(fd);
+            rmSync(cwd + suffix);
+        }
+        return clean();
+    }
+    if (workload === "mutable" && label === "auto") {
+        const client = createRequire(import.meta.url)("/usr/local/lib/pilot/scan-client.node");
+        const validation = client.validate(cwd, ".");
+        validation.cancel();
+        validation.cancel();
+        assert.equal(await validation, false);
+        validation.cancel();
+        assert.equal(await client.validate("/tmp", "."), false);
+        assert.equal(await client.validate(cwd + "/../edit", "."), false);
+        assert.equal(await client.validate(cwd + "\0ignored", "."), false);
+        await clean();
+        assert.equal(await client.validate(cwd, "../edit"), false);
+        assert.equal(await client.validate(cwd, "large/p1/package.json"), false);
+        const file = await run('/usr/bin/grep -rF -- \'"name": "pilot"\' large/p1/package.json');
+        assert.match(file.output, /"name": "pilot"/);
+        await clean();
+        const abort = new AbortController();
+        const hook = createHook({init(_id, type) {
+            if (type === "pilot:scan") queueMicrotask(() => abort.abort());
+        }}).enable();
+        try {
+            await assert.rejects(execute(searches.grep, abort.signal), /Command aborted/);
+            assert.ok(abort.signal.aborted);
+            assert.deepEqual(launches, []);
+        } finally {
+            hook.disable();
+        }
+        await clean();
+        await assert.rejects(execute(searches.grep, undefined, undefined, 0.001), /timed out after 0.001 seconds/);
+        assert.deepEqual(launches, []);
+        await clean();
+        console.log("PASS mutable cancellation and command timeout before launch");
+    }
     async function measure(program: keyof typeof searches, round: number, accelerated: boolean) {
         const {ms, output, details} = await run(searches[program], accelerated);
         consumeLog(details, output);
         const lines = output.trimEnd().split("\n");
-        const sha256 = createHash("sha256").update(lines.sort().join("\n") + "\n").digest("hex");
+        const sha256 = digest(lines);
         assert.equal(lines.length, 1090);
-        assert.equal(sha256, "bd427141fd67acb320fc3987d16eb4c59018053526ce83e5cd78982d9cf3e898");
+        assert.equal(sha256, expectedHash);
         await clean();
-        if (label !== "checks") console.log("SCAN_BENCH " + JSON.stringify({label, program, round, ms, lines: lines.length, sha256}));
+        if (label !== "checks") console.log("SCAN_BENCH " + JSON.stringify({workload, label, program, round, ms, lines: lines.length, sha256}));
     }
 
     if (label !== "checks") {
@@ -144,12 +243,12 @@ async function exercise(tool: ToolDefinition | ReturnType<typeof createBashToolD
     const probe = 'grep -rF -- \'"name": "pilot"\' large/p1/package.json';
     const expected = (await run(probe, true)).output;
     assert.match(expected, /"name": "pilot"/);
-    // The normal interactive defaults must leave the entire worker on FUSE.
+    // Interactive write and mapped writeback defaults cannot widen a search.
     for (const area of [PolicyArea.fs_write, PolicyArea.fs_mmap_paths]) {
         runtime.policyRuntime.setDefaultResponse(area, PolicyFallbackResponse.ask_user);
     }
     try {
-        assert.equal((await run(probe)).output, expected);
+        assert.equal((await run(probe, true)).output, expected);
     } finally {
         for (const area of [PolicyArea.fs_write, PolicyArea.fs_mmap_paths]) {
             runtime.policyRuntime.setDefaultResponse(area, PolicyFallbackResponse.deny);
@@ -201,15 +300,17 @@ async function exercise(tool: ToolDefinition | ReturnType<typeof createBashToolD
     const create = TlsCertificateAuthority.create;
     const change = mock.method(TlsCertificateAuthority, "create", () => {
         assert.match(readFileSync("/proc/self/mountinfo", "utf8"), / - pilot_ro \/trees\/large ro/);
-        runtime.policyRuntime.setDefaultResponse(PolicyArea.fs_mmap_paths, PolicyFallbackResponse.ask_user);
+        runtime.policyRuntime.setDefaultResponse(PolicyArea.fs_read, PolicyFallbackResponse.deny);
         return create();
     });
     try {
-        assert.equal((await run(probe)).output, expected);
+        const denied = await run(probe, false, 2);
+        assert.match(denied.output, /FS_READ/);
+        assert.doesNotMatch(denied.output, /"name": "pilot"/);
         assert.equal(change.mock.callCount(), 1);
     } finally {
         change.mock.restore();
-        runtime.policyRuntime.setDefaultResponse(PolicyArea.fs_mmap_paths, PolicyFallbackResponse.deny);
+        runtime.policyRuntime.setDefaultResponse(PolicyArea.fs_read, PolicyFallbackResponse.allow);
     }
     await clean();
     await run("rg --no-config -F -- missing-needle-7b6 large/p1/package.json", true, 1);
@@ -239,12 +340,20 @@ try {
         const defaults = {...initialPolicyDefaults};
         for (const area of POLICY_AREAS) defaults[area] = PolicyFallbackResponse.deny;
         defaults.fs_read = PolicyFallbackResponse.allow;
+        if (workload !== "frozen") {
+            defaults.fs_write = initialPolicyDefaults.fs_write;
+            defaults.fs_mmap_paths = initialPolicyDefaults.fs_mmap_paths;
+        }
         const db = SqliteDatabase.open(":memory:");
+        if (workload === "dirty") seedDirtyPolicies(db);
         if (label === "checks") {
             const accessType = PolicyAccessType.FS_WRITE;
             new PolicyDao(db).upsertPolicies([{pattern: "/trees/edit", info: {[accessType]: {
                 accessType, status: PolicyResponse.ALLOWED, lifetime: PolicyLifetime.LOCAL, reason: "Guest fixture",
-            }}}]);
+            }}}, ...["/usr", "/etc"].map(pattern => ({pattern, info: {[PolicyAccessType.FS_READ]: {
+                accessType: PolicyAccessType.FS_READ, status: PolicyResponse.ALLOWED, lifetime: PolicyLifetime.LOCAL,
+                reason: "Keep shell and loader usable while revoking repository reads",
+            }}}))]);
         }
         const runtime = new PilotSessionRuntime(ctx, {
             openDatabase: () => db,
@@ -267,4 +376,4 @@ try {
     observer.mock.restore();
     await clean();
 }
-console.log("PASS scan " + label);
+console.log("PASS scan " + label + " " + workload);

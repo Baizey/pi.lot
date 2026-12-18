@@ -65,7 +65,7 @@ fn generate_fuse_bindings(flags: &[String]) {
         .allowlist_type("libfuse_version")
         .allowlist_function("fuse_(get_context|set_feature_flag|unset_feature_flag|main_real_versioned)")
         .allowlist_var("FUSE_(MAJOR_VERSION|MINOR_VERSION|HOTFIX_VERSION)")
-        .allowlist_var("FUSE_CAP_(DIRECT_IO_ALLOW_MMAP|WRITEBACK_CACHE|PASSTHROUGH|ASYNC_DIO|ATOMIC_O_TRUNC|NO_OPEN_SUPPORT|NO_OPENDIR_SUPPORT)")
+        .allowlist_var("FUSE_CAP_(DIRECT_IO_ALLOW_MMAP|WRITEBACK_CACHE|PASSTHROUGH|ASYNC_DIO|ATOMIC_O_TRUNC|NO_OPEN_SUPPORT|NO_OPENDIR_SUPPORT|READDIRPLUS|READDIRPLUS_AUTO)")
         // Sharing libc's platform types makes callback signatures type-identical
         // to the Rust backing operations rather than creating competing layouts.
         .blocklist_type("(stat|statvfs|timespec|statx|flock|mode_t|off_t|uid_t|gid_t|dev_t|pid_t|ssize_t|size_t)")

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Unprivileged read-only client. Each connection owns one mount until
- * release or disconnect. No inherited descriptors or caller-supplied paths.
+ * release or disconnect. No inherited descriptors or paths sent to root.
  */
 #define _GNU_SOURCE
 #include <endian.h>
@@ -19,6 +19,8 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 #include <uv.h>
+
+#include "scan-tree.h"
 
 enum { SLOTS = 16, DEADLINE_MS = 750 };
 
@@ -41,10 +43,110 @@ static napi_value error(napi_env env, const char *message)
 	return NULL;
 }
 
+/* validate() is a compatibility probe on the operator's published root.
+ * No lease is needed until it completes. One job and its JS cancel function
+ * each hold one reference, both released on the JS thread. A detached or
+ * repeatedly invoked cancel callback cannot affect another validation.
+ */
+struct validation {
+	napi_deferred result;
+	napi_async_work work;
+	unsigned refs;
+	atomic_bool cancelled;
+	bool valid;
+	char *target;
+	char source[];
+};
+
+static void drop_validation(napi_env env, void *data, void *hint)
+{
+	(void)env;
+	(void)hint;
+	struct validation *job = data;
+	if (!--job->refs)
+		free(job);
+}
+
+static napi_value cancel_validation(napi_env env, napi_callback_info info)
+{
+	void *data;
+	napi_value result;
+	if (napi_get_cb_info(env, info, NULL, NULL, NULL, &data) || napi_get_undefined(env, &result))
+		return error(env, "Cannot cancel scan validation");
+	struct validation *job = data;
+	/* A queued job may be cancelled outright. A running job observes the
+	 * flag during traversal and closes all descriptors before completion.
+	 */
+	if (job->work && !atomic_exchange(&job->cancelled, true))
+		napi_cancel_async_work(env, job->work);
+	return result;
+}
+
+static void walk_tree(napi_env env, void *data)
+{
+	(void)env;
+	struct validation *job = data;
+	uid_t uid = getuid();
+	job->valid = uid && !atomic_load(&job->cancelled) &&
+		     scan_tree(job->source, uid, job->target, &job->cancelled);
+}
+
+static void complete_validation(napi_env env, napi_status status, void *data)
+{
+	struct validation *job = data;
+	bool valid = status == napi_ok && job->valid && !atomic_load(&job->cancelled);
+	if (job->work)
+		napi_delete_async_work(env, job->work);
+	job->work = NULL;
+	napi_value result;
+	if (!napi_get_boolean(env, valid, &result))
+		napi_resolve_deferred(env, job->result, result);
+	drop_validation(env, job, NULL);
+}
+
+static napi_value validate(napi_env env, napi_callback_info info)
+{
+	napi_value args[2], result, cancel, name;
+	size_t argc = 2, bytes = 0, target = 0, copied = 0;
+	if (napi_get_cb_info(env, info, &argc, args, NULL, NULL))
+		return error(env, "Cannot read scan validation path");
+	bool valid = argc == 2 && !napi_get_value_string_utf8(env, args[0], NULL, 0, &bytes) &&
+		     !napi_get_value_string_utf8(env, args[1], NULL, 0, &target) &&
+		     bytes > 1 && bytes < PATH_MAX && target && target < PATH_MAX;
+	struct validation *job = calloc(1, sizeof(*job) + (valid ? bytes + target + 2 : 0));
+	if (!job)
+		return error(env, "Cannot allocate scan validation");
+	if (valid)
+		job->target = job->source + bytes + 1;
+	atomic_init(&job->cancelled, false);
+	job->refs = 1;
+	if (napi_create_promise(env, &job->result, &result) ||
+	    napi_create_function(env, "cancel", NAPI_AUTO_LENGTH, cancel_validation, job, &cancel) ||
+	    napi_add_finalizer(env, cancel, job, drop_validation, NULL, NULL)) {
+		free(job);
+		return error(env, "Cannot initialize scan validation");
+	}
+	job->refs++;
+	const napi_property_descriptor method = { .utf8name = "cancel", .value = cancel };
+	if (napi_define_properties(env, result, 1, &method)) {
+		drop_validation(env, job, NULL);
+		return error(env, "Cannot attach scan cancellation");
+	}
+	if (!valid || napi_get_value_string_utf8(env, args[0], job->source, bytes + 1, &copied) ||
+	    copied != bytes || memchr(job->source, 0, bytes) ||
+	    napi_get_value_string_utf8(env, args[1], job->target, target + 1, &copied) ||
+	    copied != target || memchr(job->target, 0, target) ||
+	    napi_create_string_utf8(env, "pilot:scan", NAPI_AUTO_LENGTH, &name) ||
+	    napi_create_async_work(env, NULL, name, walk_tree, complete_validation, job, &job->work) ||
+	    napi_queue_async_work(env, job->work))
+		complete_validation(env, napi_generic_failure, job);
+	return result;
+}
+
 static bool reply(int socket, int32_t *value, int *fd)
 {
 	struct pollfd wait = { .fd = socket, .events = POLLIN };
-	if (poll(&wait, 1, DEADLINE_MS) != 1 || !(wait.revents & POLLIN))
+	if (poll(&wait, 1, DEADLINE_MS) != 1 || !(wait.revents & (POLLIN | POLLHUP)))
 		return false;
 
 	uint32_t word;
@@ -59,6 +161,16 @@ static bool reply(int socket, int32_t *value, int *fd)
 		msg.msg_controllen = sizeof(control.bytes);
 	}
 	ssize_t n = recvmsg(socket, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+	/* A connection queued behind the last draining client can close
+	 * before accept. Only a clean pre-lease disconnect is unavailable.
+	 * Keep malformed replies and lost release confirmations fatal.
+	 */
+	if (fd && ((n < 0 && errno == ECONNRESET) ||
+		   (!n && (wait.revents & POLLHUP) && !msg.msg_controllen &&
+		    !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))))) {
+		*value = -ENODEV;
+		return true;
+	}
 	if (n < 0)
 		return false;
 	bool valid = n == sizeof(word) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
@@ -336,6 +448,7 @@ NAPI_MODULE_INIT()
 		return error(env, "Cannot initialize scan client");
 	}
 	const napi_property_descriptor methods[] = {
+		{ .utf8name = "validate", .method = validate, .data = client },
 		{ .utf8name = "acquire", .method = acquire, .data = client },
 		{ .utf8name = "watch", .method = watch, .data = client },
 		{ .utf8name = "release", .method = release, .data = client },

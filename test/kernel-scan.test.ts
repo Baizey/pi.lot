@@ -40,7 +40,7 @@ test("search selection rejects shadowed executables and startup hooks", () => {
     for (const PATH of [undefined, "/tmp:/usr/bin", "/usr/bin-extra:/usr/bin", ":/usr/bin"]) {
         assert.equal(searchTarget("rg Foo .", cwd, {PATH}), undefined, String(PATH));
     }
-    for (const key of ["BASH_ENV", "BASH_FUNC_rg%%", "LD_PRELOAD", "LD_AUDIT", "RIPGREP_CONFIG_PATH"]) {
+    for (const key of ["BASH_ENV", "BASH_FUNC_rg%%", "LD_PRELOAD", "LD_AUDIT", "SSH_CLIENT", "SSH2_CLIENT", "RIPGREP_CONFIG_PATH"]) {
         assert.equal(searchTarget("rg Foo .", cwd, {...env, [key]: "/tmp/hook"}), undefined, key);
     }
 });
@@ -64,6 +64,9 @@ test("input eligibility follows live authority and excludes protected memory and
     const view = runtime.beginNativeFilesystemToolCall(agent, {toolName: "bash"});
     const {allow, deny, ask_user} = PolicyFallbackResponse;
     try {
+        assert.equal(readOnlyInput(view, root, "search"), true);
+        assert.equal(readOnlyInput(view, sibling, "search"), false);
+        assert.equal(readOnlyInput(view, root), false);
         runtime.setDefaultResponse(PolicyArea.fs_write, deny);
         runtime.setDefaultResponse(PolicyArea.fs_mmap_paths, deny);
         assert.equal(readOnlyInput(view, root), true);
@@ -71,12 +74,15 @@ test("input eligibility follows live authority and excludes protected memory and
         const memory = protectedMemoryDirectory();
         for (const target of [memory, path.dirname(memory), path.join(memory, "data")]) {
             assert.equal(readOnlyInput(view, target), false, target);
+            assert.equal(readOnlyInput(view, target, "search"), false, target);
         }
         for (const area of [PolicyArea.fs_read, PolicyArea.fs_write, PolicyArea.fs_mmap_paths]) {
             runtime.setDefaultResponse(area, ask_user);
             assert.equal(readOnlyInput(view, root), false, area);
+            assert.equal(readOnlyInput(view, root, "search"), area !== PolicyArea.fs_read, area);
             runtime.setDefaultResponse(area, area === PolicyArea.fs_read ? deny : allow);
             assert.equal(readOnlyInput(view, root), false, area);
+            assert.equal(readOnlyInput(view, root, "search"), area !== PolicyArea.fs_read, area);
             runtime.setDefaultResponse(area, area === PolicyArea.fs_read ? allow : deny);
             assert.equal(readOnlyInput(view, root), true, area);
         }
@@ -86,6 +92,11 @@ test("input eligibility follows live authority and excludes protected memory and
         runtime.setDefaultResponse(PolicyArea.fs_write, deny);
         assert.equal(view.onceSnapshot().revision, 1);
         assert.equal(readOnlyInput(view, root), false);
+        assert.equal(readOnlyInput(view, root, "search"), true);
+        runtime.setDefaultResponse(PolicyArea.fs_read, ask_user);
+        await view.evaluate(root + "/nested", PolicyAccessType.FS_READ);
+        runtime.setDefaultResponse(PolicyArea.fs_read, allow);
+        assert.equal(readOnlyInput(view, root, "search"), false);
         const other = runtime.beginNativeFilesystemToolCall(agent, {toolName: "bash"});
         assert.equal(readOnlyInput(other, root), true);
     } finally {

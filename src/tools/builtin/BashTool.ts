@@ -13,8 +13,8 @@ import {NetworkDecision} from "../../policy/network/network-queue-protocol";
 import type {HostCredentialIpcOptions} from "../../policy/network/ipc/HostCredentialIpc";
 import {ToolDisplayRows} from "../../tui/tool/ToolDisplayRows";
 import type {NativeFilesystemPolicyView} from "../../policy/path/native/NativeFilesystemPolicyView.js";
-import {withNativeFuseFilesystem} from "../../policy/path/native/native-fuse-runner.js";
-import {withKernelSearch, type KernelSearchMount} from "../../policy/path/native/KernelSearch.js";
+import {withNativeFuseFilesystem, type NativeFuseMountContext} from "../../policy/path/native/native-fuse-runner.js";
+import {withKernelSearch, type KernelSearchContext} from "../../policy/path/native/KernelSearch.js";
 import type {NativeFuseSessionBroker} from "../../policy/path/native/NativeFuseSessionBroker.js";
 
 const MAX_PURPOSE_LENGTH = 160;
@@ -141,15 +141,13 @@ export class BashTool {
                         `[pi.lot:fuse] decision=DENY error=${JSON.stringify(this.errorMessage(error))}\n`,
                     ));
                 };
-                const runNetworkSandbox = (mediatedHostRoot: string, resolvedCwd: string,
-                    filesystemSignal?: AbortSignal, kernelSearch?: KernelSearchMount) => runNetworkSandboxedCommand({
+                const runNetworkSandbox = (context: NativeFuseMountContext, search: KernelSearchContext) => runNetworkSandboxedCommand({
                     command: ["/bin/bash", "-c", command],
-                    cwd: resolvedCwd,
-                    mediatedHostRoot,
-                    kernelSearch,
+                    cwd: context.cwd,
+                    mediatedHostRoot: context.mediatedHostRoot,
+                    ...search,
                     env,
                     hostCredentialIpc,
-                    signal: filesystemSignal ?? signal,
                     timeoutSeconds: timeout,
                     approvalWaitScope: nativePolicyView.approvalWaitScope,
                     onStdout: onData,
@@ -184,8 +182,8 @@ export class BashTool {
                     sessionBroker: nativeFuseSessionBroker,
                 };
                 const result = await withNativeFuseFilesystem(options, context => withKernelSearch(
-                    {...options, cwd: context.cwd, signal: context.signal ?? signal}, command, env ?? process.env,
-                    (workerSignal, mount) => runNetworkSandbox(context.mediatedHostRoot, context.cwd, workerSignal, mount),
+                    {...options, cwd: context.cwd, signal: context.signal ?? signal, timeoutSeconds: timeout}, command, env ?? process.env,
+                    search => runNetworkSandbox(context, search),
                 ));
 
                 if (result.signal) throw new Error(`network worker terminated by ${result.signal}`);

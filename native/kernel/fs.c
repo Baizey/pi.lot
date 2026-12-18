@@ -54,6 +54,19 @@ static bool supported(const struct pilot_mount *mount, const struct path *path, 
 {
 	struct inode *inode = d_inode(path->dentry);
 
+	/* A mutable checkout can change after the unprivileged compatibility
+	 * walk. Never start following a newly installed link or accepting a
+	 * different owner or an untrusted mode through a retained descriptor.
+	 * The source's parent is controlled by the operator.
+	 */
+	if (!IS_ENABLED(PILOT_EXPERIMENT)) {
+		kuid_t owner = d_inode(mount->source.dentry)->i_uid;
+
+		if ((inode->i_mode & 07022) || S_ISLNK(inode->i_mode) ||
+		    (!uid_eq(inode->i_uid, GLOBAL_ROOT_UID) && !uid_eq(inode->i_uid, owner)) ||
+		    (uid_eq(owner, GLOBAL_ROOT_UID) && (inode->i_mode & S_IWUSR)))
+			return false;
+	}
 	/* Only the fixed, root-maintained runtime may back code. Check again
 	 * on retained descriptors and faults, not just at initial lookup.
 	 */
@@ -175,6 +188,15 @@ static struct inode *wrap(struct super_block *sb, struct pilot_node *parent,
 
 	if (IS_ERR(node))
 		return ERR_CAST(node);
+	if (!IS_ENABLED(PILOT_EXPERIMENT)) {
+		const unsigned char *p = (const unsigned char *)name;
+
+		for (; *p; ++p)
+			if (*p < 32 || *p > 126) {
+				err = -EACCES;
+				goto discard;
+			}
+	}
 	if (parent) {
 		struct dentry *child;
 		bool matches;
@@ -637,6 +659,11 @@ static int list(struct file *file, struct dir_context *ctx)
 	struct file *lower = file->private_data;
 	int err = permit(file_inode(file));
 
+	/* Lower dirents include type and inode information. A directory can
+	 * lose search permission after it was opened and remain readable.
+	 */
+	if (!err && !IS_ENABLED(PILOT_EXPERIMENT))
+		err = path_permission(&lower->f_path, MAY_READ | MAY_EXEC);
 	if (err)
 		return err;
 	mutex_lock_nested(&lower->f_pos_lock, SINGLE_DEPTH_NESTING);
@@ -756,6 +783,16 @@ static struct dentry *pilot_mount_tree(struct file_system_type *type, int flags,
 		return ERR_PTR(-EPERM);
 	if (!canonical_source(source) || !data)
 		return ERR_PTR(-EINVAL);
+	/* A scan client must not silently use the experimental module or
+	 * an older module without the mutable-checkout invariants.
+	 */
+	if (!IS_ENABLED(PILOT_EXPERIMENT)) {
+		static const char prefix[] = "scan-v1,";
+
+		if (strncmp(data, prefix, sizeof(prefix) - 1))
+			return ERR_PTR(-EOPNOTSUPP);
+		params.options += sizeof(prefix) - 1;
+	}
 	if (type == &edit_fs) {
 		if ((flags & SB_RDONLY) || strcmp(source, "/trees/edit"))
 			return ERR_PTR(-EPERM);

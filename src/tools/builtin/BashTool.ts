@@ -14,6 +14,7 @@ import type {HostCredentialIpcOptions} from "../../policy/network/ipc/HostCreden
 import {ToolDisplayRows} from "../../tui/tool/ToolDisplayRows";
 import type {NativeFilesystemPolicyView} from "../../policy/path/native/NativeFilesystemPolicyView.js";
 import {withNativeFuseFilesystem} from "../../policy/path/native/native-fuse-runner.js";
+import {withKernelSearch, type KernelSearchMount} from "../../policy/path/native/KernelSearch.js";
 import type {NativeFuseSessionBroker} from "../../policy/path/native/NativeFuseSessionBroker.js";
 
 const MAX_PURPOSE_LENGTH = 160;
@@ -140,14 +141,12 @@ export class BashTool {
                         `[pi.lot:fuse] decision=DENY error=${JSON.stringify(this.errorMessage(error))}\n`,
                     ));
                 };
-                const runNetworkSandbox = ({
-                    mediatedHostRoot,
-                    cwd: resolvedCwd,
-                    signal: filesystemSignal,
-                }: {mediatedHostRoot: string; cwd: string; signal?: AbortSignal}) => runNetworkSandboxedCommand({
+                const runNetworkSandbox = (mediatedHostRoot: string, resolvedCwd: string,
+                    filesystemSignal?: AbortSignal, kernelSearch?: KernelSearchMount) => runNetworkSandboxedCommand({
                     command: ["/bin/bash", "-c", command],
                     cwd: resolvedCwd,
                     mediatedHostRoot,
+                    kernelSearch,
                     env,
                     hostCredentialIpc,
                     signal: filesystemSignal ?? signal,
@@ -176,14 +175,18 @@ export class BashTool {
                         ? networkAuthorizer.authorizeHttpRequest
                         : undefined,
                 });
-                const result = await withNativeFuseFilesystem({
+                const options = {
                     cwd,
                     signal,
                     policyView: nativePolicyView,
                     onDecisionError: reportFuseDecisionError,
                     onPolicyDeny: report,
                     sessionBroker: nativeFuseSessionBroker,
-                }, runNetworkSandbox);
+                };
+                const result = await withNativeFuseFilesystem(options, context => withKernelSearch(
+                    {...options, cwd: context.cwd, signal: context.signal ?? signal}, command, env ?? process.env,
+                    (workerSignal, mount) => runNetworkSandbox(context.mediatedHostRoot, context.cwd, workerSignal, mount),
+                ));
 
                 if (result.signal) throw new Error(`network worker terminated by ${result.signal}`);
                 return {exitCode: result.exitCode};

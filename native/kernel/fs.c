@@ -791,6 +791,8 @@ static int __init start(void)
 	err = register_filesystem(&pilot_fs);
 	if (err)
 		goto stop_control;
+	if (!IS_ENABLED(PILOT_EXPERIMENT))
+		return 0;
 	err = register_filesystem(&edit_fs);
 	if (err)
 		goto remove_read;
@@ -807,8 +809,10 @@ stop_control:
 
 static void __exit stop(void)
 {
-	unregister_filesystem(&runtime_fs);
-	unregister_filesystem(&edit_fs);
+	if (IS_ENABLED(PILOT_EXPERIMENT)) {
+		unregister_filesystem(&runtime_fs);
+		unregister_filesystem(&edit_fs);
+	}
 	unregister_filesystem(&pilot_fs);
 	pilot_control_stop();
 }

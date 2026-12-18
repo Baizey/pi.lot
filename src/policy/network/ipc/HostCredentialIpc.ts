@@ -282,6 +282,11 @@ async function validatedSocketPath(candidate: string, description: string): Prom
         throw new Error(`${description} does not contain an absolute Unix-socket path`);
     }
     const resolved = await realpath(candidate);
+    // The scan controller is private to the supervisor. Never import its
+    // socket through a credential variable or a configured symlink.
+    if ([path.resolve(candidate), resolved].some(p => p.startsWith("/dev/pilot-scan/"))) {
+        throw new Error(`${description} refers to the private filesystem service`);
+    }
     if (!(await stat(resolved)).isSocket()) {
         throw new Error(`${description} does not refer to a Unix socket: ${JSON.stringify(candidate)}`);
     }

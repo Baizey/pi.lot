@@ -8,9 +8,7 @@ import {
 } from "../../src/policy/network/worker/WorkerRuntimeResource.js";
 import {withController} from "./controller.js";
 import {hasCapacity} from "./lease.js";
-import {protectedMemoryDirectory} from "../../src/policy/path/MemoryAccess.js";
-import {PolicyAccessType, PolicyResponse} from "../../src/policy/types.js";
-import type {NativeFilesystemPolicyView} from "../../src/policy/path/native/NativeFilesystemPolicyView.js";
+import {readOnlyInput} from "../../src/policy/path/native/KernelSearch.js";
 
 export {applyWorkerResourceEnvironment} from "../../src/policy/network/worker/WorkerRuntimeResource.js";
 
@@ -38,23 +36,6 @@ export async function testMount<T>(index: Selection, run: () => Promise<T>) {
     } finally {
         calls--;
     }
-}
-
-// Only fixed guest inputs qualify. A write grant, an unresolved decision
-// or any nested policy keeps that input on FUSE. Live kernel checks still
-// authorize each open, read and fault independently.
-function readOnlyInput(view: NativeFilesystemPolicyView, root: string) {
-    const {FS_READ, FS_WRITE, FS_MMAP} = PolicyAccessType;
-    const {ALLOWED, DENIED} = PolicyResponse;
-    const memory = protectedMemoryDirectory();
-    if (memory === "/" || memory === root || memory.startsWith(root + "/") ||
-        root.startsWith(memory + "/")) return false;
-    if (view.currentPolicyResult(root, FS_READ)?.matchedStatus !== ALLOWED ||
-        view.currentPolicyResult(root, FS_WRITE)?.matchedStatus !== DENIED ||
-        view.currentPolicyResult(root, FS_MMAP)?.matchedStatus !== DENIED) return false;
-    return [view.baseSnapshot(), view.onceSnapshot()].every(snapshot => snapshot.layers.every(
-        layer => layer.policies.every(policy => !policy.pattern.startsWith(root + "/")),
-    ));
 }
 
 export async function withNativeFuseFilesystem<T>(

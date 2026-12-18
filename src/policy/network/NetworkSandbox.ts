@@ -37,6 +37,7 @@ import {
   workerBindMountArguments,
 } from "./worker/WorkerRuntimeResource.js";
 import type {WorkerBindMount, WorkerRuntimeResource} from "./worker/WorkerRuntimeResource.js";
+import type {KernelSearchMount} from "../path/native/KernelSearch.js";
 import {resolveNativeExecutable} from "../../runtime/NativeExecutable.js";
 import {ManagedChildProcess} from "../../runtime/ManagedChildProcess.js";
 import {ApprovalWaitScope} from "../../runtime/ApprovalWaitScope.js";
@@ -100,6 +101,7 @@ export type NetworkRunOptions = {
   command: string[];
   cwd: string;
   mediatedHostRoot?: string;
+  kernelSearch?: KernelSearchMount;
   env?: NodeJS.ProcessEnv;
   dnsUpstream?: {address: string; port: number};
   additionalUpstreamCa?: string;
@@ -324,6 +326,8 @@ class NetworkSandboxRunner {
       {source: this.nsswitchFile, destination: this.nsswitchDestination, readOnly: true},
       ...this.workerResources.flatMap((resource) => resource.mounts()),
     ];
+    const search = this.options.kernelSearch?.(workerMounts);
+    if (search) workerMounts.push(search);
     const bwrapArguments = [
       "--unshare-net",
       "--unshare-pid",

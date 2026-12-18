@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import {closeSync, existsSync, fstatSync, readFileSync, readdirSync, readlinkSync, statfsSync} from "node:fs";
+import {closeSync, existsSync, fstatSync, readFileSync, readdirSync, statfsSync} from "node:fs";
 import {createRequire} from "node:module";
 import {constants} from "node:os";
 import {setTimeout as delay} from "node:timers/promises";
+import {descriptors} from "./checkpoint.js";
+
+export {descriptors};
 
 export const transport: {
     enable(fd: number): void;
@@ -21,18 +24,6 @@ export function hasCapacity() {
     const remaining = transport.request(8, 0);
     assert.ok(remaining >= 0, "Failed to query guest capacity: " + remaining);
     return remaining > 0;
-}
-
-export function descriptors() {
-    const descriptors = [];
-    for (const fd of readdirSync("/proc/self/fd")) {
-        try {
-            descriptors.push(readlinkSync("/proc/self/fd/" + fd));
-        } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        }
-    }
-    return descriptors.sort();
 }
 
 export function idle() {

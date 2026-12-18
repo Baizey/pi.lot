@@ -93,5 +93,4 @@ The pi.lot run also verifies mount cleanup. No model or provider is involved.
 
 The separate `scripts/benchmark-sandbox.ts` measures setup components without mounting.
 
-The [kernel filesystem experiment](../experiments/kernel-read/README.md) compares read-only views, isolated edits and mixed FUSE workloads in a disposable Linux guest.
-Normal builds and installs do not build, load or select a kernel module.
+The [optional kernel search backend](../experiments/kernel-read/README.md) accelerates eligible Bash searches in a provisioned Linux guest. Normal builds and installs leave the kernel alone. The registered Bash tool uses FUSE when the service is absent or a call is ineligible. Writable kernel views and executable mappings remain confined to the experiment.

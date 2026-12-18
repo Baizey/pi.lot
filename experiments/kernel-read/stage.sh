@@ -7,7 +7,7 @@ out="$(realpath "$2")"
 cd "$(dirname "$0")/../.."
 test -f build/native-rust.json
 test -d node_modules/@earendil-works/pi-coding-agent
-make -j1 W=1 -C "$headers" M="$PWD/native/kernel" modules
+make -j1 W=1 PILOT_EXPERIMENT=1 -C "$headers" M="$PWD/native/kernel" modules
 cp native/kernel/pilot_ro.ko experiments/kernel-read/run-guest.sh "$out/"
 cp experiments/kernel-read/workloads-fixture.sh "$out/"
 compile() {

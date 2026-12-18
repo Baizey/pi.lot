@@ -1,8 +1,35 @@
-# Kernel filesystem experiment
+# Kernel search backend and filesystem experiments
 
-This is a development branch of the filesystem backend for an isolated, disposable Linux VM. The normal extension, install hook and sandbox use FUSE exactly as before. There is no runtime switch, privileged installer or supported host deployment. Keep the module off machines with real data or untrusted tasks.
+The registered pi.lot Bash tool can now use a read-only kernel view for a plain repository search in an explicitly provisioned Linux guest. Every sandbox still starts with the normal FUSE root and the same network isolation. There is no automatic installation, privileged extension process or module loading. Keep this development backend inside a disposable, single-tenant VM with trusted inputs. It has not been validated for arbitrary host security policies or untrusted tenants.
 
-## What runs
+## What normal Bash selects
+
+The optional foreground broker accepts one non-root UID and one fixed, frozen directory on the guest's ext4 root. It verifies the tree once before serving requests. All entries must be root-owned, non-writable directories or single-link regular files without special mode bits. No symlinks, nested mounts or special nodes qualify. Paths to the input must have trusted ancestors and use ASCII letters, digits, dot, underscore, slash or hyphen. The operator must prevent changes to this tree and its ancestors while the service is active. A writable checkout belongs on FUSE.
+
+For example, with `/trees/large` provisioned and `/trees` as the working directory, these commands can use the kernel view.
+
+```bash
+/usr/bin/grep -r --include="*.ts" -hF -- NetworkDecision large
+/usr/bin/rg --no-config -g "*.ts" -F -- NetworkDecision large
+```
+
+Only a single literal invocation with a supported set of options and one search input qualifies. Bare program names require `/usr/bin` first in the effective PATH. Pi can prepend its own bin directory, so an absolute command is the most reliable way to request a search. The filter rejects shell expansions, pipelines, startup hooks, unknown flags and multiple inputs. It does not evaluate or rewrite commands. No command, user configuration or environment variable selects a mount source or supplies the native client.
+
+The input needs known read permission, denied writes and mapped writeback, no descendant rules in the base or ONCE snapshots and no overlap with protected memory. pi.lot rechecks eligibility when building the actual worker arguments. The broker supplies a fresh controller for each call. The same policy bridge synchronizes decisions and revocations during execution. Only the read-only, noexec, nodev, nosuid view of the configured input replaces part of the FUSE root. The worker's private `/dev` hides the controller, broker and staging mounts. The real Bash path leaves `/mnt` alone.
+
+Missing components, a full broker, an ineligible command or a policy conflict leave the worker on FUSE. Corrupt protocol replies, unexpected mount identity, lost control and cleanup failures are errors. There is no retry after launch. A command that exits unsuccessfully or is cancelled cannot run twice. A filtered search still pays for FUSE, network setup and loading executables through FUSE.
+
+## Optional build and comparison
+
+Run `npm run build:kernel-scan -- /path/to/guest-kernel-build` as an ordinary user. This builds the optional module, broker and Node client in `build/kernel-scan/`. The module registers only `pilot_ro`. The separate experiment's staging script explicitly builds with `PILOT_EXPERIMENT=1` to register `pilot_edit` and `pilot_runtime` too. Use the same Node and libuv headers as the target guest. pi.lot defaults to asking about writes and mmap. Those defaults keep the input on FUSE unless an explicit policy denies both for this tree.
+
+For comparison, prepare the fresh guest stage described under **Reproduce** below. Before packing the image, run `bash experiments/kernel-read/stage-scan.sh /path/to/new-stage`. This copies the optional build artifacts and replaces the test entry point in the staging directory. It bundles the registered tool from this checkout and the baseline commit (`a69f563` by default, optionally a second argument). It uses no import redirects. Include util-linux `setpriv` in the guest. Boot the disposable image as described below.
+
+The guest starts with the broker absent, then loads the guest module and runs `/pilot-scan-broker 1000 /trees/large` as root. The broker must never be setuid. The unprivileged extension uses the root-owned `/usr/local/lib/pilot/scan-client.node` only when the root-owned service directory exists and the socket is assigned to its UID. The service passes no lower directory descriptors and accepts no commands or paths from clients. It has 16 slots and unmounts on release or disconnect. Send SIGTERM and wait for the broker to exit before unloading the module. While it drains existing clients, new searches use FUSE. A stuck client can delay orderly shutdown. Killing the broker outright can leave mounts and requires operator cleanup.
+
+The comparison checks the worker's actual bind arguments and filesystem types, result hashes, mount and descriptor cleanup, child processes and temporary files. It also checks live revocation, exhaustion of all slots, abrupt client death, cancellation, recovery and single execution. It reports full Bash call times as `SCAN_BENCH` records. Round zero is warmup. The `off` run checks FUSE without provisioning. A successful run ends with `PILOT-TEARDOWN-DONE`. The separate `check.mjs` below checks the original experimental workload matrix only.
+
+## What runs in the separate filesystem experiment
 
 The guest stacks filesystem views on fixed directories on its ext4 root. Each mount has its own controller, base policy, ONCE policy and request sequence. A controller can attach only once. The guest broker runs in a private mount namespace. It starts Node as UID and GID 1000 with a private socket. It accepts a numeric slot and an operation, never a path. A request mounts the fixed source, passes one controller over the socket and drops the broker's copy. The socket and controllers are close-on-exec. All worker views use nodev and nosuid. Both workspace types always enforce noexec. The rest of the worker root remains on pi.lot's FUSE mount. The network sandbox and the rest of the Bash lifecycle stay in place.
 
@@ -19,7 +46,7 @@ The edit mount requires a separate broker operation. The module refuses any othe
 
 ## Choosing the filesystem before launch
 
-Ordinary Bash uses the stock pi.lot FUSE runner and acquires no kernel views. Only the trusted harness can request acceleration for a known workload. The adapter never tries to predict filesystem calls from shell text. It keeps ordinary calls under the same writer exclusion as explicitly selected FUSE calls. A nested call starts without the parent's workload selection or mount list.
+The original harness runs without the search service. Its adapter keeps ordinary calls on FUSE and under the same writer exclusion as explicitly selected FUSE calls. A nested call starts without the parent's workload selection or mount list.
 
 A read grant alone cannot establish functional parity. For example, on stock pi.lot the following command prints `/trees/large/p1`. With a separate kernel mount at `/trees/large`, it prints nothing. Both exit successfully because `-xdev` skips the other filesystem.
 

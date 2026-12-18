@@ -7,7 +7,7 @@ export type Page = {id: string; title: string; content: string; revision: number
 export type Snapshot = {revision: number; landing: string; pages: Page[]};
 export type Change =
     | {kind: "put"; id?: string; title: string; content: string; sources?: Source[]}
-    | {kind: "delete"; id: string}
+    | {kind: "delete"; id: string; redirectTo?: string}
     | {kind: "landing"; content: string};
 type Reference = {id: string; revision: number};
 export type Lookup = {
@@ -38,6 +38,14 @@ const MAX_CHARACTERS = 500_000;
 const MAX_LOOKUPS = 500;
 const MAX_PURPOSE = 500;
 
+export function combinedSources(groups: Source[][]): Source[] {
+    const distinct = new Map<string, Source>();
+    for (const group of groups) {
+        for (const source of group) distinct.set(JSON.stringify([source.sessionId, source.entryId, source.fingerprint]), source);
+    }
+    return [...distinct.values()];
+}
+
 export type WikiCapacity = ReturnType<typeof wikiCapacity>;
 
 function budget(used: number, limit: number) {
@@ -60,6 +68,7 @@ export function stageChanges(snapshot: Snapshot, changes: Change[]) {
     const replacements = new Map<string, Source[]>();
     const original = new Map(snapshot.pages.map(page => [page.id, page]));
     const pages = new Map(original);
+    const renames = new Map<string, string>();
     let landing = snapshot.landing;
     let created = 0;
     for (const change of changes) {
@@ -70,6 +79,7 @@ export function stageChanges(snapshot: Snapshot, changes: Change[]) {
         const existing = change.id === undefined ? undefined : pages.get(change.id);
         if (change.id !== undefined && !existing) throw new WikiValidationError("unknown page", `Unknown memory page ID: ${change.id}`);
         if (change.kind === "delete") {
+            if (change.redirectTo) renames.set(existing!.title, change.redirectTo);
             pages.delete(change.id);
             replacements.set(change.id, []);
             continue;
@@ -81,7 +91,6 @@ export function stageChanges(snapshot: Snapshot, changes: Change[]) {
     }
 
     const titles = new Set<string>();
-    const renames = new Map<string, string>();
     for (const page of pages.values()) {
         const {title} = page;
         if (!title || title !== title.trim() || /[\[\]\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(title) || [...title].length > PAGE_LIMITS.title) {

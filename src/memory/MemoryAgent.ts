@@ -6,7 +6,7 @@ import {
 import type {TSchema} from "typebox";
 import {Check} from "typebox/value";
 import {finalSubmission} from "./finalSubmission.js";
-import {schemaIssues} from "./schemaIssues.js";
+import {LOG_ISSUE_LIMIT, schemaIssues} from "./schemaIssues.js";
 
 export class SessionTooLarge extends Error {
     constructor() {
@@ -14,7 +14,7 @@ export class SessionTooLarge extends Error {
     }
 }
 
-type DreamPhase = "read" | "edit" | "review";
+type DreamPhase = "read" | "edit" | "review" | "compress" | "compression review";
 
 export class MemoryAgentTimeout extends Error {
     constructor(readonly phase: DreamPhase) {
@@ -29,12 +29,13 @@ export class InvalidMemorySubmission extends Error {
     }
 }
 
-export type MemoryAgentOptions<T> = {
+export type MemoryAgentOptions<T, Prompt = string> = {
     model: Model<Api>;
     registry: ExtensionContext["modelRegistry"];
     thinkingLevel: ThinkingLevel;
     system: string;
-    prompt: string;
+    prompt: Prompt;
+    onInvalidOutput?: (output: string, issues?: string[]) => void;
     tools: ToolDefinition<any, any>[];
     signal: AbortSignal;
     onUsage?: (record: UsageRecord) => void;
@@ -152,15 +153,19 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
         const last = messages.at(-1);
         if (last?.role !== "assistant" || last.stopReason !== "stop") throw new InvalidMemorySubmission("format", "Missing memory submission");
         let input: unknown;
+        let output: string | undefined;
         try {
-            input = JSON.parse(finalSubmission(last.content));
+            output = finalSubmission(last.content);
+            input = JSON.parse(output);
         } catch {
+            if (output !== undefined) opts.onInvalidOutput?.(output);
             // Parser diagnostics may include private model output.
             throw new InvalidMemorySubmission("format", "Invalid memory submission: expected JSON");
         }
         if (!Check(submit.parameters, input)) {
-            throw new InvalidMemorySubmission("schema", "Invalid memory submission: schema mismatch",
-                dreamPhase ? schemaIssues(submit.parameters, input) : undefined);
+            const issues = dreamPhase ? schemaIssues(submit.parameters, input, opts.onInvalidOutput ? Infinity : LOG_ISSUE_LIMIT) : undefined;
+            opts.onInvalidOutput?.(output, issues);
+            throw new InvalidMemorySubmission("schema", "Invalid memory submission: schema mismatch", issues?.slice(0, LOG_ISSUE_LIMIT));
         }
         return submit.accept(input);
     } finally {

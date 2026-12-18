@@ -4,7 +4,8 @@ import {
     createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage, type Context,
 } from "@earendil-works/pi-ai";
 import {ModelRegistry, ModelRuntime, type ExtensionContext, type UsageRecord} from "@earendil-works/pi-coding-agent";
-import {DreamEditor, DreamRejected, DreamSubmissionFailure, type DraftEvent} from "../src/memory/DreamEditor.js";
+import {DreamSubmissionFailure} from "../src/memory/DreamAgent.js";
+import {DreamEditor, DreamRejected, type DraftEvent} from "../src/memory/DreamEditor.js";
 import {SessionTooLarge} from "../src/memory/MemoryAgent.js";
 import type {Evidence} from "../src/memory/MemoryHistory.js";
 import type {Lookup, Snapshot, Source} from "../src/memory/MemoryStore.js";
@@ -110,7 +111,7 @@ test("unread, ungrounded, stale, unrelated, broken and review-rejected proposals
         {observations: [{note: "already processed", evidence: [0]}]},
         {observations: [{note: "missing", evidence: [99]}]},
         candidates, {...fetchPage, name: "memory_overview", arguments: {}}, edit, {edits: []},
-        candidates, fetchPage, {edits: [{...put, evidence: []}]},
+        candidates, fetchPage, {edits: [{...put, evidence: []}]}, {edits: []},
         candidates, fetchPage, {edits: [{...put, evidence: [1]}]}, {edits: []},
         candidates, fetchPage, {edits: [{...put, evidence: [2]}]}, {edits: []},
         candidates, fetchPage, {edits: [{...put, content: "See [[Missing]]"}]}, {edits: []},
@@ -123,6 +124,19 @@ test("unread, ungrounded, stale, unrelated, broken and review-rejected proposals
     for (const reason of ["edit evidence", "edit evidence", "edit validation", "review other", "edit evidence"]) {
         await assert.rejects(f.propose(), {reason});
     }
+});
+
+test("a malformed session draft gets its failed field and full task back, without affecting independent review", async () => {
+    const invalid = {edits: Array.from({length: 7}, () => ({...put, evidence: []}))};
+    const f = await fixture([candidates, fetchPage, invalid, edit, {accept: true}]);
+    assert.equal((await f.propose()).length, 1);
+    const retry = prompt(f.requests[3]);
+    assert.deepEqual(retry.observations, candidates.observations);
+    assert.equal(retry.submissionRepair.reason, "schema");
+    assert.deepEqual(JSON.parse(retry.submissionRepair.previousOutput), invalid);
+    assert.equal(retry.submissionRepair.issues.length, 7);
+    assert.match(retry.submissionRepair.issues.join(" "), /edits\/6\/evidence minItems 1/);
+    assert.doesNotMatch(JSON.stringify(f.requests[4]), /submissionRepair|previousOutput|minItems 1/);
 });
 
 test("a broken link goes back to the editor with validation details before independent review", async () => {
@@ -198,6 +212,8 @@ test("wiki overflow, loss veto and renewed overflow retain both constraints unti
     assert.equal(first.rule, "wiki length");
     assert.equal(second.projected.characters.remaining, 1 + original.content.length - "Queue uploads.".length);
     assert.deepEqual(second.feedback, [{...issue, page: "A"}]);
+    assert.equal(third.earlierChecks[0].rule, "wiki length");
+    assert.equal(third.earlierChecks[0].feedback, first.feedback);
     assert.equal(third.rule, "wiki length");
     assert.deepEqual(third.earlierFindings, second.feedback);
     assert.deepEqual(third.pages, [{title: "A", content: original.content}]);

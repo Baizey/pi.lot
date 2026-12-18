@@ -1,4 +1,5 @@
-import {DreamRejected, DreamSubmissionFailure, type DreamReading} from "./DreamEditor.js";
+import {DreamSubmissionFailure} from "./DreamAgent.js";
+import {DreamRejected, type DreamReading} from "./DreamEditor.js";
 import {MemoryAgentTimeout, SessionTooLarge} from "./MemoryAgent.js";
 import {HistoryUnavailable, type HistorySession} from "./MemoryHistory.js";
 import {PrivateSourceError} from "./MemoryStore.js";

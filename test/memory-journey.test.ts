@@ -4,11 +4,12 @@ import {tmpdir} from "node:os";
 import path from "node:path";
 import test, {type TestContext} from "node:test";
 import {
-    contentText, createAssistantMessageEventStream, getCurrentSystemPrompt, type AssistantMessage, type Context,
+    contentText, createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage, type Context,
 } from "@earendil-works/pi-ai";
 import {ModelRegistry, ModelRuntime, SessionManager, type ExtensionToolContext} from "@earendil-works/pi-coding-agent";
 import {memoryTool} from "../src/memory/Librarian.js";
 import {MemoryRuntime} from "../src/memory/MemoryRuntime.js";
+import {wikiCapacity, type Change} from "../src/memory/MemoryStore.js";
 import {recordChildSessionIdentity} from "../src/sessions/SessionIdentity.js";
 
 function fixture(t: TestContext) {
@@ -224,7 +225,7 @@ test("reader rejections and a failed revision have distinct pending outcomes", a
         final({observations: [{note: "Mica", evidence: [0]}]}),
         final({edits: [{kind: "put", title: "Kestrel", content: "Silver", evidence: [0]}]}),
         veto("correction", "private critique"),
-        final({edits: false}),
+        final({edits: false}), final({edits: false}),
     ]);
     const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
     const memory = new MemoryRuntime(path.join(root, "memory"));
@@ -233,11 +234,11 @@ test("reader rejections and a failed revision have distinct pending outcomes", a
     assert.match(await memory.dream(ctx, run), /1 failed/);
     const pending = rejectionLog(root).filter(r => r.event === "pending");
     assert.deepEqual(pending.map(r => [r.status, r.reason, r.revisions, r.responses]), [
-        ["rejected", "read evidence", 0, 1], ["failed", "edit schema", 1, 4],
+        ["rejected", "read evidence", 0, 1], ["failed", "edit schema", 1, 5],
     ]);
     const failure = JSON.parse(readFileSync(path.join(root, "logs", "dream-errors.log"), "utf8"));
     assert.equal(failure.reason, "edit schema");
-    assert.equal(failure.responses, 4);
+    assert.equal(failure.responses, 5);
     assert.ok(!("remainingTurns" in failure));
     assert.equal(failure.runStarted, pending[1].runStarted);
 });
@@ -275,6 +276,7 @@ test("a failed edit logs the violated constraint, not the dialogue, generated co
             {kind: "put", title: "private title", content: "private".padEnd(2501, "x"), evidence: [0]},
             {kind: "landing", content: "private".padEnd(5001, "x")},
         ]}),
+        noEdits,
     ]);
     const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
     const memory = new MemoryRuntime(path.join(root, "memory"));
@@ -293,6 +295,210 @@ test("a failed edit logs the violated constraint, not the dialogue, generated co
         "/edits/0/content maxLength 2500 (got 2501)",
         "/edits/1/content maxLength 5000 (got 5001)",
     ]);
+});
+
+const observation = final({observations: [{note: "Pending evidence", evidence: [0]}]});
+const accepted = final({accept: true});
+const noEdits = final({edits: []});
+const compact = (content: string, merge: number[] = []) => final({edits: [{page: 0, content, merge}]});
+const oldSource = (index: number) => ({sessionId: "private-old-" + index, entryId: "old", fingerprint: String(index)});
+
+function seed(memory: MemoryRuntime, count: number, size: number, extra = 0) {
+    const landing = "[[Topic 001]]";
+    const pages = Array.from({length: count}, (_, i): Change => {
+        const title = "Topic " + String(i).padStart(3, "0");
+        const text = "Fact " + i + "." + (i === count - 1 ? landing : "");
+        const content = text.padEnd(size - title.length + (i ? 0 : extra - landing.length), " ");
+        return {kind: "put", title, content, sources: [oldSource(i)]};
+    });
+    const store = memory.open();
+    try { return store.publish(0, [...pages, {kind: "landing", content: landing}]); } finally { store.close(); }
+}
+
+test("exactly 80% permits a session; the next writer compresses below both marks before editing", async t => {
+    const {root, main} = fixture(t);
+    main.appendMessage({role: "user", timestamp: 1, content: "Pending evidence one"});
+    const other = SessionManager.create(root, main.getSessionDir(), {id: "second-main"});
+    other.appendMessage({role: "user", timestamp: 2, content: "Pending evidence two"});
+    const memory = new MemoryRuntime(path.join(root, "memory"));
+    memory.save({...memory.settings(), readers: 1});
+    const before = seed(memory, 400, 1000);
+    assert.equal(wikiCapacity(before).characters.used, 400000);
+    const add = (title: string) => final({edits: [{kind: "put", title, content: "Pending evidence", evidence: [0]}]});
+    const {registry, model, requests} = await scriptedRegistry([
+        observation, add("Z first"), accepted, observation,
+        compact("Fact 0. Fact 1.", [1]), accepted,
+        compact("Fact 8. Fact 9.", [1]), accepted,
+        add("Z second"), accepted,
+    ]);
+    const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+    const result = await memory.dream(ctx, {settings: memory.settings(), model: "offline/fixture"});
+    assert.match(result, /2 sessions processed.*1 compression.*20 tokens$/m);
+    assert.equal(requests.length, 10);
+    assert.equal(prompt(requests[1]).capacity.pages.used, 400);
+    assert.deepEqual(prompt(requests[4]).reductionsNeeded, {pages: 2, characters: 24});
+    assert.deepEqual(prompt(requests[6]).reductionsNeeded, {pages: 1, characters: 0});
+    assert.equal(prompt(requests[6]).walk.lastBatch.outcome, "approved");
+    assert.equal(prompt(requests[6]).walk.savedSoFar.pages, 1);
+    for (const request of requests.slice(4, 8)) {
+        assert.deepEqual(getCurrentTools(request.messages), []);
+        assert.doesNotMatch(JSON.stringify(request.messages), /private-old|private-main|Pending evidence two/);
+    }
+    const editor = prompt(requests[8]);
+    assert.equal(editor.capacity.pages.used, 399);
+    assert.ok(editor.capacity.characters.used < 400000);
+    assert.equal(editor.landing, "[[Topic 000]]");
+    const store = memory.open();
+    try {
+        const wiki = store.snapshot();
+        assert.equal(wiki.revision, 4); // seed, first session, one compression, second session
+        assert.equal(wiki.pages.length, 400);
+        assert.deepEqual(store.sources(before.pages[0].id), [oldSource(0), oldSource(1)]);
+        assert.deepEqual(store.sources(before.pages[8].id), [oldSource(8), oldSource(9)]);
+        assert.deepEqual(store.sources(before.pages[399].id), [oldSource(399)]);
+        assert.match(wiki.pages.find(p => p.title === "Topic 399")!.content, /\[\[Topic 000\]\]/);
+        assert.ok(!wiki.pages.some(p => p.title === "Topic 001" || p.title === "Topic 009"));
+    } finally { store.close(); }
+});
+
+test("character-only pressure: review loss is corrected and exactly 400000 characters is not a stopping point", async t => {
+    const {root, main} = fixture(t);
+    main.appendMessage({role: "user", timestamp: 1, content: "Pending evidence"});
+    const memory = new MemoryRuntime(path.join(root, "memory"));
+    const before = seed(memory, 200, 2000, 2);
+    const issue = {edit: 0, reason: "loss", problem: "Fact lost", basis: "Topic 000", fix: "Restore Fact 0."};
+    const {registry, model, requests} = await scriptedRegistry([
+        observation, compact("Gone"), final({accept: false, issues: [issue]}),
+        compact(before.pages[0].content.slice(0, -2)), accepted, compact("Fact 8."), accepted, noEdits,
+    ]);
+    const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+    await memory.dream(ctx, {settings: memory.settings(), model: "offline/fixture"});
+    assert.deepEqual(prompt(requests[1]).reductionsNeeded, {characters: 3, pages: 0});
+    assert.deepEqual(prompt(requests[3]).revision.feedback, [issue]);
+    assert.doesNotMatch(JSON.stringify(requests[4]), /Fact lost|Gone/);
+    assert.equal(prompt(requests[5]).capacity.characters.used, 400000);
+    assert.ok(prompt(requests[7]).capacity.characters.used < 400000);
+    const store = memory.open();
+    try {
+        assert.equal(store.snapshot().pages.length, 200);
+        assert.deepEqual(store.sources(before.pages[0].id), [oldSource(0)]);
+    } finally { store.close(); }
+});
+
+test("compression retains field errors, reviewer objections and exact net costs across repairs", async t => {
+    const {root, main} = fixture(t);
+    main.appendMessage({role: "user", timestamp: 1, content: "Pending evidence"});
+    const memory = new MemoryRuntime(path.join(root, "memory"));
+    const before = seed(memory, 401, 100);
+    const issue = {edit: 0, reason: "loss", problem: "Missing fact", basis: "Topic 002", fix: "Restore Fact 2."};
+    const {registry, model, requests} = await scriptedRegistry([
+        observation, compact("Invalid index", [88]), compact("Fact 0. Fact 1.", [1, 2]), final({accept: false, issues: [issue]}),
+        compact("Fact 0."), compact("Fact 0. Fact 1. Fact 2.", [1, 2]), accepted, noEdits,
+    ]);
+    const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+    await memory.dream(ctx, {settings: memory.settings(), model: "offline/fixture"});
+    const repair = prompt(requests[2]).submissionRepair;
+    assert.match(repair.issues.join(" "), /merge\/0 maximum 7/);
+    const reviewRetry = prompt(requests[4]).revision;
+    assert.deepEqual(reviewRetry.feedback, [issue]);
+    assert.equal(reviewRetry.saved.pages, 2);
+    assert.equal(reviewRetry.characterDelta.linkRewrites, 0);
+    assert.deepEqual(reviewRetry.reductionsIfApproved, {pages: 0, characters: 0});
+    const retry = prompt(requests[5]);
+    assert.equal(retry.revision.saved.characters, before.pages[0].content.length - "Fact 0.".length);
+    assert.match(retry.revision.feedback.fix, /merge at least two/);
+    assert.equal(retry.revision.earlierFindings[0].fix, issue.fix);
+    assert.equal(retry.reductionsNeeded.pages, 2);
+    assert.doesNotMatch(JSON.stringify(requests[6]), /Restore Fact 2|Invalid index|earlierFindings|submissionRepair/);
+});
+
+test("page-only pressure: cancelling a partially approved walk leaves the wiki and session untouched", async t => {
+    const {root, main} = fixture(t);
+    main.appendMessage({role: "user", timestamp: 1, content: "Pending evidence"});
+    const memory = new MemoryRuntime(path.join(root, "memory"));
+    const before = seed(memory, 401, 100);
+    const {registry, model, requests} = await scriptedRegistry([
+        observation, compact("Fact 0. Fact 1.", [1]), accepted,
+        observation, compact("Fact 0. Fact 1. Fact 2.", [1, 2]), accepted, noEdits,
+    ]);
+    const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+    const run = {settings: memory.settings(), model: "offline/fixture"};
+    const controller = new AbortController();
+    const result = await memory.dream(ctx, {...run, signal: controller.signal, report: ({phase}) => {
+        if (phase === "Compressing memory" && requests.length === 3) controller.abort();
+    }});
+    assert.match(result, /Cancelled.*1 unfinished/);
+    const store = memory.open();
+    try { assert.deepEqual(store.snapshot(), before); } finally { store.close(); }
+    assert.match(await memory.dream(ctx, run), /1 session processed.*1 compression/);
+    assert.equal(prompt(requests[6]).capacity.pages.used, 399);
+});
+
+test("a second pass inherits prior merges and commits independently of a rejected session", async t => {
+    const {root, main} = fixture(t);
+    main.appendMessage({role: "user", timestamp: 1, content: "Pending evidence"});
+    const memory = new MemoryRuntime(path.join(root, "memory"));
+    const before = seed(memory, 401, 100);
+    const {registry, model, requests} = await scriptedRegistry([
+        observation, compact("Fact 0. Fact 1.", [1]), accepted, ...Array(50).fill(noEdits),
+        compact("Fact 0. Fact 1. Fact 2.", [1]), accepted,
+        final({edits: [{kind: "put", title: "Unsupported", content: "Unrelated", evidence: [0]}]}),
+        veto("unsupported", "Omit this claim."), noEdits,
+        observation, noEdits,
+    ]);
+    const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+    const run = {settings: memory.settings(), model: "offline/fixture"};
+    const summary = await memory.dream(ctx, run);
+    assert.match(summary, /0 sessions processed.*1 compression.*1 rejected.*8 on uncommitted sessions/);
+    assert.equal(prompt(requests[53]).pages[0].content, "Fact 0. Fact 1.");
+    assert.equal(prompt(requests[53]).walk.pass, 2);
+    assert.equal(prompt(requests[53]).walk.priorVisits[0].saved.pages, 1);
+    const store = memory.open();
+    try {
+        assert.equal(store.snapshot().revision, 2);
+        assert.equal(store.snapshot().pages.length, 399);
+        assert.deepEqual(store.sources(before.pages[0].id), [oldSource(0), oldSource(1), oldSource(2)]);
+    } finally { store.close(); }
+    assert.match(await memory.dream(ctx, run), /1 session processed/);
+    assert.equal(prompt(requests.at(-1)!).capacity.pages.used, 399);
+});
+
+test("compression cannot publish invalid merges or private references, and a model failure aborts before session edits", async t => {
+    const {root, main} = fixture(t);
+    main.appendMessage({role: "user", timestamp: 1, content: "Pending evidence"});
+    const memory = new MemoryRuntime(path.join(root, "memory"));
+    const before = seed(memory, 401, 100);
+    const {registry, model, requests} = await scriptedRegistry([
+        observation, compact("Bad", [0]), noEdits, compact("private-main-session", [1]), noEdits,
+        compact("Fact 16. Fact 17. Fact 18.", [1, 2]), final({accept: false}),
+    ]);
+    const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+    await assert.rejects(memory.dream(ctx, {settings: memory.settings(), model: "offline/fixture"}), /compression failed.*pending.*\n.*compression review schema/);
+    assert.match(prompt(requests[2]).revision.feedback, /only once/);
+    assert.match(prompt(requests[4]).revision.feedback, /Remove source IDs/);
+    const store = memory.open();
+    try { assert.deepEqual(store.snapshot(), before); } finally { store.close(); }
+    assert.doesNotMatch(readFileSync(path.join(root, "logs", "dream-errors.log"), "utf8"), /private-main-session|Topic|Fact 16/);
+});
+
+test("a full walk with no safe progress stops before ingestion, without retrying for the backlog", async t => {
+    const {root, main} = fixture(t);
+    main.appendMessage({role: "user", timestamp: 1, content: "Pending evidence"});
+    const memory = new MemoryRuntime(path.join(root, "memory"));
+    const other = SessionManager.create(root, main.getSessionDir(), {id: "another-session"});
+    other.appendMessage({role: "user", timestamp: 2, content: "Second pending session"});
+    memory.save({...memory.settings(), readers: 1});
+    const before = seed(memory, 401, 100);
+    const {registry, model, requests} = await scriptedRegistry([
+        observation, compact("No merge"), ...Array(51).fill(noEdits),
+    ]);
+    const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
+    await assert.rejects(memory.dream(ctx, {settings: memory.settings(), model: "offline/fixture"}), /compression.*full pass.*pending/);
+    assert.match(prompt(requests[2]).revision.feedback.fix, /Reduce/);
+    assert.equal(prompt(requests.at(-1)!).pages[0].title, "Topic 400");
+    const store = memory.open();
+    try { assert.deepEqual(store.snapshot(), before); } finally { store.close(); }
+    assert.doesNotMatch(JSON.stringify(memory.history()), /Topic|Fact 0|Pending evidence/);
 });
 
 function published(memory: MemoryRuntime) {

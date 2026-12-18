@@ -42,6 +42,14 @@ test("evidence diagnostics show bounds and array sizes, not submitted numbers", 
     ]);
 });
 
+test("a malformed reviewer verdict identifies its missing issues, not an edit kind", () => {
+    const verdict = Type.Union([
+        Type.Object({accept: Type.Literal(true)}),
+        Type.Object({accept: Type.Literal(false), issues: Type.Array(Type.String())}),
+    ]);
+    assert.deepEqual(schemaIssues(verdict, {accept: false}), ["/issues required"]);
+});
+
 test("diagnostics stop at five and survive a throwing validator input", () => {
     const schema = Type.Object({accept: Type.Boolean()});
     assert.deepEqual(schemaIssues(Type.Array(schema), Array.from({length: 8}, () => ({}))),

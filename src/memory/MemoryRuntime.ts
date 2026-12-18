@@ -4,13 +4,14 @@ import {Type, type Static} from "typebox";
 import {Check} from "typebox/value";
 import {ArchiveLock} from "../server/ArchiveLock.js";
 import {JsonDefaultsFile} from "../storage/JsonDefaultsFile.js";
+import {DreamCompressor, needsCompression} from "./DreamCompressor.js";
 import {DreamEditor} from "./DreamEditor.js";
 import {DreamSessionLog, type SessionOutcome} from "./DreamSessionLog.js";
 import {DreamReaders, dreamDeferral, type DreamDeferral} from "./DreamReaders.js";
 import {discoverHistory, type HistorySession, readHistorySession, verifyHistorySession} from "./MemoryHistory.js";
 import {memoryDirectory} from "./MemoryPath.js";
 import {AUTO_SUBAGENT_MODEL} from "../subagents/SubagentDefaults.js";
-import {MemoryStore, type Snapshot} from "./MemoryStore.js";
+import {MemoryStore, wikiCapacity, type Snapshot} from "./MemoryStore.js";
 
 export const MAX_DREAM_READERS = 8;
 const DEFAULT_READERS = 4;
@@ -181,6 +182,7 @@ export class MemoryRuntime {
                 const log = new DreamSessionLog(this.directory, progress.started, settings.model, completed + 1,
                     () => progress.responses(session));
                 let outcome: SessionOutcome = "stopped";
+                let compressing = false;
                 try {
                     const reading = await readers.take(session);
                     if (!reading.entries.length) {
@@ -191,9 +193,28 @@ export class MemoryRuntime {
                         // snapshot and its private sources, after every earlier session has settled.
                         await verifyHistorySession(store, session, readers.signal);
                         this.checkSettings(run);
-                        const snapshot = store.snapshot();
-                        const hints = lookups.filter(lookup => lookup.sessionId === session.sessionId).slice(0, 8);
+                        let snapshot = store.snapshot();
                         const sources = reading.entries.map(entry => entry.source);
+                        const capacity = wikiCapacity(snapshot);
+                        if (reading.observations.length && needsCompression(capacity)) {
+                            compressing = true;
+                            const charge = usage(session);
+                            let tokens = 0;
+                            const compact = await new DreamCompressor().compress(ctx, settings, {wiki: snapshot, capacity}, store,
+                                sources, readers.signal, record => {
+                                    tokens += record.usage.totalTokens;
+                                    charge(record);
+                                }, report);
+                            compressing = false;
+                            await verifyHistorySession(store, session, readers.signal);
+                            readers.signal.throwIfAborted();
+                            this.checkSettings(run);
+                            // Maintenance is independent of the pending session. Never checkpoint its evidence here.
+                            const compressed = store.publish(snapshot.revision, compact);
+                            progress.compressed(session, snapshot, compressed, tokens);
+                            snapshot = compressed;
+                        }
+                        const hints = lookups.filter(lookup => lookup.sessionId === session.sessionId).slice(0, 8);
                         const changes = await this.editor.propose(ctx, settings, snapshot, reading, hints,
                             readers.signal, usage(session), {
                                 report, sourcesFor: id => store.sources(id),
@@ -212,6 +233,8 @@ export class MemoryRuntime {
                     if (!deferred) throw error;
                     progress.defer(deferred);
                     outcome = deferred;
+                    // A blocked wiki is shared by the entire queue. Do not retry the walk for every waiting session.
+                    if (compressing) throw new Error("Memory compression failed. Sessions remain pending.", {cause: error});
                 } finally {
                     log.finish(outcome === "stopped" && signal.aborted ? "cancelled" : outcome);
                 }
@@ -250,6 +273,7 @@ class DreamProgress {
     private readonly costs = new WeakMap<HistorySession, {tokens: number; responses: number}>();
     private committedTokens = 0;
     private learned = 0;
+    private compressions = 0;
     private changes = 0;
     private readonly titles = new Map<string, string>();
 
@@ -293,6 +317,17 @@ class DreamProgress {
         this.repeatedSubmission = undefined;
         this.committedTokens += this.costs.get(session)?.tokens ?? 0;
         this.learned++;
+        this.changed(before, after);
+    }
+
+    compressed(session: HistorySession, before: Snapshot, after: Snapshot, tokens: number): void {
+        this.compressions++;
+        this.committedTokens += tokens;
+        this.costs.get(session)!.tokens -= tokens;
+        this.changed(before, after);
+    }
+
+    private changed(before: Snapshot, after: Snapshot): void {
         const old = new Map(before.pages.map(page => [page.id, page]));
         for (const page of after.pages) {
             const previous = old.get(page.id);
@@ -320,6 +355,7 @@ class DreamProgress {
         const reasons = (counts: Map<string, number>) => [...counts].map(([reason, n]) => n + " " + reason).join(", ");
         const uncommitted = this.tokens - this.committedTokens;
         return [outcome, count(this.learned, "session") + " processed", count(this.changes, "memory change"),
+            this.compressions && count(this.compressions, "compression"),
             this.unchanged && this.unchanged + " unchanged",
             this.skipped && this.skipped + " skipped", this.oversized && this.oversized + " too large",
             this.rejected && `${this.rejected} rejected (${reasons(this.rejections)})`,

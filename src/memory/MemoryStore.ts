@@ -21,28 +21,41 @@ type WikiValidationRule =
     | "malformed link" | "broken link" | "invalid text" | "content length" | "wiki length";
 
 export class WikiValidationError extends Error {
-    constructor(readonly rule: WikiValidationRule, message: string) {
+    constructor(readonly rule: WikiValidationRule, message: string, readonly projected?: WikiCapacity) {
         super(message);
     }
 }
 
 export class PrivateSourceError extends Error {
-    constructor() {
+    constructor(readonly fields: string[]) {
         super("Source session IDs are private.");
     }
 }
 
 export const PAGE_LIMITS = {title: 100, body: 2_500, landing: 5_000} as const;
 const MAX_PAGES = 500;
+const MAX_CHARACTERS = 500_000;
 const MAX_LOOKUPS = 500;
 const MAX_PURPOSE = 500;
 
-/** Replay the whole proposal against its base, including forward links and simultaneous renames. */
-export function applyChanges(snapshot: Snapshot, changes: Change[]): Snapshot {
-    return stageChanges(snapshot, changes).wiki;
+export type WikiCapacity = ReturnType<typeof wikiCapacity>;
+
+function budget(used: number, limit: number) {
+    return {used, limit, remaining: Math.max(0, limit - used), overBy: Math.max(0, used - limit)};
 }
 
-function stageChanges(snapshot: Snapshot, changes: Change[]) {
+export function pageCharacters(page: {title?: string; content: string}): number {
+    return [...(page.title ?? "")].length + [...page.content].length;
+}
+
+export function wikiCapacity({pages, landing}: Snapshot) {
+    let characters = [...landing].length;
+    for (const page of pages) characters += pageCharacters(page);
+    return {pages: budget(pages.length, MAX_PAGES), characters: budget(characters, MAX_CHARACTERS)};
+}
+
+/** Replay the whole proposal against its base, including forward links and simultaneous renames. */
+export function stageChanges(snapshot: Snapshot, changes: Change[]) {
     const revision = snapshot.revision + 1;
     const replacements = new Map<string, Source[]>();
     const original = new Map(snapshot.pages.map(page => [page.id, page]));
@@ -67,46 +80,49 @@ function stageChanges(snapshot: Snapshot, changes: Change[]) {
         if (change.sources !== undefined) replacements.set(id, change.sources.map(checkedSource));
     }
 
-    if (pages.size > MAX_PAGES) throw new WikiValidationError("page count", `Memory is limited to ${MAX_PAGES} pages; consolidate pages first.`);
     const titles = new Set<string>();
     const renames = new Map<string, string>();
     for (const page of pages.values()) {
         const {title} = page;
         if (!title || title !== title.trim() || /[\[\]\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(title) || [...title].length > PAGE_LIMITS.title) {
-            throw new WikiValidationError("invalid title", `Use a nonempty, trimmed title of at most ${PAGE_LIMITS.title} characters without brackets or control characters.`);
+            throw new WikiValidationError("invalid title", `Invalid title ${JSON.stringify(title)}. Use a nonempty, trimmed title of at most ${PAGE_LIMITS.title} characters without brackets or control characters.`);
         }
-        if (titles.has(title)) throw new WikiValidationError("duplicate title", `Duplicate memory title: ${title}`);
+        if (titles.has(title)) throw new WikiValidationError("duplicate title", `Duplicate memory title: ${title}. Fetch and update the original, merge, or choose a distinct title.`);
         titles.add(title);
         const before = original.get(page.id);
         if (before && before.title !== title) renames.set(before.title, title);
     }
 
-    let total = 0;
     function linked(text: string, label: string, limit: number): string {
         const content = text.replace(/\[\[([^\[\]]*)\]\]|\[\[|\]\]/g, (_, target: string | undefined) => {
             if (!target) throw new WikiValidationError("malformed link", `Malformed link in ${label}; use [[Page title]].`);
             const title = renames.get(target) ?? target;
-            if (!titles.has(title)) throw new WikiValidationError("broken link", `Broken link in ${label}: [[${title}]]`);
+            if (!titles.has(title)) throw new WikiValidationError("broken link", `Broken link in ${label}: [[${title}]]. Retarget to an exact surviving title, restore the target or remove the link.`);
             return `[[${title}]]`;
         });
-        if (/[\0\p{Cs}]/u.test(content)) throw new WikiValidationError("invalid text", `Invalid text in ${label}.`);
+        if (/[\0\p{Cs}]/u.test(content)) throw new WikiValidationError("invalid text", `Invalid text in ${label}. Remove NUL or unpaired surrogate characters.`);
         const size = [...content].length;
-        if (size > limit) throw new WikiValidationError("content length", `${label} exceeds ${limit} characters; shorten the content or links.`);
-        total += size;
+        if (size > limit) throw new WikiValidationError("content length",
+            `${label} uses ${size}/${limit} characters after link rewrites. Shorten text or links by at least ${size - limit} characters.`);
         return content;
     }
 
     landing = linked(landing, "Landing page", PAGE_LIMITS.landing);
     const result = Array.from(pages.values(), page => {
         const before = original.get(page.id);
-        total += [...page.title].length;
         const content = linked(page.content, page.title, PAGE_LIMITS.body);
         // A page revision identifies the text available to a reader, not its private evidence.
         const unchanged = before && before.title === page.title && before.content === content;
         return {id: page.id, title: page.title, content, revision: unchanged ? page.revision : page.revision + 1};
     });
-    if (total > 500_000) throw new WikiValidationError("wiki length", "Published memory exceeds 500000 characters including titles and landing page; consolidate pages first.");
-    return {wiki: {revision, landing, pages: result}, replacements};
+    const wiki = {revision, landing, pages: result};
+    const capacity = wikiCapacity(wiki);
+    const {pages: count, characters} = capacity;
+    const fixes: string[] = [];
+    if (count.overBy) fixes.push(`Proposed ${count.used}/${count.limit} pages. Reuse or merge related pages to free at least ${count.overBy} slots.`);
+    if (characters.overBy) fixes.push(`Proposed ${characters.used}/${characters.limit} characters after link rewrites. Cut at least ${characters.overBy} characters of redundancy, not facts.`);
+    if (fixes.length) throw new WikiValidationError(count.overBy ? "page count" : "wiki length", fixes.join(" "), capacity);
+    return {wiki, capacity, replacements};
 }
 
 function checkIdentity(value: string): void {
@@ -262,16 +278,23 @@ export class MemoryStore {
     /** Preflight drafts before review; publish repeats this check inside the write transaction. */
     checkPrivateIds(changes: Change[], processed: Source[]): void {
         const ids = this.privateIds(processed);
-        const fields: string[] = [];
+        const fields = new Map<string, string>();
+        let edit = 0;
         for (const change of changes) {
+            // Merge deletions have no submitted text or independent edit index.
             if (change.kind === "delete") continue;
-            fields.push(change.content);
+            fields.set(`edits[${edit}].content`, change.content);
             if (change.kind === "put") {
-                fields.push(change.title);
+                fields.set(`edits[${edit}].title`, change.title);
                 for (const source of change.sources ?? []) ids.add(source.sessionId);
             }
+            edit++;
         }
-        if (privatePatterns(ids, fields.join("\0")).length) throw new PrivateSourceError();
+        const patterns = privatePatterns(ids, [...fields.values()].join("\0"));
+        if (patterns.length) {
+            const matches = [...fields].filter(([, text]) => patterns.some(pattern => text.search(pattern) >= 0));
+            throw new PrivateSourceError(matches.map(([field]) => field));
+        }
     }
 
     /** The old editor could write source references as prose. Migrate those too, not just its JSON. */

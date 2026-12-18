@@ -24,6 +24,10 @@ function fixture(t: TestContext) {
     return {root, main};
 }
 
+function veto(reason: string, fix: string) {
+    return final({accept: false, issues: [{edit: 0, reason, problem: "Incorrect Kestrel detail", basis: "Entry 0 specifies mica.", fix}]});
+}
+
 function rejectionLog(root: string) {
     const file = path.join(root, "logs", "dream-rejections.log");
     const text = readFileSync(file, "utf8");
@@ -105,7 +109,7 @@ test("private-source and review feedback stay local; only the corrected draft is
         final({observations: [{note: put.content, evidence: [0]}]}),
         final({edits: [{...put, content: main.getSessionId()}, landing]}),
         final({edits: [{...put, content: "Kestrel uses mica costing $99."}, landing]}),
-        final({accept: false, reason: "unsupported", feedback}),
+        veto("unsupported", feedback),
         final({edits: [put, landing]}), final({accept: true}),
     ]);
     const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
@@ -114,7 +118,9 @@ test("private-source and review feedback stay local; only the corrected draft is
     const result = await memory.dream(ctx, run);
     assert.match(result, /1 session processed.*2 memory changes.*12 tokens/);
     assert.equal(prompt(requests[2]).revision.reason, "private source");
-    assert.equal(prompt(requests[4]).revision.feedback, feedback);
+    assert.match(prompt(requests[2]).revision.feedback, /edits\[0\]\.content/);
+    assert.doesNotMatch(prompt(requests[2]).revision.feedback, /private-main-session/);
+    assert.equal(prompt(requests[4]).revision.feedback[0].fix, feedback);
     assert.doesNotMatch(JSON.stringify([requests[3], requests[5], result, memory.history()]), /private-main-session|cost estimate/);
     assert.doesNotMatch(result, /rejected|failed/);
     const records = rejectionLog(root);
@@ -140,7 +146,7 @@ for (const outcome of ["repeated veto", "empty revision", "cancellation"]) {
         const reading = final({observations: [{note: "Mica", evidence: [0]}]});
         const draft = final({edits: [{kind: "put", title: "Kestrel", content: "Silver", evidence: [0]}]});
         const {registry, model, requests} = await scriptedRegistry([
-            reading, draft, final({accept: false, reason: "correction", feedback: "private critique"}),
+            reading, draft, veto("correction", "private critique"),
             ...(outcome === "cancellation" ? [] : [outcome === "empty revision" ? final({edits: []}) : draft]),
             reading, final({edits: [{kind: "put", title: "Kestrel", content: "Mica", evidence: [0]}]}), final({accept: true}),
         ]);
@@ -181,8 +187,8 @@ test("a seventh-response veto still gets a revised draft and independent review 
     const {registry, model, requests} = await scriptedRegistry([
         final({observations: [{note: put.content, evidence: [0]}]}),
         draft("Kestrel uses [[missing title]]."), draft("Kestrel uses [[missing title 2]]."),
-        draft("Kestrel uses silver."), final({accept: false, reason: "correction"}),
-        draft("Kestrel uses mica costing $99."), final({accept: false, reason: "unsupported", feedback}),
+        draft("Kestrel uses silver."), veto("correction", "private critique"),
+        draft("Kestrel uses mica costing $99."), veto("unsupported", feedback),
         draft(put.content), final({accept: true}),
     ]);
     const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
@@ -191,7 +197,7 @@ test("a seventh-response veto still gets a revised draft and independent review 
     assert.match(result, /1 session processed.*1 memory change.*18 tokens/);
     assert.doesNotMatch(result, /rejected|failed/);
     assert.equal(requests.length, 9);
-    assert.equal(prompt(requests[7]).revision.feedback, feedback);
+    assert.equal(prompt(requests[7]).revision.feedback[0].fix, feedback);
     assert.deepEqual(prompt(requests[8]).evidence, prompt(requests[0]).evidence);
     assert.deepEqual(prompt(requests[8]).edits, [put]);
     assert.doesNotMatch(JSON.stringify(requests[8]), /cost estimate|\$99|missing title|silver/i);
@@ -217,7 +223,7 @@ test("reader rejections and a failed revision have distinct pending outcomes", a
         final({observations: [{note: "Mica", evidence: [99]}]}),
         final({observations: [{note: "Mica", evidence: [0]}]}),
         final({edits: [{kind: "put", title: "Kestrel", content: "Silver", evidence: [0]}]}),
-        final({accept: false, reason: "correction", feedback: "private critique"}),
+        veto("correction", "private critique"),
         final({edits: false}),
     ]);
     const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;

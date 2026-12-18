@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {test, type TestContext} from "node:test";
-import {applyChanges, MemoryStore, PrivateSourceError, WikiValidationError, type Change, type Lookup, type Source} from "../src/memory/MemoryStore.js";
+import {stageChanges, MemoryStore, PrivateSourceError, WikiValidationError, type Change, type Lookup, type Source} from "../src/memory/MemoryStore.js";
 import {SqliteDatabase} from "../src/storage/sqlite.js";
 import {mockIsolatedDatabaseOpens} from "./fixtures/IsolatedTestDatabase.js";
 
@@ -162,7 +162,7 @@ test("staging is pure and replayable, updates all incoming links once and preser
         {kind: "put", title: "Two", content: "plain"},
         {kind: "put", title: "Unrelated", content: "One"},
     ];
-    const staged = applyChanges(empty, changes);
+    const {wiki: staged} = stageChanges(empty, changes);
     assert.deepEqual(empty.pages, []);
     assert.deepEqual(store.publish(0, changes, [source]), staged);
     const before = store.snapshot();
@@ -174,7 +174,7 @@ test("staging is pure and replayable, updates all incoming links once and preser
         {kind: "put", id: one.id, title: "Two", content: one.content},
         {kind: "put", id: two.id, title: "One", content: two.content},
     ];
-    const next = applyChanges(before, rename);
+    const {wiki: next} = stageChanges(before, rename);
     assert.deepEqual(before, staged);
     assert.equal(next.landing, "[[Two]] and [[One]]");
     assert.deepEqual(next.pages, [
@@ -262,7 +262,7 @@ test("a reader sees only committed snapshots and competing writers cannot publis
     writer.publish(base.revision, changes, [source]);
     const changed = {...source, fingerprint: "changed"};
     assert.throws(() => reader.publish(base.revision, [{kind: "landing", content: "stale"}], [changed]), /Stale/);
-    assert.deepEqual(reader.snapshot(), applyChanges(base, changes));
+    assert.deepEqual(reader.snapshot(), stageChanges(base, changes).wiki);
     assert.equal(writer.processed(changed), false);
     assert.equal(reader.processed(source), true);
 });
@@ -296,7 +296,7 @@ test("wiki validation rules identify failures without including submitted text",
         ["x".repeat(2501), "content length"],
     ];
     for (const [content, rule] of cases) {
-        assert.throws(() => applyChanges(base, [{kind: "put", title: "Submitted title", content}]), (error: unknown) => {
+        assert.throws(() => stageChanges(base, [{kind: "put", title: "Submitted title", content}]), (error: unknown) => {
             assert.ok(error instanceof WikiValidationError);
             assert.equal(error.rule, rule);
             return true;
@@ -343,7 +343,16 @@ test("aggregate content and page count limits include titles and landing text", 
     const full = store.snapshot();
     assert.equal(full.pages.length, 500);
     assert.throws(() => store.publish(full.revision, [{kind: "landing", content: "x"}]), /500000/);
-    assert.throws(() => store.publish(full.revision, [{kind: "put", title: "overflow", content: ""}]), /500 pages/);
+    assert.throws(() => store.publish(full.revision, [{kind: "put", title: "overflow", content: "🌕"}]), (error: unknown) => {
+        assert.ok(error instanceof WikiValidationError);
+        assert.equal(error.rule, "page count");
+        assert.match(error.message, /501\/500 pages.*500009\/500000 characters/);
+        assert.deepEqual(error.projected, {
+            pages: {used: 501, limit: 500, remaining: 0, overBy: 1},
+            characters: {used: 500009, limit: 500000, remaining: 0, overBy: 9},
+        });
+        return true;
+    });
     assert.deepEqual(store.snapshot(), full);
 });
 

@@ -31,39 +31,53 @@ bool fuse_set_feature_flag(struct fuse_conn_info *connection, uint64_t flag) {
     return true;
 }
 
+static bool type_hint_only(const char *name, const struct stat *st, enum fuse_fill_dir_flags flags) {
+    if (flags != 0) return false;
+    if (!st) return true;
+    return strcmp(name, ".") != 0 && strcmp(name, "..") != 0
+        && st->st_mode != 0 && (st->st_mode & ~S_IFMT) == 0
+        && !st->st_dev && !st->st_ino && !st->st_nlink && !st->st_uid && !st->st_gid
+        && !st->st_rdev && !st->st_size && !st->st_blksize && !st->st_blocks
+        && !st->st_atim.tv_sec && !st->st_atim.tv_nsec && !st->st_mtim.tv_sec
+        && !st->st_mtim.tv_nsec && !st->st_ctim.tv_sec && !st->st_ctim.tv_nsec;
+}
+
 typedef struct {
     unsigned int entries;
     off_t offset;
-    bool name_only;
+    bool types_only;
+    unsigned int hints;
     bool stopped;
 } probe_directory_t;
 
 static int probe_fill_directory(void *buffer, const char *name, const struct stat *attributes,
     off_t offset, enum fuse_fill_dir_flags flags) {
-    (void) name;
     probe_directory_t *directory = buffer;
-    directory->name_only = directory->name_only && attributes == NULL && flags == 0;
+    directory->types_only &= type_hint_only(name, attributes, flags);
     if (directory->entries == 1 && !directory->stopped) {
         directory->stopped = true;
         return 1;
     }
     directory->entries++;
+    if (attributes) directory->hints++;
     directory->offset = offset;
     return 0;
 }
 
 typedef struct {
     char names[64][256];
+    mode_t types[64];
     unsigned int count;
-    bool name_only;
+    bool types_only;
 } probe_names_t;
 
 static int probe_fill_names(void *buffer, const char *name, const struct stat *attributes,
     off_t offset, enum fuse_fill_dir_flags flags) {
     (void) offset;
     probe_names_t *directory = buffer;
-    directory->name_only = directory->name_only && attributes == NULL && flags == 0;
+    directory->types_only &= type_hint_only(name, attributes, flags);
     if (directory->count == 64 || strlen(name) >= sizeof(directory->names[0])) return 1;
+    directory->types[directory->count] = attributes ? attributes->st_mode : 0;
     strcpy(directory->names[directory->count++], name);
     return 0;
 }
@@ -271,7 +285,8 @@ static int probe_callbacks(int argc, char **argv, struct pilot_fuse_state *state
     } else if (strcmp(argv[3], "init") == 0 && argc == 5) {
         uint64_t forbidden = FUSE_CAP_WRITEBACK_CACHE
             | FUSE_CAP_PASSTHROUGH | FUSE_CAP_ASYNC_DIO | FUSE_CAP_ATOMIC_O_TRUNC
-            | FUSE_CAP_NO_OPEN_SUPPORT | FUSE_CAP_NO_OPENDIR_SUPPORT;
+            | FUSE_CAP_NO_OPEN_SUPPORT | FUSE_CAP_NO_OPENDIR_SUPPORT
+            | FUSE_CAP_READDIRPLUS | FUSE_CAP_READDIRPLUS_AUTO;
         uint64_t preserved = FUSE_CAP_ASYNC_READ | (UINT64_C(1) << 40);
         struct fuse_conn_info connection;
         memset(&connection, 0, sizeof(connection));
@@ -360,7 +375,7 @@ static int probe_callbacks(int argc, char **argv, struct pilot_fuse_state *state
     } else if (strcmp(argv[3], "readdir") == 0 && argc == 5) {
         info.flags = O_RDONLY | O_DIRECTORY;
         if (operations.opendir(argv[4], &info) != 0) return 65;
-        probe_directory_t directory = {.name_only = true};
+        probe_directory_t directory = {.types_only = true};
         result = operations.readdir(argv[4], &directory, probe_fill_directory, 0, &info, FUSE_READDIR_PLUS);
         unsigned int first_entries = directory.entries;
         if (result == 0) {
@@ -374,9 +389,9 @@ static int probe_callbacks(int argc, char **argv, struct pilot_fuse_state *state
         info.flags = 0;
         int pointer_result = operations.getattr(argv[4], &attributes, &info);
         if (operations.releasedir(argv[4], &info) != 0) return 65;
-        printf("{\"result\":%d,\"firstEntries\":%u,\"entries\":%u,\"nameOnly\":%s,"
+        printf("{\"result\":%d,\"firstEntries\":%u,\"entries\":%u,\"typesOnly\":%s,\"hints\":%u,"
             "\"directoryAttributes\":%s,\"pointerHandleRejected\":%s}\n",
-            result, first_entries, directory.entries, directory.name_only ? "true" : "false",
+            result, first_entries, directory.entries, directory.types_only ? "true" : "false", directory.hints,
             directory_attributes ? "true" : "false", pointer_result == -EBADF ? "true" : "false");
         goto complete;
     } else if (strcmp(argv[3], "truncate") == 0 && argc == 5) {
@@ -519,13 +534,17 @@ static int probe_callbacks(int argc, char **argv, struct pilot_fuse_state *state
             full_result, flush_result, data_result);
         goto complete;
     } else if (strcmp(argv[3], "names") == 0 && argc == 5) {
-        probe_names_t directory = {.name_only = true};
+        probe_names_t directory = {.types_only = true};
         result = operations.opendir(argv[4], &info);
         if (result == 0) {
-            result = operations.readdir(argv[4], &directory, probe_fill_names, 0, &info, FUSE_READDIR_PLUS);
+            result = operations.readdir(argv[4], &directory, probe_fill_names, 0, &info, 0);
             if (operations.releasedir(argv[4], &info) != 0) return 65;
         }
-        printf("{\"result\":%d,\"nameOnly\":%s,\"names\":[", result, directory.name_only ? "true" : "false");
+        printf("{\"result\":%d,\"typesOnly\":%s,\"types\":[", result, directory.types_only ? "true" : "false");
+        for (unsigned int index = 0; index < directory.count; index++) {
+            printf("%s%u", index == 0 ? "" : ",", directory.types[index]);
+        }
+        printf("],\"names\":[");
         /* Names in this fixture are deliberately simple ASCII. */
         for (unsigned int index = 0; index < directory.count; index++) {
             printf("%s\"%s\"", index == 0 ? "" : ",", directory.names[index]);

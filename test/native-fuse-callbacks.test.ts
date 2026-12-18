@@ -317,7 +317,7 @@ for (const mode of ["path", "handle"]) {
     });
 }
 
-test("readdir PLUS requests retain name-only filling, offsets and directory getattr", async () => {
+test("readdir PLUS requests give only type hints and preserve offsets and directory getattr", async () => {
     await withFixture(async (directory) => {
         const target = path.join(directory, "directory");
         await mkdir(target);
@@ -327,7 +327,8 @@ test("readdir PLUS requests retain name-only filling, offsets and directory geta
         assert.equal(result.result, 0);
         assert.equal(result.firstEntries, 1);
         assert.equal(result.entries, 4);
-        assert.equal(result.nameOnly, true);
+        assert.equal(result.typesOnly, true);
+        assert.equal(result.hints, 2);
         assert.equal(result.directoryAttributes, true);
         assert.equal(result.pointerHandleRejected, true);
         const denied = await probe(directory, [policy(directory, PolicyResponse.DENIED)], "readdir", target);
@@ -599,7 +600,8 @@ type ProbeResult = {
     size: number;
     firstEntries: number;
     entries: number;
-    nameOnly: boolean;
+    typesOnly: boolean;
+    hints: number;
     directoryAttributes: boolean;
     pointerHandleRejected: boolean;
     statusFlags: number;

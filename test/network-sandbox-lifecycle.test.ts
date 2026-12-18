@@ -100,6 +100,10 @@ for (const cancellation of ["abort", "timeout"] as const) {
     });
 }
 
+test("worker timeout preserves the remaining scan budget across approval waits", async (t) => {
+    await checkCancellation(t, "network sandbox worker", "timeout", true, 2_500);
+});
+
 for (const stage of ["missing", "exit", "closed pipe", "ready"] as const) {
     const description = stage === "ready"
         ? "released worker forwards all binary stderr and cleans up"
@@ -183,6 +187,7 @@ async function checkCancellation(
     stage: StalledStage,
     cancellation: Cancellation,
     approvalWait = false,
+    timeoutRemainingMs?: number,
 ): Promise<void> {
     const originalSpawn = ManagedChildProcess.spawn;
     const processes: ManagedChildProcess[] = [];
@@ -308,6 +313,7 @@ async function checkCancellation(
         globalIpv6Available: false,
         signal: controller.signal,
         timeoutSeconds: cancellation === "timeout" ? 4 : 10,
+        timeoutRemainingMs,
         approvalWaitScope,
         decide: () => NetworkDecision.DENY,
     });
@@ -335,7 +341,7 @@ async function checkCancellation(
             else {
                 releaseApprovalWait();
                 releaseApprovalWait = undefined;
-                advance(2_999);
+                advance((timeoutRemainingMs ?? 4_000) - 1_001);
                 await new Promise<void>((resolve) => setImmediate(resolve));
                 assert.equal(finished, false, "resume must preserve the original remaining budget");
                 advance(1);

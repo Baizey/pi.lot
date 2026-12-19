@@ -10,7 +10,7 @@ import {
 import {ModelRegistry, ModelRuntime, SessionManager, type ExtensionToolContext, type UsageRecord} from "@earendil-works/pi-coding-agent";
 import {Type} from "typebox";
 import {memoryTool, navigationTools} from "../src/memory/Librarian.js";
-import {runMemoryAgent} from "../src/memory/MemoryAgent.js";
+import {runMemoryAgent, SessionTooLarge} from "../src/memory/MemoryAgent.js";
 import {MemoryStore} from "../src/memory/MemoryStore.js";
 
 const noAnswer = {outcome: "unanswered", answer: "No relevant memory.", citations: []};
@@ -61,6 +61,59 @@ test("child lookup uses only its selected model and navigation tools; traces pin
     assert.deepEqual(trace, {sessionId: "child", callId: "lookup", purpose: "Why queued?", time: trace.time,
         outcome: "partial", fetched: [ref, {id: branch.id, revision: branch.revision}], cited: [ref]});
     assert.equal(f.closed(), 1);
+});
+
+test("long questions and searches can lead to a large fetch and a complete, fully cited answer", async t => {
+    const f = await fixture(t);
+    const purpose = "What changed? " + "context ".repeat(300);
+    const query = "search text ".repeat(50);
+    const titles = Array.from({length: 13}, (_, i) => `Decision ${i}`);
+    const {pages} = f.store.publish(0, titles.map((title, i) => ({kind: "put", title, content: i ? `Change ${i}` : query})));
+    const expected = {outcome: "answered", answer: "Explanation. ".repeat(160), citations: titles};
+    let turn = 0;
+    f.registry.streamSimple = (_model, context) => {
+        const last = context.messages.at(-1);
+        if (++turn === 1) {
+            assert.equal(last?.content, JSON.stringify({purpose, landing: ""}));
+            const system = getCurrentSystemPrompt(context.messages);
+            assert.match(system, /Aim to finish within 120 seconds and 8 model responses/);
+            assert.match(system, /8 or fewer tool calls per response/);
+            assert.match(system, /2000 characters or fewer and 12 or fewer citations/);
+            return reply([call("memory_search", {query})]);
+        }
+        assert.ok(last?.role === "toolResult" && !last.isError);
+        const result = JSON.parse(contentText(last.content));
+        if (turn === 2) {
+            assert.deepEqual(result, [titles[0]]);
+            return reply([call("memory_fetch", {titles})]);
+        }
+        assert.deepEqual(result, {pages: pages.map(({title, content}) => ({title, content})), missing: []});
+        return final(expected);
+    };
+    assert.deepEqual(JSON.parse(contentText((await f.ask(undefined, purpose)).content)), expected);
+    const [trace] = f.store.recentLookups(1);
+    const refs = pages.map(({id, revision}) => ({id, revision}));
+    assert.deepEqual(trace.fetched, refs);
+    assert.deepEqual(trace.cited, refs);
+});
+
+test("response tokens follow the model and remaining context; oversized requests fail before dispatch", async t => {
+    const f = await fixture(t);
+    seed(f.store);
+    const budgets: (number | undefined)[] = [];
+    f.registry.streamSimple = (_model, _context, options) => {
+        budgets.push(options?.maxTokens);
+        return final(noAnswer);
+    };
+    f.ctx.model = {...f.model, contextWindow: 32_768, maxTokens: 16_384};
+    await f.ask();
+    f.ctx.model = {...f.model, maxTokens: 16_384};
+    await f.ask();
+    await assert.rejects(f.ask(undefined, "x".repeat(40_000)), SessionTooLarge);
+    await assert.rejects(f.ask(undefined, "   "), /self-contained question/);
+    assert.equal(budgets.length, 2);
+    assert.equal(budgets[0], 16_384);
+    assert.ok(budgets[1] && budgets[1] < f.model.contextWindow);
 });
 
 test("navigation lists sorted titles, filters by prefix and searches literal text without exposing bodies", async (t) => {
@@ -139,7 +192,7 @@ test("ephemeral callers leave no trace on success, forbidden calls or malformed 
     assert.equal(f.closed(), 6);
 });
 
-test("cancellation and deadline interrupt even a stalled stream, record failure and close each store", async (t) => {
+test("cancellation and idle timeout interrupt a stalled stream, record failure and close each store", async (t) => {
     const f = await fixture(t);
     seed(f.store);
     t.mock.timers.enable({apis: ["setTimeout"]});
@@ -177,7 +230,7 @@ test("caller cancellation accounts for usage delivered on abort without acceptin
     assert.equal(f.closed(), 1);
 });
 
-test("shared runner validates nested submissions, enforces its own allowlist and counts the final turn", async (t) => {
+test("shared runner validates nested submissions and enforces its own allowlist", async (t) => {
     const f = await fixture(t);
     const tools = navigationTools(f.store.snapshot());
     const submit = {
@@ -185,14 +238,11 @@ test("shared runner validates nested submissions, enforces its own allowlist and
         accept: ({edits}: {edits: (boolean | number)[]}) => edits,
     };
     const options = {model: f.model, registry: f.registry, signal: new AbortController().signal, thinkingLevel: "off" as const,
-        tools, system: "Edit", prompt: "Evidence", submit, maxTurns: 2};
+        tools, system: "Edit", prompt: "Evidence", submit};
     let turns = 0;
     f.registry.streamSimple = () => ++turns === 1 ? reply([call("memory_overview", {})]) : final({edits: [1, false]});
     await assert.rejects(runMemoryAgent({...options, tools: [{...tools[0], name: "read"}]}), /Invalid memory tool/);
     assert.deepEqual(await runMemoryAgent(options), [1, false]);
-    turns = 0;
-    await assert.rejects(runMemoryAgent({...options, maxTurns: 1}), /turn limit/);
-    assert.equal(turns, 1);
     f.registry.streamSimple = () => final({edits: ["1"]});
     await assert.rejects(runMemoryAgent(options), /schema mismatch/);
 });
@@ -223,7 +273,7 @@ async function fixture(t: TestContext, ephemeral = false) {
         reader.close = () => { close(); closed++; };
         return reader;
     }, (record) => usage.push(record));
-    const ask = (signal?: AbortSignal) => tool.execute("lookup", {purpose: "Why queued?"}, signal, undefined, ctx);
+    const ask = (signal?: AbortSignal, purpose = "Why queued?") => tool.execute("lookup", {purpose}, signal, undefined, ctx);
     return {store, session, ctx, registry, model, ask, usage, closed: () => closed};
 }
 

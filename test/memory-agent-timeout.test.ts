@@ -122,22 +122,53 @@ test("caller cancellation keeps its own reason and counts a simultaneous final r
     assert.equal(f.usage.length, 1);
 });
 
-test("librarian navigation and progress do not renew its overall two-minute deadline", async t => {
+test("librarian can make more than eight calls per response and navigate past eight responses", async t => {
     const f = await fixture(t);
     const result = f.run();
     await setImmediate();
-    t.mock.timers.tick(60_000);
+    f.finish("toolUse", Array.from({length: 9}, (_, i) => ({...overview, id: `batch-${i}`})));
+    await setImmediate();
+    for (let i = 0; i < 8; i++) {
+        f.finish("toolUse", [{...overview, id: `next-${i}`}]);
+        await setImmediate();
+    }
+    assert.equal(f.requests[9].toolChoice, undefined);
+    assert.equal(getCurrentTools(f.requests[9].context.messages).length, 1);
+    f.finish("stop");
+    assert.equal(await result, true);
+    assert.equal(f.executions(), 17);
+    assert.equal(f.usage.length, 10);
+});
+
+test("librarian navigation and streaming renew idle time without an overall or dream response cap", async t => {
+    const f = await fixture(t);
+    const result = f.run();
+    await setImmediate();
+    t.mock.timers.tick(100_000);
     f.finish("toolUse", [overview]);
     await setImmediate();
-    await f.delta(50_000, "text_delta");
-    assert.equal(f.signals[1].aborted, false);
-    assert.equal(f.requests[1].toolChoice, undefined);
-    assert.equal(getCurrentTools(f.requests[1].context.messages).length, 1);
-    t.mock.timers.tick(10_000);
+    await f.delta(100_000, "thinking_delta");
+    for (let i = 0; i < 6; i++) await f.delta(100_000, "text_delta");
+    f.finish("stop");
+    assert.equal(await result, true);
+    assert.equal(f.usage.length, 2);
+    t.mock.timers.tick(120_000);
+    assert.ok(f.signals.every(signal => !signal.aborted));
+});
+
+test("a librarian stalls after two minutes without meaningful progress", async t => {
+    const f = await fixture(t);
+    const result = f.run();
+    await setImmediate();
+    await f.delta(90_000, "toolcall_delta");
+    await f.delta(90_000, "text_delta", "");
+    t.mock.timers.tick(29_999);
+    assert.equal(f.signals[0].aborted, false);
+    t.mock.timers.tick(1);
     await assert.rejects(result, error => error instanceof Error && !(error instanceof MemoryAgentTimeout)
         && error.message === "Memory agent timed out");
-    assert.equal(f.signals[1].aborted, true);
-    assert.equal(f.usage.length, 1);
+    assert.equal(f.signals[0].aborted, true);
+    assert.equal(f.usage.length, 0);
 });
 
 test("submission failures report safe categories without echoing model output", async t => {
@@ -190,7 +221,7 @@ async function fixture(t: TestContext) {
     function run(dreamPhase?: MemoryAgentOptions<boolean>["dreamPhase"], navigation = true) {
         return runMemoryAgent({
             model, registry, signal: controller.signal, thinkingLevel: "medium", system: "Test", prompt: "Fixture",
-            ...(dreamPhase ? {dreamPhase} : {maxTurns: 2}), onUsage: record => usage.push(record),
+            dreamPhase, onUsage: record => usage.push(record),
             tools: navigation ? [{
                 name: "memory_overview", label: "List", description: "List", parameters: Type.Object({}),
                 async execute() {

@@ -14,7 +14,7 @@ export class SessionTooLarge extends Error {
     }
 }
 
-type DreamPhase = "read" | "edit" | "review" | "compress" | "compression review";
+type DreamPhase = "read" | "edit" | "compress";
 
 export class MemoryAgentTimeout extends Error {
     constructor(readonly phase: DreamPhase) {

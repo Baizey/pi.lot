@@ -18,10 +18,10 @@ test("dreaming shows the live phase without invented progress until inventory is
 });
 
 test("dreaming counts the active session but fills the bar only for finished sessions", () => {
-    const status = {phase: "Review", completed: 0, total: 4, tokens: 123, model: "local/one"};
+    const status = {phase: "Editing", completed: 0, total: 4, tokens: 123, model: "local/one"};
     const widget = new DreamingWidget(() => status, theme);
     const row = () => stripVTControlCharacters(widget.render(80)[0]);
-    assert.match(row(), /^Dreaming ░+ 1\/4 · Review · 123 tokens · local\/one$/);
+    assert.match(row(), /^Dreaming ░+ 1\/4 · Editing · 123 tokens · local\/one$/);
     status.completed = 2;
     assert.match(row(), /█+░+ 3\/4/);
     status.completed = 4;
@@ -37,22 +37,22 @@ test("dreaming keeps deferred failures visible without adding a second row", () 
 });
 
 test("dreaming shows rejections neutrally and omits zero outcomes", () => {
-    const status = {phase: "Review", completed: 3, total: 8, failures: 0, rejected: 2};
+    const status = {phase: "Editing", completed: 3, total: 8, failures: 0, rejected: 2};
     const widget = new DreamingWidget(() => status, theme);
     const [row] = widget.render(80);
-    assert.match(stripVTControlCharacters(row), /4\/8 · 2 rejected · Review$/);
+    assert.match(stripVTControlCharacters(row), /4\/8 · 2 rejected · Editing$/);
     assert.ok(row.includes(theme.fg("muted", " · 2 rejected")));
     status.rejected = 0;
-    assert.match(stripVTControlCharacters(widget.render(80)[0]), /4\/8 · Review$/);
+    assert.match(stripVTControlCharacters(widget.render(80)[0]), /4\/8 · Editing$/);
 });
 
 test("dreaming keeps failure warnings before rejections as the row shrinks", () => {
     const widget = new DreamingWidget(() => ({
-        phase: "Review", completed: 6, total: 8, failures: 1, rejected: 3, tokens: 100,
+        phase: "Editing", completed: 6, total: 8, failures: 1, rejected: 3, tokens: 100,
     }), theme);
     const [row] = widget.render(80);
     assert.ok(row.includes(theme.fg("warning", " · 1 failed")));
-    assert.match(stripVTControlCharacters(row), /7\/8 · 1 failed · 3 rejected · Review · 100 tokens$/);
+    assert.match(stripVTControlCharacters(row), /7\/8 · 1 failed · 3 rejected · Editing · 100 tokens$/);
     for (let width = 0; width <= 80; width++) {
         const lines = widget.render(width);
         assert.equal(lines.length, 1);

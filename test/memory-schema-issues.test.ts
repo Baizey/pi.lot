@@ -42,12 +42,12 @@ test("evidence diagnostics show bounds and array sizes, not submitted numbers", 
     ]);
 });
 
-test("a malformed reviewer verdict identifies its missing issues, not an edit kind", () => {
-    const verdict = Type.Union([
-        Type.Object({accept: Type.Literal(true)}),
-        Type.Object({accept: Type.Literal(false), issues: Type.Array(Type.String())}),
+test("an incomplete deletion reports its missing title, not a replacement body", () => {
+    const edit = Type.Union([
+        Type.Object({kind: Type.Literal("put"), content: Type.String()}),
+        Type.Object({kind: Type.Literal("delete"), title: Type.String()}),
     ]);
-    assert.deepEqual(schemaIssues(verdict, {accept: false}), ["/issues required"]);
+    assert.deepEqual(schemaIssues(edit, {kind: "delete"}), ["/title required"]);
 });
 
 test("diagnostics stop at five and survive a throwing validator input", () => {

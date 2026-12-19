@@ -67,7 +67,7 @@ test("dreams without navigation request final JSON immediately", async t => {
 test("signed commentary cannot contaminate the final submission or bypass its schema", async t => {
     const f = await fixture(t);
     for (const text of ["true", "42"]) {
-        const result = f.run("review", false);
+        const result = f.run("compress", false);
         await setImmediate();
         f.finish("stop", [
             {type: "text", text: "Checking the evidence", textSignature: JSON.stringify({v: 1, id: "msg_1", phase: "commentary"})},
@@ -97,14 +97,14 @@ test("an empty delta does not extend a stalled dream response, even without prov
 
 test("a trickling dream response stops at ten minutes and accounts for final usage on abort", async t => {
     const f = await fixture(t);
-    const result = f.run("review");
+    const result = f.run("compress");
     await setImmediate();
     f.signals[0].addEventListener("abort", () => f.finish("aborted"));
     for (let i = 0; i < 5; i++) await f.delta(100_000, "thinking_delta");
     t.mock.timers.tick(99_999);
     assert.equal(f.signals[0].aborted, false);
     t.mock.timers.tick(1);
-    await assert.rejects(result, error => error instanceof MemoryAgentTimeout && error.phase === "review");
+    await assert.rejects(result, error => error instanceof MemoryAgentTimeout && error.phase === "compress");
     assert.equal(f.usage.length, 1);
     assert.equal(f.signals.length, 1);
 });

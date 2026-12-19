@@ -199,32 +199,32 @@ test("a correction during inference and copied private IDs both defer the whole 
     assert.equal(inspect().pages[0].content, "B");
 });
 
-test("live counts and history distinguish vetoed edits from sessions that failed to produce a submission", async t => {
+test("live counts and history distinguish invalid edits from sessions that failed to produce a submission", async t => {
     const {directory, ctx, first, session, editor, local, run, updates} = fixture(t);
     for (const saved of [first, session(), session(), session(), session()]) say(saved, "A fact");
     const issues = [
-        new DreamRejected("private", "review unsupported"),
+        new DreamRejected("private", "edit validation"),
         new DreamRejected("private", "edit evidence"),
         new DreamSubmissionFailure("edit", new InvalidMemorySubmission("schema", "private")),
-        new MemoryAgentTimeout("review"),
+        new MemoryAgentTimeout("edit"),
     ];
     const logFile = path.join(directory, "..", "logs", "dream-errors.log");
     t.mock.method(editor, "propose", async () => {
         const issue = issues.shift();
         if (issue) throw issue;
-        assert.match(readFileSync(logFile, "utf8"), /review timeout/);
+        assert.match(readFileSync(logFile, "utf8"), /edit timeout/);
         return [];
     });
     const result = await local.dream(ctx, run);
     const counts = updates.filter(s => s.completed !== undefined).map(s => [s.rejected, s.failures]);
     assert.deepEqual(counts, [[0, 0], [1, 0], [2, 0], [2, 1], [2, 2]]);
     for (const report of [result, local.history()[0]]) {
-        assert.match(report, /2 rejected \(1 review unsupported, 1 edit evidence\).*2 failed \(1 edit schema, 1 review timeout\)/);
+        assert.match(report, /2 rejected \(1 edit validation, 1 edit evidence\).*2 failed \(1 edit schema, 1 edit timeout\)/);
         assert.doesNotMatch(report, /private/);
     }
     const log = readFileSync(logFile, "utf8");
     assert.doesNotMatch(log, /private/);
-    assert.deepEqual(log.trim().split("\n").map(line => JSON.parse(line).reason), ["edit schema", "review timeout"]);
+    assert.deepEqual(log.trim().split("\n").map(line => JSON.parse(line).reason), ["edit schema", "edit timeout"]);
     assert.match(await local.dream(ctx, run), /4 sessions processed/);
 });
 
@@ -234,7 +234,7 @@ test("an unwritable log cannot turn a deferred failure into a stopped run", asyn
     for (const saved of [first, session()]) say(saved, "A fact");
     let attempt = 0;
     t.mock.method(editor, "propose", async () => {
-        if (++attempt === 1) throw new MemoryAgentTimeout("review");
+        if (++attempt === 1) throw new MemoryAgentTimeout("edit");
         return [];
     });
     assert.match(await local.dream(ctx, run), /Finished.*1 session processed.*1 failed/);
@@ -246,14 +246,14 @@ test("repeated format failures stop spending, but rejections on their merits do 
     let mode = "protocol";
     t.mock.method(editor, "propose", async () => {
         if (mode === "protocol") throw new DreamSubmissionFailure("edit", new InvalidMemorySubmission("schema", "private"));
-        if (mode === "review") throw new DreamRejected("private", "review unsupported");
+        if (mode === "validation") throw new DreamRejected("private", "edit validation");
         return [];
     });
     await assert.rejects(local.dream(ctx, run), /Five consecutive invalid.*edit schema.*\nStopped.*5 failed.*1 unfinished/);
-    mode = "review";
-    const review = await local.dream(ctx, run);
-    assert.match(review, /Finished.*6 rejected \(6 review unsupported\)/);
-    assert.doesNotMatch(review, /failed/);
+    mode = "validation";
+    const validation = await local.dream(ctx, run);
+    assert.match(validation, /Finished.*6 rejected \(6 edit validation\)/);
+    assert.doesNotMatch(validation, /failed/);
     mode = "publish";
     assert.match(await local.dream(ctx, run), /6 sessions processed/);
     assert.doesNotMatch(local.history().join(" "), /private/);

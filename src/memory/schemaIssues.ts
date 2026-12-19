@@ -30,12 +30,11 @@ function collect(schema: TSchema, input: unknown, prefix: string, issues: Set<st
         const target = locate(schema, input, prefix, error.instancePath);
         if (!target) continue;
         const {node, value, path} = target;
-        // TypeBox emits errors from all alternatives. Only diagnose the selected edit or verdict.
+        // TypeBox emits errors from all alternatives. Only diagnose the selected edit.
         if (Type.IsUnion(node)) {
             if (visited.has(path)) continue;
             visited.add(path);
-            const key = node.anyOf.some(option => Type.IsObject(option) && Object.hasOwn(option.properties, "accept"))
-                ? "accept" : "kind";
+            const key = "kind";
             if (!value || typeof value !== "object" || Array.isArray(value)) {
                 issues.add(`${path || "/"} expected object`);
             } else if (!Object.hasOwn(value, key)) {

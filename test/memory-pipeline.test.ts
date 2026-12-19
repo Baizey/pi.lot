@@ -148,12 +148,12 @@ test("isolated writer deadlines and validation failures have private, phase-spec
     t.mock.method(editor, "propose", async (...[, , , reading]: Parameters<DreamEditor["propose"]>) => {
         const n = number(reading.entries);
         if (n === 1) throw new MemoryAgentTimeout("edit");
-        if (n === 2) throw new DreamRejected("private-model-text", "review unsupported");
-        if (n === 3) throw new MemoryAgentTimeout("review");
+        if (n === 2) throw new DreamRejected("private-model-text", "edit validation");
+        if (n === 3) throw new MemoryAgentTimeout("read");
         return [];
     });
     const result = await dream();
-    assert.match(result, /1 session processed.*1 rejected \(1 review unsupported\).*2 failed \(1 edit timeout, 1 review timeout\)/);
+    assert.match(result, /1 session processed.*1 rejected \(1 edit validation\).*2 failed \(1 edit timeout, 1 read timeout\)/);
     assert.doesNotMatch(JSON.stringify([result, runtime.history()]), /private-model-text|session-\d/);
 });
 

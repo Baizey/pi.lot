@@ -284,20 +284,17 @@ export class MemoryStore {
         return new Set([...ids, ...extra.map(source => source.sessionId)]);
     }
 
-    /** Preflight drafts before review; publish repeats this check inside the write transaction. */
+    /** Preflight drafts before staging; publish repeats this check inside the write transaction. */
     checkPrivateIds(changes: Change[], processed: Source[]): void {
         const ids = this.privateIds(processed);
         const fields = new Map<string, string>();
-        let edit = 0;
-        for (const change of changes) {
-            // Merge deletions have no submitted text or independent edit index.
+        for (const [edit, change] of changes.entries()) {
             if (change.kind === "delete") continue;
             fields.set(`edits[${edit}].content`, change.content);
             if (change.kind === "put") {
                 fields.set(`edits[${edit}].title`, change.title);
                 for (const source of change.sources ?? []) ids.add(source.sessionId);
             }
-            edit++;
         }
         const patterns = privatePatterns(ids, [...fields.values()].join("\0"));
         if (patterns.length) {

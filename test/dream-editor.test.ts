@@ -8,7 +8,7 @@ import {DreamSubmissionFailure} from "../src/memory/DreamAgent.js";
 import {DreamEditor, DreamRejected, type DraftEvent} from "../src/memory/DreamEditor.js";
 import {SessionTooLarge} from "../src/memory/MemoryAgent.js";
 import type {Evidence} from "../src/memory/MemoryHistory.js";
-import type {Lookup, Snapshot, Source} from "../src/memory/MemoryStore.js";
+import {PrivateSourceError, wikiCapacity, type Change, type Lookup, type Snapshot, type Source} from "../src/memory/MemoryStore.js";
 
 const prior = {sessionId: "private-past-session", entryId: "prior", fingerprint: "old"};
 const page = {id: "1:1", title: "Project / Shutdown", content: "Wait for uploads.", revision: 1};
@@ -27,12 +27,8 @@ const put = {kind: "put", original: page.title, title: page.title, content: "Now
 const edit = {edits: [put]};
 const fetchPage = {type: "toolCall", id: "fetch", name: "memory_fetch", arguments: {titles: [page.title]}} as const;
 
-function veto(reason: string, fix = "Correct the claim.") {
-    return {accept: false, issues: [{edit: 0, reason, problem: "Unsupported scope", basis: "Entry 3 addresses shutdown only.", fix}]};
-}
-
-test("corrects a fetched page with fresh evidence and independently reviews even dialogue omitted by extraction", async () => {
-    const f = await fixture([candidates, fetchPage, edit, {accept: true}]);
+test("the reader sees the full dialogue; the editor self-checks selected evidence and publishes without a separate review", async () => {
+    const f = await fixture([candidates, fetchPage, edit]);
     const {reading, write} = await f.extract();
     assert.deepEqual(reading, {entries, ...candidates});
     assert.equal(f.requests.length, 1);
@@ -42,34 +38,59 @@ test("corrects a fetched page with fresh evidence and independently reviews even
     const changes = await write(snapshot, [lookup, lookup,
         {...lookup, outcome: "answered", purpose: "popular", cited: lookup.fetched}]);
     assert.deepEqual(changes, [{kind: "put", id: page.id, title: page.title, content: put.content, sources: [prior, entries[3].source]}]);
-    assert.equal(f.usage.length, 4);
-    const [read, editor, afterFetch, review] = f.requests;
+    assert.equal(f.usage.length, 3);
+    assert.equal(f.requests.length, 3);
+    const [read, editor, afterFetch] = f.requests;
     assert.deepEqual(getCurrentTools(read.messages), []);
+    assert.match(getCurrentSystemPrompt(read.messages), /complete chronological dialogue through the last correction/);
+    assert.match(getCurrentSystemPrompt(read.messages), /context.*challenge.*processed dialogue/);
     assert.deepEqual(prompt(read).evidence, entries.map(({source, text, processed}, index) => ({index, entry: source.entryId, text, processed})));
     assert.doesNotMatch(JSON.stringify(read.messages), /private-|popular|shutdown latency\?/);
     const ref = {title: page.title, revision: 1, currentRevision: 1};
     const used = snapshot.landing.length + page.title.length + page.content.length;
-    assert.deepEqual(prompt(editor), {...candidates, draftRound: 1, landing: snapshot.landing, capacity: {
+    const evidence = [0, 1, 3].map(index => prompt(read).evidence[index]);
+    assert.deepEqual(prompt(editor), {...candidates, evidence, draftRound: 1, landing: snapshot.landing, capacity: {
         pages: {used: 1, limit: 500, remaining: 499, overBy: 0},
         characters: {used, limit: 500000, remaining: 500000 - used, overBy: 0},
     }, lookupHints: [
         {purpose: lookup.purpose, outcome: "partial", fetched: [ref], cited: []},
         {purpose: "popular", outcome: "answered", fetched: [ref], cited: [ref]},
     ]});
-    assert.doesNotMatch(JSON.stringify(editor.messages), /private-|Unrelated branch/);
+    const system = getCurrentSystemPrompt(editor.messages);
+    assert.match(system, /Observations are candidates, not evidence/);
+    assert.match(system, /self-check.*cited dialogue.*context.*prior pages/);
+    assert.match(system, /user corrections.*preserve useful clarifications.*prior facts/);
+    assert.match(system, /processed=true means context only/);
+    assert.match(system, /never observation positions, context-only entries or processed dialogue/);
+    assert.match(system, /Never put source metadata, session IDs or session links in the wiki/);
+    assert.doesNotMatch(JSON.stringify(editor.messages), /private-|fingerprint-|Unrelated branch/);
     assert.match(JSON.stringify(afterFetch.messages.at(-1)), /private-past-session/);
-    assert.deepEqual(getCurrentTools(review.messages), []);
-    assert.deepEqual(prompt(review).evidence, prompt(read).evidence);
-    assert.deepEqual(prompt(review).priorPages, [{title: page.title, content: page.content}]);
-    assert.doesNotMatch(JSON.stringify(review.messages), /private-|Prefer queued/);
-    assert.doesNotMatch(f.progress.join(" "), /private-|uploads|latency/);
+    assert.deepEqual(f.progress, ["Editing wiki"]);
+});
+
+test("the editor checks existing coverage and can leave an already represented correction alone", async () => {
+    const observations = [...candidates.observations, {note: "Reason: fast shutdown.", evidence: [3], context: [0]}];
+    const f = await fixture([{observations}, fetchPage, {edits: []}]);
+    const {write} = await f.extract();
+    assert.deepEqual(await write({...snapshot, pages: [{...page, content: put.content}]}), []);
+    const [read, editor, afterFetch] = f.requests;
+    const system = getCurrentSystemPrompt(editor.messages);
+    assert.match(system, /adds, corrects or clarifies beyond the current wiki/);
+    assert.match(system, /fetch relevant pages to check existing coverage/);
+    assert.match(system, /Do not rewrite or duplicate existing coverage/);
+    assert.match(system, /new reason or exception.*decision is known/);
+    assert.match(system, /Return empty edits if everything useful is already represented/);
+    assert.deepEqual(prompt(editor).observations, observations);
+    assert.deepEqual(prompt(editor).evidence, [0, 1, 3].map(index => prompt(read).evidence[index]));
+    assert.ok(JSON.stringify(afterFetch.messages.at(-1)).includes(put.content));
+    assert.deepEqual(f.events, []);
 });
 
 test("merges retain all distinct inherited SQL sources, not just the visible source sessions", async () => {
     const other = {...page, id: "1:2", title: "Project / Uploads"};
     const old = Array.from({length: 70}, (_, index) => ({...prior, entryId: `source-${index}`}));
     const f = await fixture([candidates, {...fetchPage, arguments: {titles: [page.title, other.title]}},
-        {edits: [{...put, merge: [other.title]}]}, {accept: true}]);
+        {edits: [{...put, merge: [other.title]}]}]);
     const {write} = await f.extract();
     const changes = await write({...snapshot, pages: [page, other]}, [],
         id => id === page.id ? old : [old[0], prior]);
@@ -79,7 +100,7 @@ test("merges retain all distinct inherited SQL sources, not just the visible sou
     ]);
 });
 
-test("no pending evidence costs nothing, no observations stop after one response and no edits skip review", async () => {
+test("no pending evidence costs nothing, no observations stop after one response and no edits stop after two", async () => {
     const f = await fixture([{observations: []}, candidates, {edits: []}]);
     assert.deepEqual(await f.propose([entries[0]]), []);
     assert.equal(f.requests.length, 0);
@@ -89,118 +110,120 @@ test("no pending evidence costs nothing, no observations stop after one response
     assert.equal(f.requests.length, 3);
 });
 
-test("empty wikis offer no navigation; safe reason codes distinguish phases and review decisions", async () => {
-    const f = await fixture([
-        {observations: [{note: "bad", evidence: [0]}]},
-        {observations: false},
-        candidates, {edits: [{kind: "put", title: "A", content: "Fact", evidence: [3]}]}, veto("stale"), {edits: []},
-        candidates, fetchPage, {edits: [{...put, evidence: [2]}]}, {edits: []},
-        candidates, fetchPage, {edits: [{...put, content: "See [[Not found]]"}]}, {edits: []},
-    ]);
-    await assert.rejects(f.extract(), {reason: "read evidence"});
-    await assert.rejects(f.extract(), {reason: "read schema"});
+test("empty wikis offer no navigation but still require a grounded put", async () => {
+    const fresh = {kind: "put", title: page.title, content: put.content, evidence: [3]};
+    const landing = {kind: "landing", content: snapshot.landing};
+    const f = await fixture([candidates, {edits: [landing]}, {edits: [fresh, landing]}]);
     const {write} = await f.extract();
-    await assert.rejects(write({revision: 0, landing: "", pages: []}), {reason: "review stale"});
-    assert.deepEqual(getCurrentTools(f.requests[3].messages), []);
-    await assert.rejects(f.propose(), {reason: "edit evidence"});
-    await assert.rejects(f.propose(), {reason: "edit validation"});
+    assert.deepEqual(await write({revision: 0, landing: "", pages: []}), [
+        {kind: "put", id: undefined, title: page.title, content: put.content, sources: [entries[3].source]}, landing,
+    ]);
+    for (const request of f.requests.slice(1)) assert.deepEqual(getCurrentTools(request.messages), []);
+    assert.equal(prompt(f.requests[2]).revision.reason, "edit evidence");
 });
 
-test("unread, ungrounded, stale, unrelated, broken and review-rejected proposals cannot publish", async () => {
+test("unread, ungrounded, processed, context-only, unrelated, broken and duplicate proposals cannot publish", async () => {
     const f = await fixture([
         {observations: [{note: "already processed", evidence: [0]}]},
         {observations: [{note: "missing", evidence: [99]}]},
+        {observations: [{note: "missing context", evidence: [3], context: [99]}]},
+        {observations: false},
         candidates, {...fetchPage, name: "memory_overview", arguments: {}}, edit, {edits: []},
         candidates, fetchPage, {edits: [{...put, evidence: []}]}, {edits: []},
         candidates, fetchPage, {edits: [{...put, evidence: [1]}]}, {edits: []},
         candidates, fetchPage, {edits: [{...put, evidence: [2]}]}, {edits: []},
         candidates, fetchPage, {edits: [{...put, content: "See [[Missing]]"}]}, {edits: []},
-        candidates, fetchPage, edit, veto("other"), {edits: []},
+        candidates, fetchPage, {edits: [put, put]}, {edits: []},
         candidates, fetchPage, {edits: [{...put, evidence: [0]}]}, {edits: []},
     ]);
-    for (let i = 0; i < 2; i++) await assert.rejects(f.extract(), DreamRejected);
+    for (let i = 0; i < 3; i++) await assert.rejects(f.extract(), {reason: "read evidence"});
+    await assert.rejects(f.extract(), {reason: "read schema"});
     await assert.rejects(f.propose(), {reason: "edit unread page"});
     await assert.rejects(f.propose(), DreamSubmissionFailure); // Empty evidence violates the response schema.
-    for (const reason of ["edit evidence", "edit evidence", "edit validation", "review other", "edit evidence"]) {
+    for (const reason of ["edit evidence", "edit evidence", "edit validation", "edit duplicate", "edit evidence"]) {
         await assert.rejects(f.propose(), {reason});
     }
 });
 
-test("a malformed session draft gets its failed field and full task back, without affecting independent review", async () => {
+test("a malformed session draft gets its failed fields, observations and original evidence back", async () => {
     const invalid = {edits: Array.from({length: 7}, () => ({...put, evidence: []}))};
-    const f = await fixture([candidates, fetchPage, invalid, edit, {accept: true}]);
+    const f = await fixture([candidates, fetchPage, invalid, edit]);
     assert.equal((await f.propose()).length, 1);
     const retry = prompt(f.requests[3]);
     assert.deepEqual(retry.observations, candidates.observations);
     assert.equal(retry.submissionRepair.reason, "schema");
+    assert.deepEqual(retry.submissionRepair.pages, [{title: page.title, content: page.content}]);
+    assert.doesNotMatch(JSON.stringify(retry.submissionRepair.pages), /private-|sourceSessions/);
     assert.deepEqual(JSON.parse(retry.submissionRepair.previousOutput), invalid);
     assert.equal(retry.submissionRepair.issues.length, 7);
     assert.match(retry.submissionRepair.issues.join(" "), /edits\/6\/evidence minItems 1/);
-    assert.doesNotMatch(JSON.stringify(f.requests[4]), /submissionRepair|previousOutput|minItems 1/);
+    assert.deepEqual(retry.evidence, prompt(f.requests[1]).evidence);
 });
 
-test("a broken link goes back to the editor with validation details before independent review", async () => {
+test("a broken link goes back to the editor with validation details, the fetched page and the same evidence", async () => {
     const broken = {edits: [{...put, content: "See [[Missing uploads]]"}]};
-    const f = await fixture([candidates, fetchPage, broken, edit, {accept: true}]);
+    const f = await fixture([candidates, fetchPage, broken, edit]);
     assert.deepEqual(await f.propose(), [
         {kind: "put", id: page.id, title: page.title, content: put.content, sources: [prior, entries[3].source]},
     ]);
-    assert.equal(f.usage.length, 5);
+    assert.equal(f.usage.length, 4);
     const retry = f.requests[3];
-    const {revision} = prompt(retry);
+    const {revision, observations, evidence} = prompt(retry);
+    assert.deepEqual(observations, candidates.observations);
+    assert.deepEqual(evidence, prompt(f.requests[1]).evidence);
+    assert.deepEqual(revision.pages, [{title: page.title, content: page.content}]);
     assert.deepEqual(revision.edits, broken.edits);
     assert.equal(revision.reason, "edit validation");
     assert.match(revision.feedback, /broken link.*Missing uploads/i);
     assert.doesNotMatch(JSON.stringify(retry.messages.filter(message => message.role === "system")), /Missing uploads/);
     assert.ok(getCurrentTools(retry.messages).some(tool => tool.name === "memory_search"));
-    assert.deepEqual(prompt(f.requests[4]).edits, edit.edits);
+    assert.match(revision.next, /self-check/);
 });
 
-test("review feedback revises a once-fetched page and a fresh reviewer checks the original evidence", async () => {
-    const unsupported = {edits: [{...put, content: "Always queue uploads across all projects."}]};
-    const feedback = "Remove the unsupported cross-project claim.";
-    const f = await fixture([candidates, fetchPage, unsupported, veto("unsupported", feedback),
-        edit, {accept: true}]);
-    assert.deepEqual(await f.propose(), [
+test("private source checks run on each draft and only the corrected text survives", async () => {
+    const leak = {edits: [{...put, content: `Source: ${prior.sessionId}`}]};
+    const f = await fixture([candidates, fetchPage, leak, edit]);
+    const {write} = await f.extract();
+    let checked = 0;
+    const changes = await write(snapshot, [], () => [prior], draft => {
+        checked++;
+        if (draft.some(change => change.kind !== "delete" && change.content.includes(prior.sessionId))) {
+            throw new PrivateSourceError(["edits[0].content"]);
+        }
+    });
+    assert.equal(checked, 2);
+    assert.deepEqual(changes, [
         {kind: "put", id: page.id, title: page.title, content: put.content, sources: [prior, entries[3].source]},
     ]);
-    assert.equal(f.usage.length, 6);
-    const [read, , , firstReview, retry, secondReview] = f.requests;
-    const pages = [{title: page.title, content: page.content}];
-    const revision = prompt(retry).revision;
-    assert.deepEqual(revision.edits, unsupported.edits);
-    assert.equal(revision.reason, "review unsupported");
-    assert.deepEqual(revision.feedback, [{...veto("unsupported", feedback).issues[0], page: page.title}]);
-    assert.deepEqual(revision.pages, pages);
-    assert.deepEqual(prompt(retry).observations, candidates.observations);
-    assert.ok(getCurrentTools(retry.messages).some(tool => tool.name === "memory_fetch"));
-    assert.doesNotMatch(JSON.stringify(retry.messages.filter(message => message.role !== "user")), /cross-project claim|private-/);
-    for (const [review, proposal] of [[firstReview, unsupported], [secondReview, edit]] as const) {
-        assert.deepEqual(getCurrentTools(review.messages), []);
-        assert.deepEqual(prompt(review), {evidence: prompt(read).evidence, edits: proposal.edits,
-            priorLanding: snapshot.landing, priorPages: pages});
-        assert.doesNotMatch(JSON.stringify(review.messages), /cross-project claim|private-|Prefer queued/);
-    }
-    assert.doesNotMatch(JSON.stringify(secondReview.messages), /Always queue uploads/);
-    assert.doesNotMatch(f.progress.join(" "), /cross-project claim/);
+    const {revision} = prompt(f.requests[3]);
+    assert.equal(revision.reason, "private source");
+    assert.match(revision.feedback, /Remove source session IDs and links from edits\[0\]\.content/);
+    assert.doesNotMatch(JSON.stringify([f.progress, f.events, revision.feedback]), /private-|uploads/);
+    assert.deepEqual(f.events, [
+        {event: "rejected", reason: "private source", rule: undefined, decision: "revise"},
+        {event: "revision"},
+    ]);
 });
 
-test("wiki overflow, loss veto and renewed overflow retain both constraints until an independent review passes", async () => {
-    const original = {...page, title: "A", content: "Keep retries. Wait for uploads."};
-    const landing = "[[A]]";
+function nearlyFull(wiki: Snapshot): Snapshot {
+    const reserved = wikiCapacity(wiki).characters.used + 1;
     const filler = Array.from({length: 200}, (_, i) => {
         const title = "Spare " + i;
-        const size = 2500 - title.length - (i ? 0 : 1 + original.title.length + landing.length + original.content.length);
-        return {...page, title, id: String(i), content: landing.padEnd(size, ".")};
+        const size = 2500 - title.length - (i ? 0 : reserved);
+        return {...page, title, id: String(i), content: wiki.landing.padEnd(size, ".")};
     });
+    return {...wiki, pages: [...wiki.pages, ...filler]};
+}
+
+test("wiki overflow, broken links and renewed overflow retain earlier checks and fresh projections", async () => {
+    const original = {...page, title: "A", content: "Keep retries. Wait for uploads."};
+    const landing = "[[A]]";
     const draft = (content: string) => ({edits: [{...put, original: "A", title: "A🌕", content}]});
     const cut = (content: string) => ({edits: [{...put, original: "A", title: "A", content}]});
-    const issue = {edit: 0, reason: "loss", problem: "Retry policy lost", basis: "A requires retries.", fix: "Retain retries."};
     const f = await fixture([candidates, {...fetchPage, arguments: {titles: ["A"]}}, draft(original.content),
-        cut("Queue uploads."), {accept: false, issues: [issue]}, draft("Queue uploads. Keep retries."),
-        cut("Queue uploads. Keep retries."), {accept: true}]);
+        cut("Queue [[Missing]]."), draft("Queue uploads. Keep retries."), cut("Queue uploads. Keep retries.")]);
     const {write} = await f.extract();
-    assert.equal((await write({revision: 1, landing, pages: [original, ...filler]})).length, 1);
+    assert.equal((await write(nearlyFull({revision: 1, landing, pages: [original]}))).length, 1);
     const drafts = f.requests.map(prompt).filter(input => input.observations && input.revision);
     assert.equal(drafts.length, 3);
     const [first, second, third] = drafts.map(d => d.revision);
@@ -210,48 +233,32 @@ test("wiki overflow, loss veto and renewed overflow retain both constraints unti
     assert.deepEqual(first.characterDelta, {byEdit: [1], linkRewrites: 201});
     assert.match(first.feedback, /at least 201 characters/);
     assert.equal(first.rule, "wiki length");
-    assert.equal(second.projected.characters.remaining, 1 + original.content.length - "Queue uploads.".length);
-    assert.deepEqual(second.feedback, [{...issue, page: "A"}]);
-    assert.equal(third.earlierChecks[0].rule, "wiki length");
-    assert.equal(third.earlierChecks[0].feedback, first.feedback);
+    assert.equal(second.rule, "broken link");
+    assert.equal(second.projected, undefined);
+    assert.deepEqual(third.earlierChecks, [first, second].map(({reason, rule, feedback}) => ({reason, rule, feedback})));
     assert.equal(third.rule, "wiki length");
-    assert.deepEqual(third.earlierFindings, second.feedback);
+    assert.equal(third.projected.characters.overBy, 201 + "Queue uploads. Keep retries.".length - original.content.length);
     assert.deepEqual(third.pages, [{title: "A", content: original.content}]);
-    assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /Retry policy lost|overBy|earlierFindings/);
-    assert.doesNotMatch(JSON.stringify(f.events), /Retry policy lost|A🌕|Retain retries/);
+    assert.doesNotMatch(JSON.stringify(f.events), /Missing|A🌕|Keep retries/);
 });
 
-test("one review reports multiple repairs, with distinct landing and merge budgets", async () => {
+test("a capacity rejection reports distinct landing and merge budgets", async () => {
     const other = {...page, id: "1:2", title: "Uploads", content: "Keep retries."};
     const landing = {kind: "landing", content: "🌕"};
-    const merged = {...put, merge: [other.title]};
-    const issues = [
-        {edit: 1, reason: "loss", problem: "Retry policy lost", basis: other.content, fix: "Keep retries."},
-        {edit: 0, reason: "loss", problem: "Lost link", basis: snapshot.landing, fix: "Keep the navigation link."},
-    ];
+    const merged = {...put, merge: [other.title], content: put.content + " Keep retries when queued uploads fail to reach the server."};
     const f = await fixture([candidates, {...fetchPage, arguments: {titles: [page.title, other.title]}},
-        {edits: [landing, merged]}, {accept: false, issues}, {edits: []}]);
+        {edits: [landing, merged]}, {edits: []}]);
     const {write} = await f.extract();
-    await assert.rejects(write({...snapshot, pages: [page, other]}), {reason: "review loss"});
+    await assert.rejects(write(nearlyFull({...snapshot, pages: [page, other]})), {reason: "edit validation", rule: "wiki length"});
     const {revision} = prompt(f.requests.at(-1)!);
-    assert.deepEqual(revision.feedback, [{...issues[0], page: page.title}, {...issues[1], page: "Landing page"}]);
     assert.deepEqual(revision.characterDelta, {
-        byEdit: [1 - snapshot.landing.length, put.content.length - page.content.length - other.title.length - other.content.length],
+        byEdit: [1 - snapshot.landing.length, merged.content.length - page.content.length - other.title.length - other.content.length],
         linkRewrites: 0,
     });
 });
 
-test("a veto needs an actionable finding for an actual edit", async () => {
-    const issue = veto("loss").issues[0];
-    for (const issues of [[], [{...issue, edit: 1}], [{...issue, basis: " "}], [{...issue, fix: ""}]]) {
-        const f = await fixture([candidates, fetchPage, edit, {accept: false, issues}]);
-        await assert.rejects(f.propose(), {reason: "review schema"});
-        assert.deepEqual(f.events, []);
-    }
-});
-
 test("an unread page must be fetched on revision before the editor can resubmit it", async () => {
-    const f = await fixture([candidates, edit, fetchPage, edit, {accept: true}]);
+    const f = await fixture([candidates, edit, fetchPage, edit]);
     assert.deepEqual(await f.propose(), [
         {kind: "put", id: page.id, title: page.title, content: put.content, sources: [prior, entries[3].source]},
     ]);
@@ -260,30 +267,29 @@ test("an unread page must be fetched on revision before the editor can resubmit 
     assert.deepEqual(prompt(retry).revision.pages, []);
     assert.ok(getCurrentTools(retry.messages).some(tool => tool.name === "memory_fetch"));
     assert.match(JSON.stringify(f.requests[3].messages), /private-past-session/);
-    assert.deepEqual(prompt(f.requests[4]).edits, edit.edits);
+    assert.equal(f.requests.length, 4);
 });
 
 test("each newly fetched page advances validation of the same merge", async () => {
     const other = {...page, id: "1:2", title: "Project / Uploads"};
     const merge = {edits: [{...put, merge: [other.title]}]};
     const fetchOther = {...fetchPage, arguments: {titles: [other.title]}};
-    const f = await fixture([candidates, merge, fetchPage, merge, fetchOther, merge, {accept: true}]);
+    const f = await fixture([candidates, merge, fetchPage, merge, fetchOther, merge]);
     const {write} = await f.extract();
     const changes = await write({...snapshot, pages: [page, other]});
     assert.deepEqual(changes.map(change => change.kind), ["delete", "put"]);
-    assert.deepEqual(prompt(f.requests.at(-1)!).edits, merge.edits);
+    assert.equal(prompt(f.requests.at(-1)!).draftRound, 3);
 });
 
-test("lookups do not advance draft rounds and every replacement receives fresh review", async () => {
+test("lookups do not advance draft rounds and each replacement receives fresh validation", async () => {
     const searches = Array.from({length: 9}, (_, i) => ({
         type: "toolCall", id: `search-${i}`, name: "memory_search", arguments: {query: `topic ${i}`},
     }));
-    const unsupported = {edits: [{...put, content: "Queue everything."}]};
-    const stale = {edits: [{...put, content: "Still waiting for uploads."}]};
-    const f = await fixture([candidates, ...searches, fetchPage, unsupported, veto("unsupported"),
-        stale, veto("stale"), edit, {accept: true}]);
+    const unselected = {edits: [{...put, evidence: [2]}]};
+    const broken = {edits: [{...put, content: "Queue [[Missing]]."}]};
+    const f = await fixture([candidates, ...searches, fetchPage, unselected, broken, edit]);
     assert.equal((await f.propose()).length, 1);
-    assert.equal(f.usage.length, 17);
+    assert.equal(f.usage.length, 14);
     const drafts = f.requests.filter(request => prompt(request).observations);
     assert.deepEqual(drafts.map(request => prompt(request).draftRound), [...Array(11).fill(1), 2, 3]);
     for (const request of drafts) {
@@ -291,27 +297,23 @@ test("lookups do not advance draft rounds and every replacement receives fresh r
         assert.match(system, /few draft rounds/);
         assert.doesNotMatch(system, /at most \d+ model responses|final JSON now/);
     }
-    const reviews = f.requests.map(prompt).filter(input => input.edits);
-    assert.deepEqual(reviews.map(input => input.edits), [unsupported.edits, stale.edits, edit.edits]);
+    assert.deepEqual(drafts.slice(-2).map(request => prompt(request).revision.edits), [unselected.edits, broken.edits]);
 });
 
 test("the draft round is guidance even beyond the former maximum", async () => {
-    const rejected = Array.from({length: 33}, (_, n) => [
-        {edits: [{...put, content: `Queue uploads for ${n} days.`}]},
-        veto("unsupported", "Remove the unsupported duration."),
-    ]).flat();
-    const f = await fixture([candidates, fetchPage, ...rejected, edit, {accept: true}]);
+    const rejected = Array.from({length: 33}, (_, n) => ({edits: [{...put, content: `Queue [[Missing ${n}]].`}]}));
+    const f = await fixture([candidates, fetchPage, ...rejected, edit]);
     assert.equal((await f.propose()).length, 1);
-    assert.equal(prompt(f.requests.at(-2)!).draftRound, 34);
-    assert.deepEqual(prompt(f.requests.at(-1)!).edits, edit.edits);
-    assert.equal(f.usage.length, 70);
+    assert.equal(prompt(f.requests.at(-1)!).draftRound, 34);
+    assert.equal(f.usage.length, 36);
 });
 
 test("empty edits after a rejection cannot turn it into a successful no-change checkpoint", async () => {
-    const f = await fixture([candidates, fetchPage, edit, veto("loss"), {edits: []}]);
+    const f = await fixture([candidates, fetchPage, {edits: [{...put, evidence: [0]}]}, {edits: []}]);
     await assert.rejects(f.propose(), DreamRejected);
-    assert.equal(f.requests.length, 5);
-    assert.equal(prompt(f.requests[4]).revision.reason, "review loss");
+    assert.equal(f.requests.length, 4);
+    assert.equal(prompt(f.requests[3]).revision.reason, "edit evidence");
+    assert.deepEqual(f.events.at(-1), {event: "rejected", reason: "edit evidence", rule: undefined, decision: "empty revision"});
 });
 
 test("an unchanged invalid draft leaves the session pending", async () => {
@@ -422,9 +424,10 @@ async function fixture(script: object[], contextWindow = 32_768) {
     const extract = async (dialogue = entries, signal = new AbortController().signal) => {
         const settings = {model: "offline/dream", thinking: "medium", readers: 4} as const;
         const reading = await editor.extract(ctx, settings, dialogue, signal, onUsage);
-        const write = (wiki: Snapshot = snapshot, hints: Lookup[] = [], sourcesFor: (id: string) => Source[] = () => [prior]) =>
+        const write = (wiki: Snapshot = snapshot, hints: Lookup[] = [], sourcesFor: (id: string) => Source[] = () => [prior],
+            checkPrivateIds?: (changes: Change[]) => void) =>
             editor.propose(ctx, settings, wiki, reading, hints, signal, onUsage, {
-                report: phase => progress.push(phase), sourcesFor, onDraft: event => events.push(event),
+                report: phase => progress.push(phase), sourcesFor, checkPrivateIds, onDraft: event => events.push(event),
             });
         return {reading, write};
     };

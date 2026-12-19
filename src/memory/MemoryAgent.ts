@@ -64,6 +64,7 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
     });
     const system = [
         opts.system,
+        "Do not copy credentials such as passwords, API keys, access tokens or private keys into notes, wiki text or answers.",
         tools.length ? "Aim for 8 or fewer tool calls per response. Use more if needed." : FINAL_ONLY,
         submit.description,
         "Finish with only a JSON value matching this schema. No markdown, commentary or tool calls in the final response.",

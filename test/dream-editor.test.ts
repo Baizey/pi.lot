@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-    createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage, type Context,
+    contentText, createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage, type Context,
 } from "@earendil-works/pi-ai";
 import {ModelRegistry, ModelRuntime, type ExtensionContext, type UsageRecord} from "@earendil-works/pi-coding-agent";
 import {DreamSubmissionFailure} from "../src/memory/DreamAgent.js";
 import {DreamEditor, DreamRejected, type DraftEvent} from "../src/memory/DreamEditor.js";
 import {SessionTooLarge} from "../src/memory/MemoryAgent.js";
 import type {Evidence} from "../src/memory/MemoryHistory.js";
-import {PrivateSourceError, wikiCapacity, type Change, type Lookup, type Snapshot, type Source} from "../src/memory/MemoryStore.js";
+import {wikiCapacity, type Lookup, type Snapshot, type Source} from "../src/memory/MemoryStore.js";
 
 const prior = {sessionId: "private-past-session", entryId: "prior", fingerprint: "old"};
 const page = {id: "1:1", title: "Project / Shutdown", content: "Wait for uploads.", revision: 1};
@@ -62,9 +62,11 @@ test("the reader sees the full dialogue; the editor self-checks selected evidenc
     assert.match(system, /user corrections.*preserve useful clarifications.*prior facts/);
     assert.match(system, /processed=true means context only/);
     assert.match(system, /never observation positions, context-only entries or processed dialogue/);
-    assert.match(system, /Never put source metadata, session IDs or session links in the wiki/);
+    assert.match(system, /Keep relevant personal context and stated preferences/);
+    assert.match(system, /Do not copy credentials/);
+    assert.doesNotMatch(system, /check for private data/);
     assert.doesNotMatch(JSON.stringify(editor.messages), /private-|fingerprint-|Unrelated branch/);
-    assert.match(JSON.stringify(afterFetch.messages.at(-1)), /private-past-session/);
+    assert.doesNotMatch(JSON.stringify(afterFetch.messages), /private-past-session|sourceSessions|sourceSessionCount/);
     assert.deepEqual(f.progress, ["Editing wiki"]);
 });
 
@@ -86,7 +88,7 @@ test("the editor checks existing coverage and can leave an already represented c
     assert.deepEqual(f.events, []);
 });
 
-test("merges retain all distinct inherited SQL sources, not just the visible source sessions", async () => {
+test("merges retain all distinct inherited SQL sources without sending provenance to the model", async () => {
     const other = {...page, id: "1:2", title: "Project / Uploads"};
     const old = Array.from({length: 70}, (_, index) => ({...prior, entryId: `source-${index}`}));
     const f = await fixture([candidates, {...fetchPage, arguments: {titles: [page.title, other.title]}},
@@ -94,6 +96,7 @@ test("merges retain all distinct inherited SQL sources, not just the visible sou
     const {write} = await f.extract();
     const changes = await write({...snapshot, pages: [page, other]}, [],
         id => id === page.id ? old : [old[0], prior]);
+    assert.doesNotMatch(JSON.stringify(f.requests), /private-past-session|sourceSessions|sourceSessionCount/);
     assert.deepEqual(changes, [
         {kind: "delete", id: other.id},
         {kind: "put", id: page.id, title: page.title, content: put.content, sources: [...old, prior, entries[3].source]},
@@ -180,29 +183,15 @@ test("a broken link goes back to the editor with validation details, the fetched
     assert.match(revision.next, /self-check/);
 });
 
-test("private source checks run on each draft and only the corrected text survives", async () => {
-    const leak = {edits: [{...put, content: `Source: ${prior.sessionId}`}]};
-    const f = await fixture([candidates, fetchPage, leak, edit]);
+test("looking up existing coverage does not load or send source records", async () => {
+    const f = await fixture([candidates, fetchPage, {edits: []}]);
     const {write} = await f.extract();
-    let checked = 0;
-    const changes = await write(snapshot, [], () => [prior], draft => {
-        checked++;
-        if (draft.some(change => change.kind !== "delete" && change.content.includes(prior.sessionId))) {
-            throw new PrivateSourceError(["edits[0].content"]);
-        }
+    assert.deepEqual(await write(snapshot, [], () => assert.fail("no sources needed for a lookup")), []);
+    const result = f.requests[2].messages.at(-1);
+    assert.ok(result?.role === "toolResult" && !result.isError);
+    assert.deepEqual(JSON.parse(contentText(result.content)), {
+        pages: [{title: page.title, content: page.content}], missing: [],
     });
-    assert.equal(checked, 2);
-    assert.deepEqual(changes, [
-        {kind: "put", id: page.id, title: page.title, content: put.content, sources: [prior, entries[3].source]},
-    ]);
-    const {revision} = prompt(f.requests[3]);
-    assert.equal(revision.reason, "private source");
-    assert.match(revision.feedback, /Remove source session IDs and links from edits\[0\]\.content/);
-    assert.doesNotMatch(JSON.stringify([f.progress, f.events, revision.feedback]), /private-|uploads/);
-    assert.deepEqual(f.events, [
-        {event: "rejected", reason: "private source", rule: undefined, decision: "revise"},
-        {event: "revision"},
-    ]);
 });
 
 function nearlyFull(wiki: Snapshot): Snapshot {
@@ -266,7 +255,7 @@ test("an unread page must be fetched on revision before the editor can resubmit 
     assert.equal(prompt(retry).revision.reason, "edit unread page");
     assert.deepEqual(prompt(retry).revision.pages, []);
     assert.ok(getCurrentTools(retry.messages).some(tool => tool.name === "memory_fetch"));
-    assert.match(JSON.stringify(f.requests[3].messages), /private-past-session/);
+    assert.doesNotMatch(JSON.stringify(f.requests[3].messages), /private-past-session|sourceSessions|sourceSessionCount/);
     assert.equal(f.requests.length, 4);
 });
 
@@ -424,10 +413,9 @@ async function fixture(script: object[], contextWindow = 32_768) {
     const extract = async (dialogue = entries, signal = new AbortController().signal) => {
         const settings = {model: "offline/dream", thinking: "medium", readers: 4} as const;
         const reading = await editor.extract(ctx, settings, dialogue, signal, onUsage);
-        const write = (wiki: Snapshot = snapshot, hints: Lookup[] = [], sourcesFor: (id: string) => Source[] = () => [prior],
-            checkPrivateIds?: (changes: Change[]) => void) =>
+        const write = (wiki: Snapshot = snapshot, hints: Lookup[] = [], sourcesFor: (id: string) => Source[] = () => [prior]) =>
             editor.propose(ctx, settings, wiki, reading, hints, signal, onUsage, {
-                report: phase => progress.push(phase), sourcesFor, checkPrivateIds, onDraft: event => events.push(event),
+                report: phase => progress.push(phase), sourcesFor, onDraft: event => events.push(event),
             });
         return {reading, write};
     };

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {test, type TestContext} from "node:test";
-import {stageChanges, MemoryStore, PrivateSourceError, WikiValidationError, type Change, type Lookup, type Source} from "../src/memory/MemoryStore.js";
+import {stageChanges, MemoryStore, WikiValidationError, type Change, type Lookup, type Source} from "../src/memory/MemoryStore.js";
 import {SqliteDatabase} from "../src/storage/sqlite.js";
 import {mockIsolatedDatabaseOpens} from "./fixtures/IsolatedTestDatabase.js";
 
@@ -117,25 +117,26 @@ test("version 2 normalizes ordered evidence without exposing it or dropping look
     assert.deepEqual(reopened.recentLookups(1), [{...lookup, fetched: [{id: "stable", revision: 2}]}]);
 });
 
-test("version 2 scrubs printed source IDs while preserving page identities, links and private evidence", t => {
+test("version 2 preserves wiki text, revisions and links even when a session ID matches ordinary prose", t => {
     const f = fixture(t);
-    const ref = {...source, sessionId: "private-ref"};
+    const ref = {...source, sessionId: "archive"};
     seedVersionTwo(f.file, JSON.stringify([ref]));
     const db = SqliteDatabase.open(f.file);
     try {
         db.exec(`
-            UPDATE memory_pages SET title='Archive private-ref',content='Retain facts. Source: PRIVATE-REF' WHERE id='stable';
-            UPDATE memory_pages SET content='See [[Archive private-ref]]' WHERE id='empty';
-            UPDATE memory_wiki SET landing='[[Archive private-ref]]';
+            UPDATE memory_pages SET content='Archive preferences for each session.' WHERE id='stable';
+            UPDATE memory_pages SET content='See [[Archive]]' WHERE id='empty';
         `);
     } finally { db.close(); }
     const store = f.open();
     const wiki = store.snapshot();
-    assert.doesNotMatch(JSON.stringify(wiki), /private-ref/i);
-    assert.equal(wiki.landing, "[[Archive …]]");
-    assert.equal(wiki.pages[0].content, "See [[Archive …]]");
-    assert.equal(wiki.pages[1].content, "Retain facts. Source: …");
+    assert.deepEqual(wiki, {revision: 9, landing: "[[Archive]]", pages: [
+        {id: "empty", title: "Empty", content: "See [[Archive]]", revision: 1},
+        {id: "stable", title: "Archive", content: "Archive preferences for each session.", revision: 3},
+    ]});
     assert.deepEqual(store.sources("stable"), [ref]);
+    f.close(store);
+    assert.deepEqual(f.open().snapshot(), wiki);
 });
 
 test("an incomplete source rolls back the migration instead of dropping legacy evidence", t => {
@@ -213,32 +214,20 @@ test("metadata-only replacements are atomic with checkpoints; deleting the page 
     assert.equal(store.processed(source), true);
 });
 
-test("source session IDs cannot enter wiki text, including uncited evidence and previous sessions", t => {
+test("source and checkpoint IDs do not reserve words in page titles, links or bodies", t => {
     const store = fixture(t).open();
-    const native = {...source, sessionId: "019ace65-749f-7984-9396-838473db8b80"};
-    const custom = {...source, sessionId: "custom-Pi-session"};
-    const put = {kind: "put", title: "A", content: "fact"} as const;
-    const leaks: Change[] = [
-        {...put, title: `Project ${native.sessionId}`},
-        {...put, content: `File: 2026_${native.sessionId.toUpperCase()}.jsonl`},
-        {...put, content: custom.sessionId, sources: [custom]},
-        {kind: "landing", content: `Source: ${native.sessionId}`},
-    ];
-    for (const change of leaks) {
-        assert.throws(() => store.publish(0, [change], [native]), (error: unknown) => {
-            assert.ok(error instanceof PrivateSourceError);
-            assert.equal(error.message, "Source session IDs are private.");
-            return true;
-        });
-        assert.equal(store.processed(native), false);
-        assert.deepEqual(store.snapshot(), {revision: 0, landing: "", pages: []});
-    }
-    const wiki = store.publish(0, [{...put, content: "A note about UUID 591e56c0-e7c2-48aa-b37b-73ee5b609fa5", sources: [custom]}],
-        [source, native]);
-    for (const id of [native.sessionId, custom.sessionId, source.sessionId, "prefix_" + custom.sessionId.toUpperCase() + ".jsonl"]) {
-        assert.throws(() => store.publish(wiki.revision, [{kind: "landing", content: `Source: ${id}.`}]), PrivateSourceError);
-    }
-    assert.deepEqual(store.snapshot(), wiki);
+    const prior = {...source, sessionId: "calendar"};
+    const first = store.publish(0, [{kind: "put", title: "Calendar", content: "Work calendars", sources: [prior]}], [source]);
+    const id = first.pages[0].id;
+    const content = "During each session, use the shared Calendar.";
+    const wiki = store.publish(first.revision, [
+        {kind: "put", id, title: "Calendar", content},
+        {kind: "landing", content: "[[Calendar]]"},
+    ]);
+    assert.equal(wiki.pages[0].content, content);
+    assert.equal(wiki.landing, "[[Calendar]]");
+    assert.deepEqual(store.sources(id), [prior]);
+    assert.ok(store.processed(source));
 });
 
 test("a reader sees only committed snapshots and competing writers cannot publish stale evidence", t => {

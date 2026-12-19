@@ -7,7 +7,7 @@ import {agentOptions, DraftHistory, DreamAgent} from "./DreamAgent.js";
 import type {Evidence} from "./MemoryHistory.js";
 import type {MemorySettings} from "./MemoryRuntime.js";
 import {
-    combinedSources, PAGE_LIMITS, pageCharacters, PrivateSourceError, stageChanges, wikiCapacity, WikiValidationError,
+    combinedSources, PAGE_LIMITS, pageCharacters, stageChanges, wikiCapacity, WikiValidationError,
     type Change, type Lookup, type Page, type Snapshot, type Source, type WikiCapacity,
 } from "./MemoryStore.js";
 
@@ -43,7 +43,8 @@ const instructions = [
     "Keep durable, specific answers, even one-off decisions, trade-offs, rejected alternatives and why. Include scope, dates and searchable names when useful.",
     "Follow parent links and distinguish active from alternate branches. Later user corrections supersede earlier assumptions in scope. Preserve useful history as history, not current guidance. Don't let an older session override a newer decision.",
     "Only new or changed dialogue can support new claims. processed=true means context only. Questions, plans and suggestions are not decisions. Assistant recall, wiki text, editorial notes and repetition are never independent confirmation.",
-    "Omit speculation, routine task logs, secrets and raw transcripts. Never put source metadata, session IDs or session links in the wiki.",
+    "Keep relevant personal context and stated preferences that help answer future questions. Do not infer preferences from a passing mention.",
+    "Omit speculation, routine task logs and raw transcripts. The host tracks sources; do not append source metadata to wiki text.",
 ].join("\n");
 
 export type DreamReading = {
@@ -54,7 +55,7 @@ export type DreamReading = {
 type Edits = Static<typeof proposal>["edits"];
 type RejectedDraft = {edits: Edits; error: DreamRejected};
 
-type Rejection = "read evidence" | "edit evidence" | "edit unread page" | "edit duplicate" | "edit validation" | "private source";
+type Rejection = "read evidence" | "edit evidence" | "edit unread page" | "edit duplicate" | "edit validation";
 
 type DraftDecision = "revise" | "empty revision" | "unchanged draft";
 export type DraftEvent = {event: "revision"}
@@ -63,7 +64,6 @@ export type DraftEvent = {event: "revision"}
 type EditorHooks = {
     report?: (message: string) => void;
     sourcesFor?: (id: string) => Source[];
-    checkPrivateIds?: (changes: Change[]) => void;
     onDraft?: (event: DraftEvent) => void;
 };
 
@@ -116,19 +116,14 @@ export class DreamEditor extends DreamAgent {
         lookups: Lookup[],
         signal: AbortSignal,
         onUsage: (record: UsageRecord) => void,
-        {report, sourcesFor, checkPrivateIds, onDraft}: EditorHooks = {},
+        {report, sourcesFor = () => [], onDraft}: EditorHooks = {},
     ): Promise<Change[]> {
         signal.throwIfAborted();
         if (!observations.length) return [];
         const common = agentOptions(ctx, settings, signal, onUsage);
         const fetched = new Map<string, Page>();
-        const provenance = new Map<string, Source[]>();
-        const readSources = (id: string) => {
-            if (!provenance.has(id)) provenance.set(id, sourcesFor?.(id) ?? []);
-            return provenance.get(id)!;
-        };
         const hasPages = snapshot.pages.length > 0;
-        const tools = hasPages ? navigationTools(snapshot, page => fetched.set(page.title, page), sourcesFor && readSources) : [];
+        const tools = hasPages ? navigationTools(snapshot, page => fetched.set(page.title, page)) : [];
         const allowed = new Set(observations.flatMap(item => item.evidence));
         // Leave room for wiki navigation: send each selected entry once, in dialogue order with its original index.
         const selected = new Set([...allowed, ...observations.flatMap(item => item.context ?? [])]);
@@ -143,7 +138,7 @@ export class DreamEditor extends DreamAgent {
                     + "Optional merge lists other fetched titles whose knowledge this put fully absorbs; they will be deleted. "
                 : "The wiki is empty. Create pages directly without navigation. ")
             + "Before submitting, self-check each change against its cited dialogue, relevant context and prior pages. Verify scope, reasons and user corrections. "
-            + "When replacing or merging, preserve useful clarifications, exceptions and prior facts that still hold. Drop unsupported claims and check for private data. "
+            + "When replacing or merging, preserve useful clarifications, exceptions and prior facts that still hold. Drop unsupported claims. "
             + "Cite only numeric indices from observations' evidence arrays, never observation positions, context-only entries or processed dialogue. "
             + "Omit original for a new page. Supply full replacement text. Aim to finish in a few draft rounds. Address all known issues together. "
             + "Use lookup hints to spot ambiguous terms, misinterpretations and missing links. Fetched or cited revisions may be stale; neither citations nor popularity prove correctness or priority. Use short titles like Projects / Name / Topic "
@@ -184,9 +179,7 @@ export class DreamEditor extends DreamAgent {
                 return [];
             }
             try {
-                const changes = this.resolve(edits, fetched, entries, readSources, allowed);
-                // Only puts and landing edits are submitted; merged inputs are implicit deletions.
-                checkPrivateIds?.(changes.filter(change => change.kind !== "delete"));
+                const changes = this.resolve(edits, fetched, entries, sourcesFor, allowed);
                 stageChanges(snapshot, changes);
                 return changes;
             } catch (error) {
@@ -239,8 +232,6 @@ export class DreamEditor extends DreamAgent {
 function draftRejection(error: unknown): DreamRejected {
     if (error instanceof DreamRejected) return error;
     if (error instanceof DraftPageError) return new DreamRejected("Invalid draft page reference.", error.reason, error.message);
-    if (error instanceof PrivateSourceError) return new DreamRejected(error.message, "private source",
-        `Remove source session IDs and links from ${error.fields.join(", ")}. Cite only numeric evidence indices.`);
     if (error instanceof WikiValidationError) return new DreamRejected("Invalid memory changes, links or page limits.",
         "edit validation", error.message, error.rule, error.projected);
     throw error;

@@ -6,8 +6,8 @@ import {characterDelta, draftPageReader, pageDelta, retainDraftPages} from "./Dr
 import {navigationTools} from "./Librarian.js";
 import type {MemorySettings} from "./MemoryRuntime.js";
 import {
-    combinedSources, PAGE_LIMITS, pageCharacters, PrivateSourceError, stageChanges, WikiValidationError,
-    type Change, type MemoryStore, type Page, type Snapshot, type Source, type WikiCapacity,
+    combinedSources, PAGE_LIMITS, pageCharacters, stageChanges, WikiValidationError,
+    type Change, type Page, type Snapshot, type Source, type WikiCapacity,
 } from "./MemoryStore.js";
 
 const WATERMARK = 0.8;
@@ -21,7 +21,7 @@ const instructions = [
     "Use put for a full replacement under its existing title. Omit unchanged pages. Merge inputs are deleted and links retargeted to the survivor. Use delete only when a whole page has no remaining value. Fix incoming links in the same proposal, including landing links. Use landing to replace the navigation map.",
     "Free pages by consolidating or deleting. To free characters, shorten text. Aim for fewer than 2000 characters per body. Never increase total characters. Aim for focused groups of about eight pages and a few drafts, but use more when needed.",
     "Partial savings are useful. We continue from validated edits until reductionsNeeded is zero. Saved is positive for reductions; characterDelta is signed growth, in edit order, with link rewrites separate. A rejected draft saved nothing.",
-    "Correct all validation feedback together or choose better candidates. Check your own edits against the originals before submitting. Verify that useful knowledge remains accessible and links still make sense. Never add unsupported claims or expose secrets or source IDs.",
+    "Correct all validation feedback together or choose better candidates. Check your own edits against the originals before submitting. Verify that useful knowledge remains accessible and links still make sense. Never add unsupported claims.",
 ].join("\n");
 
 // Equality does not start compression. Once started, both dimensions must finish strictly below it.
@@ -67,18 +67,17 @@ function projection(current: WorkingCopy, after: WikiCapacity, edits: Proposal["
 
 /** Each validated proposal reduces the remaining deficit. Publish only once both targets hold. */
 export class DreamCompressor extends DreamAgent {
-    async compress(ctx: ExtensionContext, settings: MemorySettings, base: WorkingCopy, store: MemoryStore, pending: Source[],
+    async compress(ctx: ExtensionContext, settings: MemorySettings, base: WorkingCopy, sourcesFor: (id: string) => Source[],
         signal: AbortSignal, onUsage: (record: UsageRecord) => void, report: (phase: string) => void): Promise<Change[]> {
         const agent = agentOptions(ctx, settings, signal, onUsage);
         const inherited = new Map<string, Source[]>();
-        const sources = (id: string) => inherited.get(id) ?? store.sources(id);
-        const check = (changes: Change[]) => store.checkPrivateIds(changes, pending);
+        const sources = (id: string) => inherited.get(id) ?? sourcesFor(id);
         let current = base;
         while (true) {
             signal.throwIfAborted();
             const needed = reductions(current.capacity);
             if (!needed.pages && !needed.characters) return changesSince(base.wiki, current.wiki, inherited);
-            const next = await this.propose(agent, current, sources, check, report, needed, savings(base.capacity, current.capacity));
+            const next = await this.propose(agent, current, sources, report, needed, savings(base.capacity, current.capacity));
             if (!next) throw new Error("Memory compression could not safely reach below 80%. Sessions remain pending.");
             for (const [id, provenance] of next.replacements) inherited.set(id, provenance);
             current = next;
@@ -86,7 +85,7 @@ export class DreamCompressor extends DreamAgent {
     }
 
     private async propose(agent: Agent, current: WorkingCopy, sources: (id: string) => Source[],
-        check: (changes: Change[]) => void, report: (phase: string) => void, needed: Savings, savedSoFar: Savings) {
+        report: (phase: string) => void, needed: Savings, savedSoFar: Savings) {
         const fetched = new Map<string, Page>();
         const tools = navigationTools(current.wiki, page => fetched.set(page.title, page));
         const history = new DraftHistory();
@@ -118,17 +117,11 @@ export class DreamCompressor extends DreamAgent {
             const rejected = {edits, pages: originals, ...history.snapshot()};
             let next;
             try {
-                const changes = resolve(edits, fetched, sources);
-                // Implicit merge deletions have no index in the submitted edits; explicit deletions do.
-                check(changes.filter(change => change.kind !== "delete" || !change.redirectTo));
-                next = stageChanges(current.wiki, changes);
+                next = stageChanges(current.wiki, resolve(edits, fetched, sources));
             } catch (error) {
-                if (!(error instanceof WikiValidationError || error instanceof PrivateSourceError)) throw error;
-                const problem = error instanceof PrivateSourceError
-                    ? {reason: "private source", feedback: "Remove source IDs from " + error.fields.join(", ")}
-                    : {reason: "validation", rule: error.rule, feedback: error.message};
-                const costs = error instanceof WikiValidationError && error.projected
-                    ? projection(current, error.projected, edits, fetched) : undefined;
+                if (!(error instanceof WikiValidationError)) throw error;
+                const problem = {reason: "validation", rule: error.rule, feedback: error.message};
+                const costs = error.projected ? projection(current, error.projected, edits, fetched) : undefined;
                 revision = {...rejected, ...problem, ...costs};
                 history.remember(problem);
                 continue;

@@ -26,12 +26,6 @@ export class WikiValidationError extends Error {
     }
 }
 
-export class PrivateSourceError extends Error {
-    constructor(readonly fields: string[]) {
-        super("Source session IDs are private.");
-    }
-}
-
 export const PAGE_LIMITS = {title: 100, body: 2_500, landing: 5_000} as const;
 const MAX_PAGES = 500;
 const MAX_CHARACTERS = 500_000;
@@ -147,20 +141,6 @@ function checkedSource({sessionId, entryId, fingerprint}: Source): Source {
     return {sessionId, entryId, fingerprint};
 }
 
-/** Short custom IDs are tokens, not arbitrary substrings of ordinary words. */
-function privatePatterns(ids: Set<string>, text: string): RegExp[] {
-    const folded = text.toLowerCase();
-    const patterns: RegExp[] = [];
-    for (const id of ids) {
-        checkIdentity(id);
-        if (!folded.includes(id.toLowerCase())) continue;
-        const literal = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const source = id.length < 8 ? "(?<![\\p{L}\\p{N}])" + literal + "(?![\\p{L}\\p{N}])" : literal;
-        if (new RegExp(source, "iu").test(text)) patterns.push(new RegExp(source, "giu"));
-    }
-    return patterns;
-}
-
 export class MemoryStore {
     readonly db: SqliteDatabase;
     private readonly checkpoint: ReturnType<SqliteDatabase["prepare"]>;
@@ -193,7 +173,7 @@ export class MemoryStore {
         })();
     }
 
-    /** Private editor input; never part of a navigation snapshot. */
+    /** Host provenance for edits and merges, not part of the navigation snapshot. */
     sources(pageId: string): Source[] {
         return this.db.prepare(`SELECT sessionId,entryId,fingerprint FROM memory_page_sources
             WHERE pageId=? ORDER BY position`).all(pageId) as Source[];
@@ -203,7 +183,6 @@ export class MemoryStore {
         return this.db.transaction(() => {
             const current = this.snapshot();
             if (current.revision !== base) throw new Error("Stale memory revision; reload the wiki and review the changes again.");
-            if (changes.length) this.checkPrivateIds(changes, processed);
             const {wiki: next, replacements} = stageChanges(current, changes);
             this.db.prepare("UPDATE memory_wiki SET revision=?,landing=? WHERE singleton=1").run(next.revision, next.landing);
             if (changes.length) {
@@ -277,61 +256,6 @@ export class MemoryStore {
         })();
     }
 
-    /** Use all prior sources, including pages fetched but not cited by the editor. */
-    private privateIds(extra: Source[] = []): Set<string> {
-        const ids = this.db.prepare(`SELECT sessionId FROM memory_page_sources
-            UNION SELECT sessionId FROM memory_processed`).pluck().all() as string[];
-        return new Set([...ids, ...extra.map(source => source.sessionId)]);
-    }
-
-    /** Preflight drafts before staging; publish repeats this check inside the write transaction. */
-    checkPrivateIds(changes: Change[], processed: Source[]): void {
-        const ids = this.privateIds(processed);
-        const fields = new Map<string, string>();
-        for (const [edit, change] of changes.entries()) {
-            if (change.kind === "delete") continue;
-            fields.set(`edits[${edit}].content`, change.content);
-            if (change.kind === "put") {
-                fields.set(`edits[${edit}].title`, change.title);
-                for (const source of change.sources ?? []) ids.add(source.sessionId);
-            }
-        }
-        const patterns = privatePatterns(ids, [...fields.values()].join("\0"));
-        if (patterns.length) {
-            const matches = [...fields].filter(([, text]) => patterns.some(pattern => text.search(pattern) >= 0));
-            throw new PrivateSourceError(matches.map(([field]) => field));
-        }
-    }
-
-    /** The old editor could write source references as prose. Migrate those too, not just its JSON. */
-    private redactLegacyReferences(): void {
-        const wiki = this.snapshot();
-        const patterns = privatePatterns(this.privateIds(), [wiki.landing, ...wiki.pages.flatMap(p => [p.title, p.content])].join("\0"));
-        if (!patterns.length) return;
-        const redact = (text: string) => patterns.reduce((value, pattern) => value.replace(pattern, "…"), text);
-        const titles = new Set(wiki.pages.map(page => page.title));
-        const names = new Map<string, string>();
-        for (const page of wiki.pages) {
-            const clean = redact(page.title);
-            if (clean === page.title) continue;
-            let name = clean;
-            for (let n = 2; titles.has(name); n++) {
-                const suffix = " " + n;
-                name = [...clean].slice(0, PAGE_LIMITS.title - suffix.length).join("") + suffix;
-            }
-            names.set(page.title, name);
-            titles.add(name);
-        }
-        const rewrite = (text: string) => redact(text.replace(/\[\[([^\[\]]+)\]\]/g,
-            (link, target: string) => names.has(target) ? "[[" + names.get(target) + "]]" : link));
-        this.publish(wiki.revision, [
-            {kind: "landing", content: rewrite(wiki.landing)},
-            ...wiki.pages.map(({id, title, content}): Change => ({
-                kind: "put", id, title: names.get(title) ?? title, content: rewrite(content),
-            })),
-        ]);
-    }
-
     private migrate(): void {
         const version = this.db.prepare("PRAGMA user_version").pluck().get();
         if (version === 3) return;
@@ -383,6 +307,5 @@ export class MemoryStore {
             ALTER TABLE memory_pages DROP COLUMN sources;
             PRAGMA user_version=3;
         `);
-        if (version !== 0) this.redactLegacyReferences();
     }
 }

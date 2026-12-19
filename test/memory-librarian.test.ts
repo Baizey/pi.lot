@@ -156,7 +156,7 @@ test("unanswered, invalid citations, provider failure and unavailable model rema
     assert.equal(f.closed(), 5);
 });
 
-test("empty memory costs no model call and contains no private provenance", async t => {
+test("empty memory costs no model call and navigation returns only page text", async t => {
     const f = await fixture(t);
     f.registry.streamSimple = () => assert.fail("empty wiki must not make a provider request");
     const empty = JSON.parse(contentText((await f.ask()).content));
@@ -167,14 +167,10 @@ test("empty memory costs no model call and contains no private provenance", asyn
     f.store.publish(0, [{kind: "put", title: "Topic", content: "public fact", sources: [source]}]);
     const snapshot = f.store.snapshot();
     assert.doesNotMatch(JSON.stringify(snapshot), /private-session/);
-    for (const editorial of [false, true]) {
-        const tools = navigationTools(snapshot, undefined, editorial ? (id) => f.store.sources(id) : undefined);
-        const fetch = tools.find(tool => tool.name === "memory_fetch")!;
-        const data = await fetch.execute("id", {titles: ["Topic"]}, undefined, undefined, f.ctx);
-        const text = contentText(data.content);
-        assert.equal(text.includes(source.sessionId), editorial);
-        assert.doesNotMatch(text, /fingerprint/);
-    }
+    const fetch = navigationTools(snapshot).find(tool => tool.name === "memory_fetch")!;
+    const data = await fetch.execute("id", {titles: ["Topic"]}, undefined, undefined, f.ctx);
+    assert.deepEqual(JSON.parse(contentText(data.content)), {pages: [{title: "Topic", content: "public fact"}], missing: []});
+    assert.deepEqual(f.store.sources(snapshot.pages[0].id), [source]);
 });
 
 test("ephemeral callers leave no trace on success, forbidden calls or malformed submissions", async (t) => {

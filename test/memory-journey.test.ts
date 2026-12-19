@@ -94,14 +94,14 @@ test("a resumed session's correction reaches a cited answer without exposing its
     for (const value of Object.values(source)) assert.ok(!exposed.includes(value));
 });
 
-test("private-source and validation feedback stay local; only the corrected draft is committed", async t => {
+test("evidence and link validation feedback stay local; only the corrected draft is committed", async t => {
     const {root, main} = fixture(t);
     main.appendMessage({role: "user", timestamp: 1, content: "Kestrel uses mica."});
     const put = {kind: "put", title: "Kestrel", content: "Kestrel uses mica.", evidence: [0]};
     const landing = {kind: "landing", content: "[[Kestrel]]"};
     const {registry, model, requests} = await scriptedRegistry([
         final({observations: [{note: put.content, evidence: [0]}]}),
-        final({edits: [{...put, content: main.getSessionId()}, landing]}),
+        final({edits: [{...put, evidence: [42]}, landing]}),
         final({edits: [{...put, content: "Kestrel uses [[missing title]]."}, landing]}),
         final({edits: [put, landing]}),
     ]);
@@ -110,15 +110,14 @@ test("private-source and validation feedback stay local; only the corrected draf
     const run = {settings: memory.settings(), model: "offline/fixture"};
     const result = await memory.dream(ctx, run);
     assert.match(result, /1 session processed.*2 memory changes.*8 tokens/);
-    assert.equal(prompt(requests[2]).revision.reason, "private source");
-    assert.match(prompt(requests[2]).revision.feedback, /edits\[0\]\.content/);
-    assert.doesNotMatch(prompt(requests[2]).revision.feedback, /private-main-session/);
+    assert.equal(prompt(requests[2]).revision.reason, "edit evidence");
+    assert.match(prompt(requests[2]).revision.feedback, /Index 42/);
     assert.equal(prompt(requests[3]).revision.rule, "broken link");
     assert.doesNotMatch(JSON.stringify([result, memory.history()]), /private-main-session|missing title/);
     assert.doesNotMatch(result, /rejected|failed/);
     const records = rejectionLog(root);
     assert.deepEqual(records.map(r => [r.event, r.reason, r.revisions, r.responses]), [
-        ["rejected", "private source", 0, 2], ["revision", undefined, 1, 2],
+        ["rejected", "edit evidence", 0, 2], ["revision", undefined, 1, 2],
         ["rejected", "edit validation", 1, 3], ["revision", undefined, 2, 3],
         ["committed", undefined, 2, 4],
     ]);
@@ -510,7 +509,7 @@ test("a subsequent proposal inherits prior merges and commits independently of a
     assert.equal(prompt(requests.at(-1)!).capacity.pages.used, 399);
 });
 
-test("compression cannot publish invalid merges or private references, and a model failure aborts before session edits", async t => {
+test("compression cannot publish invalid merges or broken links, and a model failure aborts before session edits", async t => {
     const {root, main} = fixture(t);
     main.appendMessage({role: "user", timestamp: 1, content: "Pending evidence"});
     const memory = new MemoryRuntime(path.join(root, "memory"));
@@ -518,13 +517,13 @@ test("compression cannot publish invalid merges or private references, and a mod
     const {registry, model, requests} = await scriptedRegistry([
         observation, fetchTopics(0), compact("Bad", [0]), fetchTopics(1, 2),
         final({edits: [{kind: "delete", title: topic(2)},
-            {kind: "put", title: topic(0), merge: [topic(1)], content: "private-main-session"}]}),
+            {kind: "put", title: topic(0), merge: [topic(1)], content: "[[Topic 002]]"}]}),
         fetchTopics(16), final({edits: [{kind: "delete"}]}), final({edits: false}),
     ]);
     const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
     await assert.rejects(memory.dream(ctx, {settings: memory.settings(), model: "offline/fixture"}), /compression failed.*pending.*\n.*compress schema/);
     assert.match(prompt(requests[3]).revision.feedback, /only once/);
-    assert.match(prompt(requests[5]).revision.feedback, /Remove source IDs from edits\[1\]\.content/);
+    assert.match(prompt(requests[5]).revision.feedback, /Broken link.*Topic 002/);
     const store = memory.open();
     try { assert.deepEqual(store.snapshot(), before); } finally { store.close(); }
     assert.doesNotMatch(readFileSync(path.join(root, "logs", "dream-errors.log"), "utf8"), /private-main-session|Topic|Fact 16/);

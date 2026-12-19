@@ -2,7 +2,6 @@ import {DreamSubmissionFailure} from "./DreamAgent.js";
 import {DreamRejected, type DreamReading} from "./DreamEditor.js";
 import {MemoryAgentTimeout, SessionTooLarge} from "./MemoryAgent.js";
 import {HistoryUnavailable, type HistorySession} from "./MemoryHistory.js";
-import {PrivateSourceError} from "./MemoryStore.js";
 
 export type DreamDeferral =
     | {kind: "oversized" | "skipped"}
@@ -16,7 +15,6 @@ export function dreamDeferral(error: unknown): DreamDeferral | undefined {
         return {kind: "failed", failure: "submission", reason: error.reason, issues: error.issues};
     }
     if (error instanceof DreamRejected) return {kind: "rejected", reason: error.reason};
-    if (error instanceof PrivateSourceError) return {kind: "rejected", reason: "private source"};
     if (error instanceof SessionTooLarge || (error instanceof HistoryUnavailable && error.tooLarge)) return {kind: "oversized"};
     if (error instanceof HistoryUnavailable) return {kind: "skipped"};
 }

@@ -182,17 +182,16 @@ test("too-large and rejected sessions stay pending without blocking independent 
     assert.equal(calls, 5);
 });
 
-test("a correction during inference and copied private IDs both defer the whole session", async t => {
+test("a correction during inference defers the whole session until the updated dialogue is read", async t => {
     const {ctx, first, editor, local, run, inspect} = fixture(t);
     say(first, "Choice A");
     let attempt = 0;
     t.mock.method(editor, "propose", async (...args: Parameters<DreamEditor["propose"]>): Promise<Change[]> => {
         if (++attempt === 1) say(first, "Correction: B");
         else assert.deepEqual(args[3].entries.map(e => e.processed), [false, false]);
-        return [{kind: "put", title: "Decision", content: attempt === 1 ? "A" : attempt === 2 ? first.getSessionId() : "B"}];
+        return [{kind: "put", title: "Decision", content: attempt === 1 ? "A" : "B"}];
     });
     assert.match(await local.dream(ctx, run), /1 skipped/);
-    assert.match(await local.dream(ctx, run), /1 rejected \(1 private source\)/);
     assert.equal(inspect().pages.length, 0);
     assert.doesNotMatch(JSON.stringify([local.history(), inspect()]), new RegExp(first.getSessionId()));
     assert.match(await local.dream(ctx, run), /1 session processed/);

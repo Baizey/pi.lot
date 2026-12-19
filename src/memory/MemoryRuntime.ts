@@ -194,14 +194,14 @@ export class MemoryRuntime {
                         await verifyHistorySession(store, session, readers.signal);
                         this.checkSettings(run);
                         let snapshot = store.snapshot();
-                        const sources = reading.entries.map(entry => entry.source);
+                        const sourcesFor = (id: string) => store.sources(id);
                         const capacity = wikiCapacity(snapshot);
                         if (reading.observations.length && needsCompression(capacity)) {
                             compressing = true;
                             const charge = usage(session);
                             let tokens = 0;
-                            const compact = await new DreamCompressor().compress(ctx, settings, {wiki: snapshot, capacity}, store,
-                                sources, readers.signal, record => {
+                            const compact = await new DreamCompressor().compress(ctx, settings, {wiki: snapshot, capacity},
+                                sourcesFor, readers.signal, record => {
                                     tokens += record.usage.totalTokens;
                                     charge(record);
                                 }, report);
@@ -217,13 +217,12 @@ export class MemoryRuntime {
                         const hints = lookups.filter(lookup => lookup.sessionId === session.sessionId).slice(0, 8);
                         const changes = await this.editor.propose(ctx, settings, snapshot, reading, hints,
                             readers.signal, usage(session), {
-                                report, sourcesFor: id => store.sources(id),
-                                checkPrivateIds: draft => store.checkPrivateIds(draft, sources),
+                                report, sourcesFor,
                                 onDraft: event => log.draft(event),
                             });
                         await verifyHistorySession(store, session, readers.signal);
                         this.checkSettings(run);
-                        const next = store.publish(snapshot.revision, changes, sources);
+                        const next = store.publish(snapshot.revision, changes, reading.entries.map(entry => entry.source));
                         outcome = "committed";
                         progress.committed(session, snapshot, next);
                     }

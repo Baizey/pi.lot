@@ -357,6 +357,15 @@ test("a complete oversized dialogue is deferred before dispatch, and navigation 
     assert.equal(f.usage.length, 2);
 });
 
+test("a dream that fits the prompt but lacks room for its structured answer is deferred", async () => {
+    const nearFull = await fixture([candidates], 1024);
+    await assert.rejects(nearFull.extract(), SessionTooLarge);
+    assert.equal(nearFull.requests.length, 0);
+    const withRoom = await fixture([candidates], 2048);
+    await withRoom.extract();
+    assert.equal(withRoom.requests.length, 1);
+});
+
 test("provider overflow defers the session but other provider errors remain fatal", async () => {
     const f = await fixture([new Error("prompt is too long"), {truncated: true}, new Error("provider offline")]);
     await assert.rejects(f.propose(), SessionTooLarge);

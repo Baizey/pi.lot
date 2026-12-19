@@ -1,6 +1,7 @@
 import {hash} from "node:crypto";
 import type {ExtensionContext, UsageRecord} from "@earendil-works/pi-coding-agent";
 import {Type, type Static} from "typebox";
+import {characterDelta, DraftPageError, draftPageReader, pageDelta, retainDraftPages} from "./DraftPages.js";
 import {navigationTools} from "./Librarian.js";
 import {agentOptions, DraftHistory, DreamAgent, reviewSubmission, type Finding} from "./DreamAgent.js";
 import type {Evidence} from "./MemoryHistory.js";
@@ -232,20 +233,12 @@ export class DreamEditor extends DreamAgent {
         sourcesFor: (id: string) => Source[], allowed: Set<number>,
     ): Change[] {
         const changes: Change[] = [];
-        const touched = new Set<string>();
-        const take = (title: string) => {
-            const page = fetched.get(title);
-            if (!page) throw new DreamRejected("Editing an unread page is not allowed.", "edit unread page",
-                `Fetch the existing page before editing or merging: ${title}`);
-            if (touched.has(title)) throw new DreamRejected("A dream may edit each page only once.", "edit duplicate",
-                `The same page was edited or merged more than once: ${title}`);
-            touched.add(title);
-            return page;
-        };
+        const take = draftPageReader(fetched);
+        let hasLanding = false;
         for (const edit of edits) {
             if (edit.kind === "landing") {
-                if (touched.has("")) throw new DreamRejected("Duplicate landing page edit. Combine changes into a single landing replacement.", "edit duplicate");
-                touched.add("");
+                if (hasLanding) throw new DreamRejected("Duplicate landing page edit. Combine changes into a single landing replacement.", "edit duplicate");
+                hasLanding = true;
                 changes.push(edit);
                 continue;
             }
@@ -271,6 +264,7 @@ export class DreamEditor extends DreamAgent {
 
 function draftRejection(error: unknown): DreamRejected {
     if (error instanceof DreamRejected) return error;
+    if (error instanceof DraftPageError) return new DreamRejected("Invalid draft page reference.", error.reason, error.message);
     if (error instanceof PrivateSourceError) return new DreamRejected(error.message, "private source",
         `Remove source session IDs and links from ${error.fields.join(", ")}. Cite only numeric evidence indices.`);
     if (error instanceof WikiValidationError) return new DreamRejected("Invalid memory changes, links or page limits.",
@@ -280,29 +274,15 @@ function draftRejection(error: unknown): DreamRejected {
 
 function prepareRevision({edits, error}: RejectedDraft, fetched: Map<string, Page>, history: DraftHistory,
     published: {landing: string; capacity: WikiCapacity}) {
-    // Carry only the pages referenced by the draft. Anything else must be fetched in this attempt.
-    const referenced = new Set(edits.flatMap(edit => edit.kind === "put"
+    const pages = retainDraftPages(fetched, edits.flatMap(edit => edit.kind === "put"
         ? [edit.original ?? edit.title, ...(edit.merge ?? [])] : []));
-    for (const title of fetched.keys()) if (!referenced.has(title)) fetched.delete(title);
-    // Only staged proposals have a projection. Their originals and merge inputs were all fetched.
-    let characterDelta;
-    if (error.projected) {
-        const byEdit = edits.map(edit => {
-            if (edit.kind === "landing") return pageCharacters(edit) - [...published.landing].length;
-            let delta = pageCharacters(edit);
-            if (edit.original) delta -= pageCharacters(fetched.get(edit.original)!);
-            for (const title of edit.merge ?? []) delta -= pageCharacters(fetched.get(title)!);
-            return delta;
-        });
-        const total = error.projected.characters.used - published.capacity.characters.used;
-        characterDelta = {byEdit, linkRewrites: total - byEdit.reduce((sum, delta) => sum + delta, 0)};
-    }
+    const delta = error.projected && characterDelta(published.capacity, error.projected, edits.map(edit =>
+        edit.kind === "landing" ? pageCharacters(edit) - [...published.landing].length : pageDelta(fetched, edit.original, edit)));
     const earlier = history.snapshot();
     const {reason, rule, feedback, projected} = error;
     history.remember(Array.isArray(feedback) ? feedback : {reason, rule, feedback});
     return {
-        edits, reason, rule, feedback, projected, characterDelta, ...earlier,
-        pages: [...fetched.values()].map(({title, content}) => ({title, content})),
+        edits, reason, rule, feedback, projected, characterDelta: delta, ...earlier, pages,
         next: "Nothing was published. Resolve every current issue, retain supported work and resubmit the complete replacement for fresh validation and review.",
     };
 }

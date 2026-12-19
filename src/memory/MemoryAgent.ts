@@ -23,7 +23,7 @@ export class MemoryAgentTimeout extends Error {
 }
 
 export class InvalidMemorySubmission extends Error {
-    constructor(readonly reason: "format" | "schema" | "turn limit" | "truncated" | "tool", message: string,
+    constructor(readonly reason: "format" | "schema" | "truncated" | "tool", message: string,
         readonly issues?: string[]) {
         super(message);
     }
@@ -38,20 +38,20 @@ export type MemoryAgentOptions<T, Prompt = string> = {
     onInvalidOutput?: (output: string, issues?: string[]) => void;
     tools: ToolDefinition<any, any>[];
     signal: AbortSignal;
+    dreamPhase?: DreamPhase;
     onUsage?: (record: UsageRecord) => void;
     submit: {description: string; parameters: TSchema; promptParameters?: TSchema; accept: (input: any) => T};
-} & ({dreamPhase: DreamPhase; maxTurns?: never} | {dreamPhase?: never; maxTurns: number});
+};
 
-const TIMEOUT_MS = 120_000;
+const IDLE_TIMEOUT_MS = 120_000;
 const MAX_DREAM_RESPONSE_MS = 10 * 60_000;
 const FINAL_ONLY = "Navigation is unavailable. Submit the final JSON now, without any tool calls.";
 const NAVIGATION = new Set(["memory_overview", "memory_search", "memory_fetch"]);
 
 /** A new transcript and executable loadout per call. No session, discovery, queues or extension tool context. */
 export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T> {
-    const {model, registry, thinkingLevel, maxTurns, dreamPhase, submit} = opts;
+    const {model, registry, thinkingLevel, dreamPhase, submit} = opts;
     opts.signal.throwIfAborted();
-    if (!dreamPhase && (!Number.isSafeInteger(maxTurns) || maxTurns < 1)) throw new Error("Invalid lookup turn limit");
     if (!registry.find(model.provider, model.id)) {
         throw new Error(`Memory model unavailable: ${model.provider}/${model.id}`);
     }
@@ -62,11 +62,9 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
         // Navigation uses host-bound reads, never a worker session. Agent-core omits the fifth (session) argument.
         return {name, label, description, parameters, execute: execute as AgentTool<any>["execute"]};
     });
-    let lookupTurns = 0;
     const system = [
         opts.system,
-        ...(!tools.length ? [FINAL_ONLY] : []),
-        ...(!dreamPhase ? [`You have at most ${maxTurns} model responses, including the final response.`] : []),
+        tools.length ? "Aim for 8 or fewer tool calls per response. Use more if needed." : FINAL_ONLY,
         submit.description,
         "Finish with only a JSON value matching this schema. No markdown, commentary or tool calls in the final response.",
         JSON.stringify(submit.promptParameters ?? submit.parameters),
@@ -75,12 +73,12 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
     const deadline = new AbortController();
     const signal = AbortSignal.any([opts.signal, deadline.signal]);
     const expire = () => deadline.abort(dreamPhase ? new MemoryAgentTimeout(dreamPhase) : new Error("Memory agent timed out"));
-    // Librarian lookups share one deadline. Dream responses each get an idle timer and a fixed cap.
-    let timer = dreamPhase ? undefined : setTimeout(expire, TIMEOUT_MS);
+    // Both roles time out on inactivity. Only dream responses also have a fixed duration cap.
+    let timer: NodeJS.Timeout | undefined;
     let cap: NodeJS.Timeout | undefined;
     const resetIdle = () => {
         clearTimeout(timer);
-        timer = setTimeout(expire, TIMEOUT_MS);
+        timer = setTimeout(expire, IDLE_TIMEOUT_MS);
     };
     const clearTimers = () => {
         clearTimeout(timer);
@@ -105,7 +103,8 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
             cacheRetention: "none", maxRetries: 0,
         }, (event) => {
             if (event.type === "turn_start" || event.type === "tool_execution_start") signal.throwIfAborted();
-            if (dreamPhase && event.type === "message_update" && !signal.aborted) {
+            if (!dreamPhase && event.type === "tool_execution_start") resetIdle();
+            if (event.type === "message_update" && !signal.aborted) {
                 const update = event.assistantMessageEvent;
                 if ("delta" in update && update.delta.length > 0) resetIdle();
             }
@@ -120,11 +119,8 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
             if (stopReason !== "stop" && stopReason !== "toolUse") {
                 throw new Error(`Memory model request failed (${model.provider}/${model.id}, ${stopReason})`);
             }
-            const calls = content.filter((part) => part.type === "toolCall");
-            if (calls.some((call) => !allowed.has(call.name))) throw new InvalidMemorySubmission("tool", "Memory tool not allowed");
-            if (calls.length > 8) throw new InvalidMemorySubmission("tool", "Too many memory tool calls in one response");
-            if (!dreamPhase && ++lookupTurns >= maxTurns && calls.length) {
-                throw new InvalidMemorySubmission("turn limit", "Memory lookup turn limit reached");
+            if (content.some(part => part.type === "toolCall" && !allowed.has(part.name))) {
+                throw new InvalidMemorySubmission("tool", "Memory tool not allowed");
             }
         }, signal, (selected, context, options) => {
             signal.throwIfAborted();
@@ -135,13 +131,12 @@ export async function runMemoryAgent<T>(opts: MemoryAgentOptions<T>): Promise<T>
                 input += Math.ceil(estimateTokens(message) * 1.25) + 12;
                 if (message.role === "assistant") input = Math.max(input, calculateContextTokens(message.usage));
             }
-            const limit = Math.min(selected.maxTokens || 8192, 8192);
-            const maxTokens = Math.min(limit, selected.contextWindow - input);
-            if (maxTokens < Math.min(limit, 1024)) throw new SessionTooLarge();
-            if (dreamPhase) {
-                resetIdle();
-                cap = setTimeout(expire, MAX_DREAM_RESPONSE_MS);
-            }
+            const outputLimit = selected.maxTokens || selected.contextWindow;
+            const maxTokens = Math.min(outputLimit, selected.contextWindow - input);
+            // Defer near-full dream sessions rather than dispatching a predictably truncated structured draft.
+            if (maxTokens < (dreamPhase ? Math.min(outputLimit, 1024) : 1)) throw new SessionTooLarge();
+            resetIdle();
+            if (dreamPhase) cap = setTimeout(expire, MAX_DREAM_RESPONSE_MS);
             return registry.streamSimple(selected, context, {...options, maxTokens});
         });
         const messages = await Promise.race([run, cancelled]).catch(error => {

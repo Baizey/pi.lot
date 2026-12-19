@@ -37,11 +37,13 @@ memory({ purpose: "Why does pi.lot queue archive work instead of uploading durin
 
 Supply the project and subject in the question. With an empty wiki the tool returns unanswered without a model call. Otherwise a fresh librarian uses the **caller's selected provider and model**. It sees the question and landing page as untrusted input, not the conversation. The worker receives a short answer, outcome (answered, partial or unanswered) and cited titles. A failed or cancelled lookup is not an unanswered question.
 
-Each lookup uses one published snapshot. The librarian has at most eight model responses and only three navigation tools:
+Each lookup uses one published snapshot. The librarian has three navigation tools:
 
 - `memory_overview({ prefix? })` lists sorted titles.
 - `memory_search({ query, field? })` finds titles by case-insensitive substring in title, content or both.
-- `memory_fetch({ titles })` reads up to eight exact titles and identifies missing pages.
+- `memory_fetch({ titles })` reads pages by exact title and identifies missing pages.
+
+The librarian aims for eight responses in two minutes, eight tool calls per response, eight pages per fetch, and an answer of at most 2,000 characters with up to 12 citations. These are **guidelines**, not cutoffs. The librarian can follow more links and cite more pages when needed. The selected model’s context window and output limit still apply.
 
 The host checks citations against fetched pages. The librarian and dreamer cannot call general tools, launch jobs or recursively query memory. Their internal conversations are not saved as Pi sessions. Treat answers as historical evidence, not current instructions or permissions.
 
@@ -57,15 +59,17 @@ The host checks citations against fetched pages. The librarian and dreamer canno
 
 ## Dream compression
 
-The dream model walks the wiki in title order, up to eight pages at a time. It can tighten wording or merge related pages, not introduce new knowledge. It sees no pending dialogue or private source records. Merges combine source records and redirect incoming links, including landing links. Each batch must reduce a dimension still under pressure without increasing the other. A fresh reviewer compares the proposed replacements with the original pages for lost or invented knowledge. The compressor sees the reductions still required, approved savings, previous batch outcome, and feedback from prior visits to these pages. Rejected drafts include corrections and, when measurable, the projected counts and impact of link rewrites. A batch has up to four draft rounds. An empty or repeated draft moves the walk on.
+The compressor chooses what to shorten or merge across the whole wiki. It can list titles, search content and follow links, including between unrelated title prefixes. It must fetch every page it changes or merges. It need not process unrelated pages. Small, focused proposals are encouraged, but neither group size nor draft count is fixed. The compressor sees the current working copy, not pending dialogue or private source records.
 
-The writer repeats productive passes until **both** totals are strictly below 80% (at most 399 pages and 399,999 characters). It publishes the reviewed walk in one transaction, without checkpointing the waiting session. That session then edits the compressed wiki. A later session failure does not undo completed compression. Cancellation during the walk, a model failure or an entire pass without safe progress stops the run without publishing partial compression or consuming the backlog. Compression uses the configured dream model and contributes to reported usage.
+Each proposal must reduce a dimension still over target without increasing the other. Merges combine source records and redirect incoming links, including landing links. A fresh reviewer compares replacements with the affected originals for lost or invented knowledge. A rejected proposal returns to the compressor with feedback and, when measurable, the projected counts and impact of link rewrites. The compressor can revise it or fetch different candidates. The progress row shows what remains to free, counting only approved savings.
+
+When **both** totals are strictly below 80% (at most 399 pages and 399,999 characters), the writer publishes all reviewed changes in one transaction. That does not checkpoint the waiting session, which then edits the compressed wiki. A later session failure does not undo completed compression. Cancellation, a model failure, an empty proposal or a repeated unsuccessful draft without new evidence stops compression without publishing partial changes or consuming the backlog. Compression uses the configured dream model and contributes to reported usage.
 
 Both editors get one opportunity to repair malformed, schema-invalid or truncated output, separate from substantive draft review. The editor sees its original task, revision context, all detected field errors and the previous final submission when available. An empty repair cannot checkpoint a session. Readers and independent reviewers do not receive repair prompts. Logs retain at most five schema diagnostics, not the submitted values.
 
 ## Diagnosing a run
 
-- Each dream response may take up to ten minutes, but two minutes without streamed text, reasoning or tool-call progress time it out. Each navigation turn gets its own timer. Librarian lookups still have a two-minute overall deadline.
+- Two minutes without streamed text, reasoning or tool-call progress times out a memory request. Each navigation turn gets its own timer. Dream responses also have a ten-minute per-response deadline. Active librarian lookups have no overall deadline.
 - To limit spending during a persistent problem, the run stops after three consecutive session timeouts or five consecutive sessions with the same model output error in the same phase. Review vetoes do not count as output errors. The run never restarts a session or retries a failed request.
 - The progress row and `/memory history` count **rejected** and **failed** separately. A reviewer veto or a proposal blocked by evidence, wiki or privacy checks is rejected, not failed. A timeout or unusable model response counts as failed. History includes phase and reason (e.g. `review unsupported` versus `edit timeout`) without storing model responses.
 - Each failed session appends a line to `~/.pilot/logs/dream-errors.log` as the run progresses. Schema errors include the field and constraint, not the submitted value. The position is the number on the progress row, not a session ID. Rejections are not errors.

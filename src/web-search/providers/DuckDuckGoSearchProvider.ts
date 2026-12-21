@@ -50,7 +50,7 @@ export class DuckDuckGoSearchProvider implements WebSearchProvider {
         requireSuccessfulProviderResponse(this.id, response);
 
         const parsed = parseDuckDuckGoResults(response.body);
-        if (parsed.length === 0) {
+        if (parsed.length === 0 && (response.status !== 200 || !hasNoResultsMessage(response.body))) {
             throw new WebSearchProviderRequestError(this.id, "Search backend returned no parseable results");
         }
         return {
@@ -130,12 +130,22 @@ function htmlAttribute(attributes: string, name: keyof typeof ATTRIBUTE_PATTERNS
     return match ? (match[1] ?? match[2] ?? match[3] ?? "") : null;
 }
 
-function htmlText(value: string): string {
-    return decodeHtml(value
+function hasNoResultsMessage(html: string): boolean {
+    for (const [, attributes] of visibleMarkup(html).matchAll(/<[a-z][\w:-]*\b([^>]*)>/gi)) {
+        if (htmlAttribute(attributes!, "class")?.split(/\s+/).includes("no-results__message")) return true;
+    }
+    return false;
+}
+
+function visibleMarkup(value: string): string {
+    return value
         .replace(/<!--[\s\S]*?-->/g, " ")
         .replace(/<script\b[\s\S]*?<\/script\s*>/gi, " ")
-        .replace(/<style\b[\s\S]*?<\/style\s*>/gi, " ")
-        .replace(/<[^>]+>/g, " "))
+        .replace(/<style\b[\s\S]*?<\/style\s*>/gi, " ");
+}
+
+function htmlText(value: string): string {
+    return decodeHtml(visibleMarkup(value).replace(/<[^>]+>/g, " "))
         .replace(/\s+/g, " ")
         .trim();
 }

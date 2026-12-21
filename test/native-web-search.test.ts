@@ -18,6 +18,50 @@ import {
     type WebSearchHttpResponse,
 } from "../src/web-search/SearchProvider.js";
 
+test("native search preserves partial answers and reports explicit output limits", async (t) => {
+    const partial = "The search found";
+    const scenarios = [
+        {
+            api: "google-generative-ai",
+            events: [
+                {candidates: [{content: {parts: [{text: partial}]}}]},
+                {candidates: [{finishReason: "MAX_TOKENS"}]},
+            ],
+        },
+        {
+            api: "openai-responses",
+            events: [
+                {type: "response.output_text.delta", delta: partial},
+                {type: "response.incomplete", response: {status: "incomplete", incomplete_details: {reason: "max_output_tokens"}}},
+            ],
+        },
+        {
+            api: "anthropic-messages",
+            events: [
+                {type: "content_block_delta", delta: {type: "text_delta", text: partial}},
+                {type: "message_delta", delta: {stop_reason: "max_tokens"}},
+            ],
+        },
+    ];
+    for (const {api, events} of scenarios) {
+        await t.test(api, async () => {
+            const provider = new NativeSearchProvider(nativeContext(nativeModel(api, "test", "test"), {}, true));
+            const response = await provider.search({query: "question", maxResults: 5}, async () => sseResponse(...events));
+            assert.equal(response.answer, partial);
+            assert.equal(response.answerIncomplete, true);
+        });
+    }
+});
+
+test("Gemini reaching its limit during thinking produces no answer text", async () => {
+    const provider = new NativeSearchProvider(nativeContext(nativeModel("google-generative-ai", "google", "test"), {}, true));
+    const response = await provider.search({query: "question", maxResults: 5}, async () => sseResponse({
+        candidates: [{content: {parts: [{thought: true, text: "Planning a search"}]}, finishReason: "MAX_TOKENS"}],
+    }));
+    assert.equal(response.answer, "");
+    assert.equal(response.answerIncomplete, true);
+});
+
 test("native search availability follows Pi's active authenticated model", () => {
     const model = nativeModel("google-generative-ai", "google", "gemini-test");
     assert.equal(new NativeSearchProvider(nativeContext(model, {}, true)).available(), true);
@@ -38,6 +82,7 @@ test("Gemini native search uses Pi auth and maps grounding sources", async () =>
         return sseResponse({
             candidates: [{
                 content: {parts: [{text: "Grounded Gemini answer"}]},
+                finishReason: "STOP",
                 groundingMetadata: {
                     groundingChunks: [{web: {title: "Gemini source", uri: "https://source.example/gemini"}}],
                 },
@@ -48,6 +93,7 @@ test("Gemini native search uses Pi auth and maps grounding sources", async () =>
     assert.equal(new URL(request!.url).pathname, "/v1/models/gemini-test:streamGenerateContent");
     assert.equal(new Headers(request!.headers).get("x-goog-api-key"), "gemini-secret");
     assert.equal(response.answer, "Grounded Gemini answer");
+    assert.equal(response.answerIncomplete, false);
     assert.equal(response.results[0]?.url, "https://source.example/gemini");
 });
 
@@ -123,6 +169,7 @@ test("Claude native search uses Pi auth and Anthropic's server search tool", asy
                     content: [{title: "Claude source", url: "https://source.example/claude"}],
                 },
             },
+            {type: "message_delta", delta: {stop_reason: "end_turn"}},
         );
     }));
 
@@ -133,8 +180,91 @@ test("Claude native search uses Pi auth and Anthropic's server search tool", asy
         max_uses: 10,
     }]);
     assert.equal(response.answer, "Claude answer");
+    assert.equal(response.answerIncomplete, false);
     assert.equal(response.results[0]?.url, "https://source.example/claude");
 });
+
+test("native search requires evidence of a completed search before reporting no matches", async (t) => {
+    const cases = [
+        {
+            api: "openai-responses", setup: {type: "response.created"},
+            empty: {type: "response.output_item.done", item: {type: "web_search_call", status: "completed", action: {sources: []}}},
+            blocked: {type: "response.incomplete", response: {incomplete_details: {reason: "content_filter"}}},
+        },
+        {
+            api: "anthropic-messages", setup: {type: "ping"},
+            empty: {type: "content_block_start", content_block: {type: "web_search_tool_result", content: []}},
+            blocked: {type: "message_delta", delta: {stop_reason: "refusal"}},
+        },
+        {
+            api: "google-generative-ai", setup: {usageMetadata: {}},
+            empty: {candidates: [{finishReason: "STOP", groundingMetadata: {webSearchQueries: ["news"]}}]},
+            blocked: {promptFeedback: {blockReason: "SAFETY"}},
+        },
+    ];
+    for (const {api, setup, empty, blocked} of cases) {
+        await t.test(api, async () => {
+            const provider = new NativeSearchProvider(nativeContext(nativeModel(api, "example", "test"), {}, true));
+            const search = (...events: unknown[]) => provider.search({query: "news", maxResults: 4},
+                fakeHttp(async () => sseResponse(...events)));
+            await assert.rejects(search(setup), /native web search/i);
+            assert.deepEqual((await search(setup, empty)).results, []);
+            await assert.rejects(search(empty, blocked), /native web search/i);
+        });
+    }
+});
+
+test("native search reports invalid event streams and registry failures", async (t) => {
+    const model = nativeModel("openai-responses", "openai", "gpt-test");
+    const ctx = nativeContext(model, {}, true);
+    const provider = new NativeSearchProvider(ctx);
+    const http = fakeHttp(async () => ({...sseResponse(), body: "<html>service unavailable</html>"}));
+    await assert.rejects(provider.search({query: "news", maxResults: 4}, http), /event stream/);
+    const error = new Error("registry unavailable");
+    t.mock.method(ctx.modelRegistry, "getAvailable", () => { throw error; });
+    assert.throws(() => provider.available(), (thrown) => thrown === error);
+});
+
+test("Responses search uses the complete final output when only some text deltas arrived", async () => {
+    const provider = new NativeSearchProvider(nativeContext(nativeModel("openai-responses", "openai", "test"), {}, true));
+    const response = await provider.search({query: "news", maxResults: 4}, fakeHttp(async () => sseResponse(
+        {type: "response.output_text.delta", delta: "Starting"},
+        {type: "response.completed", response: {output: [
+            {type: "message", content: [{type: "output_text", text: "Starting here."}]},
+            {type: "message", content: [{type: "output_text", text: "The complete answer."}]},
+        ]}},
+    )));
+    assert.equal(response.answer, "Starting here.\nThe complete answer.");
+});
+
+for (const api of ["openai-responses", "anthropic-messages"]) {
+    test(`native ${api} search distinguishes failed calls from usable sibling sources`, async () => {
+        const provider = new NativeSearchProvider(nativeContext(nativeModel(api, "test", "model"), {}, true));
+        const source = {url: "https://source.example/evidence", title: "Evidence"};
+        const failedUrl = "https://source.example/could-not-open";
+        const message = `Could not open [the page](${failedUrl})`;
+        const failed = api === "openai-responses"
+            ? [
+                {type: "response.output_item.added", item: {type: "web_search_call", status: "in_progress", action: {url: failedUrl}}},
+                {type: "response.output_text.delta", delta: message},
+                {type: "response.completed", response: {output: [{type: "web_search_call", status: "failed", action: {url: failedUrl}}]}},
+            ]
+            : [
+                {type: "content_block_start", content_block: {type: "web_search_tool_result",
+                    content: {type: "web_search_tool_result_error", error_code: "too_many_requests"}}},
+                {type: "content_block_delta", delta: {type: "text_delta", text: message}},
+            ];
+        const completed = api === "openai-responses"
+            ? {type: "response.output_item.done", item: {type: "web_search_call", status: "completed", action: {sources: [source]}}}
+            : {type: "content_block_start", content_block: {type: "web_search_tool_result", content: [source]}};
+        const request = {query: "news", maxResults: 4};
+        await assert.rejects(provider.search(request, fakeHttp(async () => sseResponse(...failed))), /search.*failed/i);
+        const recovered = await provider.search(request, fakeHttp(async () => sseResponse(completed, ...failed)));
+        assert.deepEqual(recovered.results, [{...source, snippet: ""}]);
+        assert.equal(recovered.answer, undefined);
+        assert.equal(recovered.partialResults, true);
+    });
+}
 
 test("Gemini citation resolution propagates HTTP policy denials without trying another provider", async (t) => {
     for (const denyRedirect of [false, true]) {

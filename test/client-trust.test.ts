@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
+import {X509Certificate} from "node:crypto";
 import {mkdtempSync, readFileSync, rmSync, statSync, writeFileSync} from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -72,9 +73,13 @@ test("client trust materializes a read-only PEM bundle and Java trusted-certific
     writeFileSync(hostBundleFile, certificatePem);
 
     try {
+        const authority = await TlsCertificateAuthority.create();
+        const root = new X509Certificate(authority.certificatePem);
+        const alias = `pilot-ca-${root.fingerprint256.replaceAll(":", "").toLowerCase()}`;
         const trust = await ClientTrust.create({
             runtimeDirectory: workspace,
             environment: {SSL_CERT_FILE: hostBundleFile},
+            interceptionCa: authority.certificatePem,
         });
         assert.equal(statSync(trust.combinedPemFile).mode & 0o777, 0o400);
         assert.equal(statSync(trust.javaPkcs12File).mode & 0o777, 0o400);
@@ -89,8 +94,12 @@ test("client trust materializes a read-only PEM bundle and Java trusted-certific
             forge.asn1.fromDer(pkcs12Bytes.toString("binary")),
             JAVA_TRUST_STORE_PASSWORD,
         );
-        const certificateBags = pkcs12.getBags({bagType: forge.pki.oids.certBag})[forge.pki.oids.certBag];
-        assert.equal(certificateBags?.length, trust.javaTrustStoreAliases.length);
+        const bags = pkcs12.safeContents.flatMap(({safeBags}) => safeBags);
+        assert.equal(bags.length, trust.javaTrustStoreAliases.length);
+        assert.ok(bags.every(({type}) => type === forge.pki.oids.certBag));
+        const sessionCa = pkcs12.getBags({friendlyName: alias}).friendlyName?.[0]?.cert;
+        assert.ok(sessionCa);
+        assert.deepEqual(new X509Certificate(forge.pki.certificateToPem(sessionCa)).raw, root.raw);
         assert.equal(pkcs12Bytes.includes(oidValue(JAVA_TRUSTED_KEY_USAGE_OID)), true);
         assert.equal(pkcs12Bytes.includes(oidValue(ANY_EXTENDED_KEY_USAGE_OID)), true);
 
@@ -113,7 +122,7 @@ test("client trust materializes a read-only PEM bundle and Java trusted-certific
             "-storetype", "PKCS12",
             "-storepass", JAVA_TRUST_STORE_PASSWORD,
             "-keystore", trust.javaPkcs12File,
-            "-alias", trust.javaTrustStoreAliases[0]!,
+            "-alias", alias,
         ], {
             encoding: "utf8",
             env: {...process.env, LANG: "C", LC_ALL: "C"},

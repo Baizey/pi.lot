@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, {type TestContext} from "node:test";
 import {pathToFileURL} from "node:url";
-import {createReadToolDefinition, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition} from "@earendil-works/pi-coding-agent";
+import {createReadToolDefinition, type ExtensionAPI, type ExtensionToolContext, type ToolDefinition} from "@earendil-works/pi-coding-agent";
 import {
     PolicyAccessType,
     PolicyLifetime,
@@ -21,123 +21,134 @@ import {WriteTool} from "../src/tools/builtin/WriteTool.js";
 import {ToolDisplayRows} from "../src/tui/tool/ToolDisplayRows.js";
 import {UiDecisionFlowManager} from "../src/tui/UiDecisionFlowManager.js";
 
-test("cached builtin file tools preserve invoking child paths and recheck authorization", async () => {
-    const cwd = mkdtempSync(path.join(os.tmpdir(), "pilot-builtin-paths-"));
-    const evaluations: Array<{agent: string; path: string; accessType: PolicyAccessType}> = [];
-    let denied = false;
-    const runtime = {
-        policyRuntime: {
-            async once(agent: string, evaluatedPath: string, accessType: PolicyAccessType) {
-                evaluations.push({agent, path: evaluatedPath, accessType});
-                return PolicyResult.of({
-                    evaluatedUri: evaluatedPath,
-                    evaluatedAccessType: accessType,
-                    matchedPattern: evaluatedPath,
-                    matchedLifetime: PolicyLifetime.ONCE,
-                    matchedStatus: denied ? PolicyResponse.DENIED : PolicyResponse.ALLOWED,
-                    matchedReason: "test",
-                    resolutionSource: PolicyResolutionSource.SYSTEM,
-                });
-            },
-        },
-    } as PilotSessionRuntimeInterface;
-    const pi = {} as ExtensionAPI;
-    const rows = new ToolDisplayRows();
-    const definitions = [
-        new ReadTool(pi, () => runtime, rows).toolDefinition(),
-        new WriteTool(pi, () => runtime, rows).toolDefinition(),
-        new EditTool(pi, () => runtime, rows).toolDefinition(),
-    ];
-    const contexts = [cwd, path.join(cwd, "second-child")].map((directory, index) => {
-        const context = {
-            cwd: directory,
-            sessionManager: {getSessionId: () => `child-session-${index}`},
-        } as ExtensionContext;
-        return {
-            ...context,
-            tools: [],
-            async executeTool() { throw new Error("Unexpected nested tool execution"); },
-        } satisfies ExtensionToolContext;
-    });
-
-    try {
-        for (const ctx of contexts) {
-            mkdirSync(ctx.cwd, {recursive: true});
-            writeFileSync(path.join(ctx.cwd, "target.txt"), "old value", "utf8");
-            const read = await invoke(definitions[0]!, {path: "@target.txt"}, ctx);
-            assert.equal(textResult(read), "old value");
-
-            await invoke(definitions[1]!, {path: "@created.txt", content: "created"}, ctx);
-            assert.equal(readFileSync(path.join(ctx.cwd, "created.txt"), "utf8"), "created");
-
-            await invoke(definitions[2]!, {
-                path: "@target.txt",
-                edits: [{oldText: "old value", newText: "new value"}],
-            }, ctx);
-            assert.equal(readFileSync(path.join(ctx.cwd, "target.txt"), "utf8"), "new value");
-        }
-
-        assert.deepEqual(evaluations, contexts.flatMap((ctx) => [
-            {agent: ctx.sessionManager.getSessionId(), path: path.join(ctx.cwd, "target.txt"), accessType: PolicyAccessType.FS_READ},
-            {agent: ctx.sessionManager.getSessionId(), path: path.join(ctx.cwd, "created.txt"), accessType: PolicyAccessType.FS_WRITE},
-            {agent: ctx.sessionManager.getSessionId(), path: path.join(ctx.cwd, "target.txt"), accessType: PolicyAccessType.FS_WRITE},
-        ]));
-
-        denied = true;
-        const ctx = contexts[1]!;
-        await assert.rejects(invoke(definitions[0]!, {path: "@target.txt"}, ctx), /ACCESS DENIED/);
-        await assert.rejects(invoke(definitions[1]!, {path: "@created.txt", content: "denied write"}, ctx), /ACCESS DENIED/);
-        await assert.rejects(invoke(definitions[2]!, {
-            path: "@target.txt",
-            edits: [{oldText: "new value", newText: "denied edit"}],
-        }, ctx), /ACCESS DENIED/);
-        assert.deepEqual(evaluations.slice(6), [
-            {agent: ctx.sessionManager.getSessionId(), path: path.join(ctx.cwd, "target.txt"), accessType: PolicyAccessType.FS_READ},
-            {agent: ctx.sessionManager.getSessionId(), path: path.join(ctx.cwd, "created.txt"), accessType: PolicyAccessType.FS_WRITE},
-            {agent: ctx.sessionManager.getSessionId(), path: path.join(ctx.cwd, "target.txt"), accessType: PolicyAccessType.FS_WRITE},
-        ]);
-        for (const context of contexts) {
-            assert.equal(readFileSync(path.join(context.cwd, "created.txt"), "utf8"), "created");
-            assert.equal(readFileSync(path.join(context.cwd, "target.txt"), "utf8"), "new value");
-        }
-    } finally {
-        rmSync(cwd, {recursive: true, force: true});
+test("cached file tools preserve literal @ and Unicode spaces in each child cwd", async t => {
+    const fixture = new FileAuthorizationFixture(t);
+    const name = "@meeting　notes.txt";
+    for (const child of ["first", "second"]) {
+        const ctx = fixture.context(path.join(fixture.cwd, child), child);
+        const target = path.join(ctx.cwd, name);
+        const write = () => invoke(fixture.write, {path: name, content: "original"}, ctx);
+        const edit = () => invoke(fixture.edit, {
+            path: name, edits: [{oldText: "original", newText: "changed"}],
+        }, ctx);
+        const read = () => invoke(fixture.read, {path: name}, ctx);
+        await write();
+        assert.equal(textResult(await read()), "original");
+        await edit();
+        assert.equal(readFileSync(target, "utf8"), "changed");
+        fixture.deniedPaths.add(target);
+        await assert.rejects(write(), /ACCESS DENIED/);
+        await assert.rejects(read(), /ACCESS DENIED/);
+        await assert.rejects(edit(), /ACCESS DENIED/);
+        assert.equal(readFileSync(target, "utf8"), "changed");
+        const checks = fixture.evaluations.filter(call => call.agent === child);
+        const accesses = [PolicyAccessType.FS_WRITE, PolicyAccessType.FS_READ, PolicyAccessType.FS_WRITE];
+        assert.deepEqual(checks.map(call => [call.path, call.accessType]), [...accesses, ...accesses].map(type => [target, type]));
     }
 });
 
-const READ_FALLBACK_VARIANTS = [
+test("denied writes cannot create parents and a denied exact match stops fallback", async t => {
+    const fixture = new FileAuthorizationFixture(t);
+    const exact = path.join(fixture.cwd, "meeting　notes.txt");
+    const other = path.join(fixture.cwd, "meeting notes.txt");
+    writeFileSync(exact, "original");
+    writeFileSync(other, "original");
+    fixture.deniedPaths.add(exact);
+    await assert.rejects(invoke(fixture.read, {path: exact}, fixture.context()), /ACCESS DENIED/);
+    await assert.rejects(invoke(fixture.edit, {
+        path: exact, edits: [{oldText: "original", newText: "changed"}],
+    }, fixture.context()), /ACCESS DENIED/);
+    const nested = path.join(fixture.cwd, "@new", "meeting　notes.txt");
+    fixture.deniedPaths.add(nested);
+    await assert.rejects(invoke(fixture.write, {path: nested, content: "new"}, fixture.context()), /ACCESS DENIED/);
+    assert.equal(existsSync(path.dirname(nested)), false);
+    assert.deepEqual(fixture.evaluations.map(call => call.path), [exact, exact, nested]);
+    assert.equal(readFileSync(exact, "utf8"), "original");
+    assert.equal(readFileSync(other, "utf8"), "original");
+});
+
+const FALLBACK_VARIANTS = [
+    {name: "Unicode space", requested: "meeting　notes.txt", actual: "meeting notes.txt"},
     {name: "AM/PM whitespace", requested: "Screenshot 10.00 PM.txt", actual: "Screenshot 10.00\u202FPM.txt"},
     {name: "NFD", requested: "Caf\u00e9.txt", actual: "Cafe\u0301.txt"},
     {name: "curly apostrophe", requested: "person's.txt", actual: "person\u2019s.txt"},
     {name: "NFD and curly apostrophe", requested: "Caf\u00e9 d'\u00e9cran.txt", actual: "Cafe\u0301 d\u2019e\u0301cran.txt"},
 ];
 
-test("read authorizes the exact native fallback target, including explicit denials", async (t) => {
-    for (const variant of READ_FALLBACK_VARIANTS) {
+test("read and edit authorize the exact native fallback target, including explicit denials", async (t) => {
+    for (const variant of FALLBACK_VARIANTS) {
         await t.test(variant.name, async (t) => {
-            const fixture = new ReadAuthorizationFixture(t);
+            const fixture = new FileAuthorizationFixture(t);
             const actual = path.join(fixture.cwd, variant.actual);
             writeFileSync(actual, "fixture fallback contents");
-            const params = {path: `@${variant.requested}`};
+            const params = {path: variant.requested};
             const native = await createReadToolDefinition(fixture.cwd).execute("native", params, undefined, undefined, fixture.context());
             assert.equal(textResult(native), "fixture fallback contents", "the native fallback must exist");
 
             // The requested spelling is allowed; only the actual fallback target is denied.
             fixture.deniedPaths.add(actual);
             await assert.rejects(invoke(fixture.read, params, fixture.context()), /ACCESS DENIED/);
-            assert.deepEqual(fixture.evaluations.map((call) => call.path), [actual]);
+            assert.equal(fixture.evaluations.at(-1)?.path, actual);
+            const edit = () => invoke(fixture.edit, {
+                ...params, edits: [{oldText: "fixture fallback contents", newText: "changed"}],
+            }, fixture.context());
+            await assert.rejects(edit(), /ACCESS DENIED/);
+            assert.equal(fixture.evaluations.at(-1)?.path, actual);
+            assert.equal(fixture.evaluations.at(-1)?.accessType, PolicyAccessType.FS_WRITE);
+            assert.equal(readFileSync(actual, "utf8"), "fixture fallback contents");
 
             fixture.deniedPaths.clear();
             const allowed = await invoke(fixture.read, params, fixture.context());
             assert.deepEqual(allowed, native, "authorization must not disable fallback or change the native output");
-            assert.deepEqual(fixture.evaluations.map((call) => call.path), [actual, actual]);
+            await edit();
+            assert.equal(readFileSync(actual, "utf8"), "changed");
+            assert.equal(existsSync(path.join(fixture.cwd, params.path)), false);
         });
     }
 });
 
+test("a policy lookup failure is not a missing file", async t => {
+    const fixture = new FileAuthorizationFixture(t);
+    const {requested, actual} = FALLBACK_VARIANTS[0]!;
+    writeFileSync(path.join(fixture.cwd, actual), "other spelling");
+    const failure = Object.assign(new Error("Missing policy resource"), {code: "ENOENT"});
+    t.mock.method(fixture.policyRuntime, "once", async () => { throw failure; }, {times: 1});
+    await assert.rejects(invoke(fixture.read, {path: requested}, fixture.context()), /Missing policy resource/);
+    assert.equal(fixture.evaluations.length, 0);
+});
+
+test("a queued write cannot overtake a fallback edit waiting for approval", {timeout: 5000}, async t => {
+    const fixture = new FileAuthorizationFixture(t);
+    const {requested, actual} = FALLBACK_VARIANTS[0]!;
+    const target = path.join(fixture.cwd, actual);
+    writeFileSync(target, "original");
+    let entered!: () => void;
+    const pending = new Promise<void>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const approval = new Promise<void>(resolve => { release = resolve; });
+    const authorize = fixture.policyRuntime.once.bind(fixture.policyRuntime);
+    t.mock.method(fixture.policyRuntime, "once", async (...args: Parameters<PolicyRuntime["once"]>) => {
+        const result = await authorize(...args);
+        if (args[1] === target && args[4]?.toolName === "edit") {
+            entered();
+            await approval;
+        }
+        return result;
+    });
+    const edit = invoke(fixture.edit, {path: requested, edits: [{oldText: "original", newText: "edited"}]}, fixture.context());
+    await pending;
+    const write = invoke(fixture.write, {path: actual, content: "last"}, fixture.context());
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const overtook = fixture.evaluations.some(call => call.toolCall.toolName === "write");
+    release();
+    await Promise.all([edit, write]);
+    assert.equal(overtook, false);
+    assert.equal(readFileSync(target, "utf8"), "last");
+});
+
 test("cached read fallback operations retain each concurrent invoking cwd, principal and call context", async (t) => {
-    const fixture = new ReadAuthorizationFixture(t);
-    const variant = READ_FALLBACK_VARIANTS[0]!;
+    const fixture = new FileAuthorizationFixture(t);
+    const variant = FALLBACK_VARIANTS[0]!;
     const controller = new AbortController();
     const contexts = ["first", "second"].map((name) => {
         const cwd = path.join(fixture.cwd, name);
@@ -146,25 +157,23 @@ test("cached read fallback operations retain each concurrent invoking cwd, princ
         return fixture.context(cwd, `session-${name}`);
     });
     const results = await Promise.all(contexts.map((ctx, index) => fixture.read.execute(
-        `call-${index}`, {path: `@${variant.requested}`}, controller.signal, undefined, ctx,
+        `call-${index}`, {path: variant.requested}, controller.signal, undefined, ctx,
     )));
     assert.deepEqual(results.map(textResult), ["first", "second"]);
-    assert.deepEqual(fixture.evaluations.sort((a, b) => a.agent.localeCompare(b.agent)), contexts.map((ctx, index) => ({
-        agent: ctx.sessionManager.getSessionId(),
-        path: path.join(ctx.cwd, variant.actual),
-        accessType: PolicyAccessType.FS_READ,
-        signal: controller.signal,
-        toolCall: {
-            toolCallId: `call-${index}`,
-            toolName: "read",
-            command: `read ${path.join(ctx.cwd, variant.actual)}`,
-            purpose: "Read file contents",
-        },
-    })));
+    for (const [index, ctx] of contexts.entries()) {
+        const agent = ctx.sessionManager.getSessionId();
+        assert.deepEqual(fixture.evaluations.filter(call => call.agent === agent), [variant.requested, variant.actual].map(name => ({
+            agent, path: path.join(ctx.cwd, name), accessType: PolicyAccessType.FS_READ, signal: controller.signal,
+            toolCall: {
+                toolCallId: `call-${index}`, toolName: "read",
+                command: `read ${path.join(ctx.cwd, name)}`, purpose: "Read file contents",
+            },
+        })));
+    }
 });
 
 test("read preserves file URL fallback and native image structured output", async (t) => {
-    const fixture = new ReadAuthorizationFixture(t);
+    const fixture = new FileAuthorizationFixture(t);
     const actual = path.join(fixture.cwd, "person\u2019s.png");
     writeFileSync(actual, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", "base64"));
     const params = {path: pathToFileURL(path.join(fixture.cwd, "person's.png")).href};
@@ -175,12 +184,13 @@ test("read preserves file URL fallback and native image structured output", asyn
     const native = await createReadToolDefinition(fixture.cwd).execute("native-image", params, undefined, undefined, fixture.context());
     assert.ok(native.content.some((block) => block.type === "image"));
     assert.deepEqual(allowed, native);
-    assert.deepEqual(fixture.evaluations.map((call) => call.path), [actual, actual]);
+    const requested = path.join(fixture.cwd, "person's.png");
+    assert.deepEqual(fixture.evaluations.map(call => call.path), [requested, actual, requested, actual]);
 });
 
 test("read prefers an existing exact spelling and preserves ordinary nonexistent path errors", async (t) => {
-    const fixture = new ReadAuthorizationFixture(t);
-    const variant = READ_FALLBACK_VARIANTS[2]!;
+    const fixture = new FileAuthorizationFixture(t);
+    const variant = FALLBACK_VARIANTS[2]!;
     const exact = path.join(fixture.cwd, variant.requested);
     const fallback = path.join(fixture.cwd, variant.actual);
     writeFileSync(exact, "exact spelling");
@@ -200,8 +210,8 @@ test("read prefers an existing exact spelling and preserves ordinary nonexistent
 });
 
 test("read cancellation settles while fallback authorization is pending", {timeout: 5000}, async (t) => {
-    const fixture = new ReadAuthorizationFixture(t);
-    const variant = READ_FALLBACK_VARIANTS[0]!;
+    const fixture = new FileAuthorizationFixture(t);
+    const variant = FALLBACK_VARIANTS[0]!;
     const actual = path.join(fixture.cwd, variant.actual);
     writeFileSync(actual, "fixture contents");
     const controller = new AbortController();
@@ -212,8 +222,10 @@ test("read cancellation settles while fallback authorization is pending", {timeo
     const authorize = fixture.policyRuntime.once.bind(fixture.policyRuntime);
     t.mock.method(fixture.policyRuntime, "once", async (...args: Parameters<PolicyRuntime["once"]>) => {
         const result = await authorize(...args);
-        entered();
-        await approval;
+        if (args[1] === actual) {
+            entered();
+            await approval;
+        }
         return result;
     });
     const pending = fixture.read.execute("cancelled-read", {path: variant.requested}, controller.signal, undefined, fixture.context());
@@ -222,8 +234,8 @@ test("read cancellation settles while fallback authorization is pending", {timeo
         await authorizing;
         controller.abort();
         await rejected;
-        assert.equal(fixture.evaluations[0]?.path, actual);
-        assert.equal(fixture.evaluations[0]?.signal, controller.signal);
+        assert.equal(fixture.evaluations.at(-1)?.path, actual);
+        assert.equal(fixture.evaluations.at(-1)?.signal, controller.signal);
     } finally {
         release();
         // Let Pi's operation continuation observe cancellation before removing the fixtures.
@@ -231,7 +243,7 @@ test("read cancellation settles while fallback authorization is pending", {timeo
     }
 });
 
-class ReadAuthorizationFixture {
+class FileAuthorizationFixture {
     readonly cwd = mkdtempSync(path.join(os.tmpdir(), "pilot-read-authorization-"));
     readonly deniedPaths = new Set<string>();
     readonly evaluations: Array<{
@@ -243,6 +255,8 @@ class ReadAuthorizationFixture {
     }> = [];
     readonly policyRuntime: PolicyRuntime;
     readonly read: ReturnType<ReadTool["toolDefinition"]>;
+    readonly edit: ReturnType<EditTool["toolDefinition"]>;
+    readonly write: ReturnType<WriteTool["toolDefinition"]>;
 
     constructor(t: TestContext) {
         t.after(() => rmSync(this.cwd, {recursive: true, force: true}));
@@ -278,7 +292,11 @@ class ReadAuthorizationFixture {
             beginShutdown: () => this.policyRuntime.beginShutdown(),
             close: () => this.policyRuntime.beginShutdown(),
         };
-        this.read = new ReadTool({} as ExtensionAPI, () => runtime, new ToolDisplayRows()).toolDefinition();
+        const pi = {} as ExtensionAPI;
+        const rows = new ToolDisplayRows();
+        this.read = new ReadTool(pi, () => runtime, rows).toolDefinition();
+        this.edit = new EditTool(pi, () => runtime, rows).toolDefinition();
+        this.write = new WriteTool(pi, () => runtime, rows).toolDefinition();
     }
 
     context(cwd = this.cwd, agent = "read-fixture"): ExtensionToolContext {

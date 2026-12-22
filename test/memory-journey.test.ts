@@ -274,6 +274,7 @@ test("a failed edit logs the violated constraint, not the dialogue, generated co
 
 const observation = final({observations: [{note: "Pending evidence", evidence: [0]}]});
 const noEdits = final({edits: []});
+const add = (title: string) => final({edits: [{kind: "put", title, content: "Pending evidence", evidence: [0]}]});
 const topic = (index: number) => "Topic " + String(index).padStart(3, "0");
 const fetchTopics = (...indices: number[]) => ({type: "toolCall" as const, id: "fetch-" + indices.join("-"),
     name: "memory_fetch", arguments: {titles: indices.map(topic)}});
@@ -293,7 +294,7 @@ function seed(memory: MemoryRuntime, count: number, size: number, extra = 0) {
     try { return store.publish(0, [...pages, {kind: "landing", content: landing}]); } finally { store.close(); }
 }
 
-test("exactly 80% permits a session; the next writer compresses below both marks before editing", async t => {
+test("400 pages permits a session; the next writer compresses to both targets before editing", async t => {
     const {root, main} = fixture(t);
     main.appendMessage({role: "user", timestamp: 1, content: "Pending evidence one"});
     const other = SessionManager.create(root, main.getSessionDir(), {id: "second-main"});
@@ -302,7 +303,6 @@ test("exactly 80% permits a session; the next writer compresses below both marks
     memory.save({...memory.settings(), readers: 1});
     const before = seed(memory, 400, 1000);
     assert.equal(wikiCapacity(before).characters.used, 400000);
-    const add = (title: string) => final({edits: [{kind: "put", title, content: "Pending evidence", evidence: [0]}]});
     const {registry, model, requests} = await scriptedRegistry([
         observation, add("Z first"), observation,
         {type: "toolCall", id: "list", name: "memory_overview", arguments: {}},
@@ -316,7 +316,7 @@ test("exactly 80% permits a session; the next writer compresses below both marks
     assert.match(result, /2 sessions processed.*1 compression.*20 tokens$/m);
     assert.equal(requests.length, 10);
     assert.equal(prompt(requests[1]).capacity.pages.used, 400);
-    assert.deepEqual(prompt(requests[3]).reductionsNeeded, {pages: 2, characters: 24});
+    assert.deepEqual(prompt(requests[3]).reductionsNeeded, {pages: 2, characters: 23});
     assert.equal(toolOutput(requests[4]).length, 401);
     assert.deepEqual(prompt(requests[6]).reductionsNeeded, {pages: 1, characters: 0});
     assert.equal(prompt(requests[6]).savedSoFar.pages, 1);
@@ -408,23 +408,36 @@ test("curation removes obsolete pages only after fetching them and repairing inc
     } finally { store.close(); }
 });
 
-test("character-only pressure: exactly 400000 characters is not a stopping point", async t => {
+test("character pressure starts at 450000, stops at 400000 and leaves room for the next session", async t => {
     const {root, main} = fixture(t);
-    main.appendMessage({role: "user", timestamp: 1, content: "Pending evidence"});
+    const second = SessionManager.create(root, main.getSessionDir(), {id: "second-main"});
+    const third = SessionManager.create(root, main.getSessionDir(), {id: "third-main"});
+    [main, second, third].forEach((session, i) => {
+        session.appendMessage({role: "user", timestamp: i + 1, content: "Pending evidence"});
+    });
     const memory = new MemoryRuntime(path.join(root, "memory"));
-    const before = seed(memory, 200, 2000, 2);
+    memory.save({...memory.settings(), readers: 1});
+    const before = seed(memory, 200, 2250, -23);
+    const shorten = (i: number) => ({kind: "put", title: topic(i), content: before.pages[i].content.slice(0, -2000)});
+    const batch = Array.from({length: 24}, (_, i) => i);
     const {registry, model, requests} = await scriptedRegistry([
-        observation, fetchTopics(0), compact(before.pages[0].content.slice(0, -2)),
-        fetchTopics(8), compact("Fact 8.", [], 8), noEdits,
+        observation, add("Z first"), observation,
+        fetchTopics(...batch), final({edits: batch.map(shorten)}),
+        fetchTopics(24), final({edits: [shorten(24)]}), add("Z other"),
+        observation, noEdits,
     ]);
     const ctx = {modelRegistry: registry, model, sessionManager: main} as unknown as ExtensionToolContext;
-    await memory.dream(ctx, {settings: memory.settings(), model: "offline/fixture"});
-    assert.deepEqual(prompt(requests[1]).reductionsNeeded, {characters: 3, pages: 0});
-    assert.equal(prompt(requests[3]).capacity.characters.used, 400000);
-    assert.ok(prompt(requests[5]).capacity.characters.used < 400000);
+    const result = await memory.dream(ctx, {settings: memory.settings(), model: "offline/fixture"});
+    assert.match(result, /3 sessions processed.*1 compression/);
+    assert.equal(prompt(requests[1]).capacity.characters.used, 449977);
+    assert.equal(prompt(requests[3]).capacity.characters.used, 450000);
+    assert.deepEqual(prompt(requests[3]).reductionsNeeded, {characters: 50000, pages: 0});
+    assert.deepEqual(prompt(requests[5]).reductionsNeeded, {characters: 2000, pages: 0});
+    assert.equal(prompt(requests[7]).capacity.characters.used, 400000);
+    assert.equal(prompt(requests[9]).capacity.characters.used, 400023);
     const store = memory.open();
     try {
-        assert.equal(store.snapshot().pages.length, 200);
+        assert.equal(store.snapshot().pages.length, 202);
         assert.deepEqual(store.sources(before.pages[0].id), [oldSource(0)]);
     } finally { store.close(); }
 });

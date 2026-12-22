@@ -67,22 +67,14 @@ function encodePolicyPath(pattern: string): Buffer {
     return path;
 }
 
-export function encodeNativeFilesystemPolicySnapshot(
-    snapshot: NativeFilesystemPolicySnapshot,
-    protectedTree?: string,
-): Buffer {
+export function encodeNativeFilesystemPolicySnapshot(snapshot: NativeFilesystemPolicySnapshot): Buffer {
     if (!Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0) {
         throw new Error(`Invalid native filesystem policy revision: ${snapshot.revision}`);
     }
     if (snapshot.layers.length > 64) {
         throw new Error(`Too many native filesystem policy layers: ${snapshot.layers.length}`);
     }
-    // A snapshot-only record, not an access type agents can request. Older
-    // helpers reject the unknown tag rather than silently dropping protection.
-    const protection = protectedTree === undefined ? [] : [{
-        layer: 0, access: 0xff, decision: NativeFilesystemDecision.DENY, path: encodePolicyPath(protectedTree),
-    }];
-    const policyRules = snapshot.layers.flatMap((layer, layerIndex) => (
+    const rules = snapshot.layers.flatMap((layer, layerIndex) => (
         layer.policies.flatMap((policy) => Object.values(policy.info).flatMap((status) => {
             if (!status) return [];
             const access = NATIVE_ACCESS.get(status.accessType);
@@ -97,7 +89,6 @@ export function encodeNativeFilesystemPolicySnapshot(
             }];
         }))
     ));
-    const rules = [...protection, ...policyRules];
     if (rules.length > 0xffff_ffff) {
         throw new Error(`Too many native filesystem policy rules: ${rules.length}`);
     }

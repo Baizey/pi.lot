@@ -6,6 +6,7 @@ import {fileURLToPath} from "node:url";
 import test from "node:test";
 import {
     createAgentSession,
+    ModelRuntime,
     SessionManager,
     SettingsManager,
     type ExtensionContext,
@@ -420,6 +421,41 @@ test("subagent runtime owns one coordinator per root session", async () => {
     await assert.rejects(runtime.resolveAutomaticModel(SubagentReasoningSkill.MID), /session is not available/);
 });
 
+test("root shutdown waits for the shared model runtime and does not create one for an idle root", async t => {
+    const models = await ModelRuntime.create({modelsPath: null, refreshOnCreate: false, credentials: {
+        async read() { return undefined; }, async list() { return []; },
+        async modify() { throw new Error("Unexpected credential write"); },
+        async delete() { throw new Error("Unexpected credential deletion"); },
+    }});
+    const create = t.mock.method(ModelRuntime, "create", async () => models);
+    t.mock.method(models, "getAvailable", async () => []);
+    const events: string[] = [];
+    const dispose = models.dispose.bind(models);
+    t.mock.method(models, "dispose", async () => {
+        events.push("disposing");
+        await new Promise<void>(resolve => setImmediate(resolve));
+        await dispose();
+        events.push("disposed");
+    });
+    const runtime = new SubagentRuntime({builtins: () => [], mcp: () => [], delegate: () => []}, {
+        defaultsStore: {load: () => ({...initialSubagentDefaults}), save() {}},
+    });
+    const policy = {setAgentDecisionFlow() {}, beginShutdown() {}} as unknown as PolicyRuntime;
+    await runtime.startSession({} as ExtensionContext, policy);
+    await runtime.stopSession();
+    assert.equal(create.mock.callCount(), 0);
+    await runtime.startSession({} as ExtensionContext, policy);
+    for (let i = 0; i < 2; i++) {
+        await assert.rejects(runtime.resolveAutomaticModel(SubagentReasoningSkill.MID), /No authenticated model/);
+    }
+    assert.equal(create.mock.callCount(), 1);
+    t.mock.method(runtime.coordinator(), "close", async () => { events.push("coordinator"); });
+    await runtime.stopSession();
+    events.push("stopped");
+    await runtime.stopSession();
+    assert.deepEqual(events, ["coordinator", "disposing", "disposed", "stopped"]);
+});
+
 test("runtime detaches before shutdown and drains old approvals before the old coordinator", async (t) => {
     const runtime = new SubagentRuntime({builtins: () => [], mcp: () => [], delegate: () => []}, {
         defaultsStore: {load: () => ({...initialSubagentDefaults}), save() {}},
@@ -477,7 +513,7 @@ test("runtime detaches before shutdown and drains old approvals before the old c
     await runtime.stopSession();
 });
 
-for (const failure of ["shutdown", "approvals", "coordinator", "both"] as const) {
+for (const failure of ["shutdown", "approvals", "coordinator", "factory", "both"] as const) {
     test(`runtime preserves cleanup ordering and first failure when ${failure} fails`, async (t) => {
         const runtime = new SubagentRuntime({builtins: () => [], mcp: () => [], delegate: () => []}, {
             defaultsStore: {load: () => ({...initialSubagentDefaults}), save() {}},
@@ -508,15 +544,20 @@ for (const failure of ["shutdown", "approvals", "coordinator", "both"] as const)
             if (failure === "coordinator" || failure === "both") throw coordinatorError;
         });
 
-        const expected = failure === "shutdown" ? shutdownError
-            : failure === "coordinator" ? coordinatorError : approvalError;
+        const factoryError = new Error("factory failed");
+        t.mock.method(SdkSubagentSessionFactory.prototype, "close", async () => {
+            events.push("factory");
+            if (failure === "factory" || failure === "both") throw factoryError;
+        });
+        const expected = {shutdown: shutdownError, approvals: approvalError, coordinator: coordinatorError,
+            factory: factoryError, both: approvalError}[failure];
         await assert.rejects(runtime.stopSession(), (error) => error === expected);
-        assert.deepEqual(events, failure === "shutdown" ? ["shutdown"] : ["shutdown", "approvals", "coordinator"]);
+        assert.deepEqual(events, ["shutdown", "approvals", "coordinator", "factory"]);
         assert.throws(() => runtime.coordinator(), /session is not available/);
         assert.throws(() => runtime.defaults(), /session is not available/);
         assert.throws(() => runtime.availableModels(), /session is not available/);
         await assert.rejects(runtime.resolveAutomaticModel(SubagentReasoningSkill.MID), /session is not available/);
         await runtime.stopSession();
-        assert.deepEqual(events, failure === "shutdown" ? ["shutdown"] : ["shutdown", "approvals", "coordinator"]);
+        assert.deepEqual(events, ["shutdown", "approvals", "coordinator", "factory"]);
     });
 }

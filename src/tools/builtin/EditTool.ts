@@ -10,11 +10,10 @@ import type {ToolPresentationSpec} from "../../tui/tool/ToolPresentation";
 import {ToolArgumentPlacement, ToolTextDirection} from "../../tui/tool/ToolPresentation";
 import {ToolPresentationRenderer} from "../../tui/tool/ToolPresentationRenderer";
 import {ThemeColor} from "../../tui/Color";
-import {PolicyAccessType, PolicyResponse} from "../../policy/types";
+import {FileToolOperations} from "./FileToolOperations.js";
 import type {PilotSessionRuntimeInterface} from "../../runtime/PilotSessionRuntime";
 import {ToolDisplayMode} from "../../tui/tool/ToolDisplayMode";
 import {ToolDisplayRows, type ToolDisplayState} from "../../tui/tool/ToolDisplayRows";
-import {resolveBuiltinToolPath} from "./resolveBuiltinToolPath.js";
 
 type EditPresentationDefinition = ToolDefinition<
     ReturnType<typeof createEditToolDefinition>["parameters"],
@@ -75,23 +74,11 @@ export class EditTool {
             presentation.renderCallLines(args, theme, mode, width, indicator)
         ));
         const execute: typeof definition.execute = async (toolCallId, params, signal, onUpdate, ctx) => {
-            const resolvedPath = resolveBuiltinToolPath(params.path, ctx.cwd);
-            const result = await this.runtimeProvider().policyRuntime.once(
-                ctx.sessionManager.getSessionId(),
-                resolvedPath,
-                PolicyAccessType.FS_WRITE,
-                signal,
-                {
-                    toolCallId,
-                    toolName: "edit",
-                    command: `edit ${resolvedPath} (${params.edits.length} replacements)`,
-                    purpose: "Apply exact text replacements",
-                },
+            const files = new FileToolOperations(
+                this.runtimeProvider().policyRuntime, ctx.sessionManager.getSessionId(), toolCallId, signal,
             );
-            if (result.matchedStatus === PolicyResponse.DENIED) {
-                throw new Error(result.toDenyMessage());
-            }
-            return definition.execute(toolCallId, params, signal, onUpdate, ctx);
+            const edit = createEditToolDefinition(ctx.cwd, {operations: files.edit(params.edits.length)});
+            return edit.execute(toolCallId, params, signal, onUpdate, ctx);
         };
         const renderCall: NonNullable<EditPresentationDefinition["renderCall"]> = (args, theme, context) => {
             this.displayRows.observe("edit", args, context);

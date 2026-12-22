@@ -71,17 +71,20 @@ export class SubagentRuntime {
     async stopSession(): Promise<void> {
         const activeSession = this.activeSession;
         this.activeSession = undefined;
-        activeSession?.policyRuntime.beginShutdown();
+        if (!activeSession) return;
+        const {policyRuntime, policyApprovals, coordinator, sessionFactory} = activeSession;
         let firstError: unknown;
         try {
-            await activeSession?.policyApprovals.close();
+            policyRuntime.beginShutdown();
         } catch (error) {
             firstError = error;
         }
-        try {
-            await activeSession?.coordinator.close();
-        } catch (error) {
-            firstError ??= error;
+        for (const resource of [policyApprovals, coordinator, sessionFactory]) {
+            try {
+                await resource.close();
+            } catch (error) {
+                firstError ??= error;
+            }
         }
         if (firstError !== undefined) throw firstError;
     }

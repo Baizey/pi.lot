@@ -7,10 +7,9 @@ import {
 import type {ToolPresentationSpec} from "../../tui/tool/ToolPresentation";
 import {ToolArgumentLayout, ToolArgumentPlacement, ToolTextDirection} from "../../tui/tool/ToolPresentation";
 import {ThemeColor} from "../../tui/Color";
-import {PolicyAccessType, PolicyResponse} from "../../policy/types";
+import {FileToolOperations} from "./FileToolOperations.js";
 import type {PilotSessionRuntimeInterface} from "../../runtime/PilotSessionRuntime";
 import {ToolDisplayRows} from "../../tui/tool/ToolDisplayRows";
-import {resolveBuiltinToolPath} from "./resolveBuiltinToolPath.js";
 
 const WRITE_PRESENTATION = {
     toolName: "write",
@@ -51,23 +50,11 @@ export class WriteTool {
         const definition = createWriteToolDefinition(process.cwd());
         const renderers = this.displayRows.bind(WRITE_PRESENTATION);
         const execute: typeof definition.execute = async (toolCallId, params, signal, onUpdate, ctx) => {
-            const resolvedPath = resolveBuiltinToolPath(params.path, ctx.cwd);
-            const result = await this.runtimeProvider().policyRuntime.once(
-                ctx.sessionManager.getSessionId(),
-                resolvedPath,
-                PolicyAccessType.FS_WRITE,
-                signal,
-                {
-                    toolCallId,
-                    toolName: "write",
-                    command: `write ${resolvedPath} (${Buffer.byteLength(params.content, "utf8")} bytes)`,
-                    purpose: "Create or replace a file",
-                },
+            const files = new FileToolOperations(
+                this.runtimeProvider().policyRuntime, ctx.sessionManager.getSessionId(), toolCallId, signal,
             );
-            if (result.matchedStatus === PolicyResponse.DENIED) {
-                throw new Error(result.toDenyMessage());
-            }
-            return definition.execute(toolCallId, params, signal, onUpdate, ctx);
+            const write = createWriteToolDefinition(ctx.cwd, {operations: files.write()});
+            return write.execute(toolCallId, params, signal, onUpdate, ctx);
         };
         this.definition = {
             ...definition,

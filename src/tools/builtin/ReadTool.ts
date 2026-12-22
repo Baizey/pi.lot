@@ -1,8 +1,5 @@
-import {constants} from "node:fs";
-import {access, readFile} from "node:fs/promises";
 import {
     createReadToolDefinition,
-    detectSupportedImageMimeTypeFromFile,
     formatReadLineRange,
     type ExtensionAPI,
     type ReadToolInput,
@@ -11,7 +8,7 @@ import {
 import type {ToolPresentationSpec} from "../../tui/tool/ToolPresentation";
 import {ToolArgumentPlacement} from "../../tui/tool/ToolPresentation";
 import {ThemeColor} from "../../tui/Color";
-import {PolicyAccessType, PolicyResponse} from "../../policy/types";
+import {FileToolOperations} from "./FileToolOperations.js";
 import type {PilotSessionRuntimeInterface} from "../../runtime/PilotSessionRuntime";
 import {ToolDisplayRows} from "../../tui/tool/ToolDisplayRows";
 
@@ -59,39 +56,10 @@ export class ReadTool {
         const definition = createReadToolDefinition(process.cwd());
         const renderers = this.displayRows.bind(READ_PRESENTATION);
         const execute: typeof definition.execute = async (toolCallId, params, signal, onUpdate, ctx) => {
-            const read = createReadToolDefinition(ctx.cwd, {
-                operations: {
-                    // Pi selects fallback spellings before calling access. Authorize that
-                    // exact pathname before either MIME sniffing or the full content read.
-                    access: async (absolutePath) => {
-                        const result = await this.runtimeProvider().policyRuntime.once(
-                            ctx.sessionManager.getSessionId(),
-                            absolutePath,
-                            PolicyAccessType.FS_READ,
-                            signal,
-                            {
-                                toolCallId,
-                                toolName: "read",
-                                command: `read ${absolutePath}`,
-                                purpose: "Read file contents",
-                            },
-                        );
-                        if (result.matchedStatus === PolicyResponse.DENIED) {
-                            throw new Error(result.toDenyMessage());
-                        }
-                        signal?.throwIfAborted();
-                        await access(absolutePath, constants.R_OK);
-                    },
-                    detectImageMimeType: (absolutePath) => {
-                        signal?.throwIfAborted();
-                        return detectSupportedImageMimeTypeFromFile(absolutePath);
-                    },
-                    readFile: (absolutePath) => {
-                        signal?.throwIfAborted();
-                        return readFile(absolutePath);
-                    },
-                },
-            });
+            const files = new FileToolOperations(
+                this.runtimeProvider().policyRuntime, ctx.sessionManager.getSessionId(), toolCallId, signal,
+            );
+            const read = createReadToolDefinition(ctx.cwd, {operations: files.read()});
             return read.execute(toolCallId, params, signal, onUpdate, ctx);
         };
         this.definition = {

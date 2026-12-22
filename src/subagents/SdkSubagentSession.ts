@@ -142,6 +142,12 @@ export class SdkSubagentSessionFactory implements SubagentChildSessionFactory {
         ).resolve(reasoningSkill, reasoningAmount, modelPreference, signal);
     }
 
+    async close(): Promise<void> {
+        // The factory, not any individual child, owns the shared runtime.
+        const runtime = await this.modelRuntime;
+        await runtime?.dispose();
+    }
+
     private createSessionManager(request: SubagentSessionRequest): SessionManager {
         const root = this.rootContext.sessionManager;
         const rootFile = root.getSessionFile();

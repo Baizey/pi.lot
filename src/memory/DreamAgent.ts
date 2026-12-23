@@ -3,10 +3,9 @@ import {InvalidMemorySubmission, runMemoryAgent, type MemoryAgentOptions} from "
 import type {MemorySettings} from "./MemoryRuntime.js";
 import type {Page} from "./MemoryStore.js";
 
-const MAX_CHECKS = 16;
 type CheckFailure = {reason: string; rule?: string; feedback: string};
 
-/** A bounded reminder of earlier mistakes, distinct from the latest rejected draft and its full feedback. */
+/** Keep distinct validation messages across revisions of the same draft. */
 export class DraftHistory {
     private readonly checks: CheckFailure[] = [];
 
@@ -18,7 +17,6 @@ export class DraftHistory {
         const duplicate = this.checks.findIndex(item => item.feedback === problem.feedback);
         if (duplicate >= 0) this.checks.splice(duplicate, 1);
         this.checks.push(problem);
-        if (this.checks.length > MAX_CHECKS) this.checks.shift();
     }
 }
 

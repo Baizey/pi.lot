@@ -137,7 +137,10 @@ test("resumed evidence keeps its prior conversation and receives only its own lo
     const store = local.open();
     try {
         for (const id of [first.getSessionId(), "subagent-not-eligible"]) {
-            store.recordLookup({sessionId: id, callId: "call", purpose: "history", fetched: [], cited: [], time: 1, outcome: "unanswered"});
+            for (let i = 0; i < 10; i++) {
+                store.recordLookup({sessionId: id, callId: String(i), purpose: "history " + i,
+                    fetched: [], cited: [], time: i, outcome: "unanswered"});
+            }
         }
     } finally { store.close(); }
     const edit = t.mock.method(editor, "propose", async () => []);
@@ -151,7 +154,8 @@ test("resumed evidence keeps its prior conversation and receives only its own lo
     assert.deepEqual(entries.map(entry => entry.processed), [true, false]);
     assert.match(entries[0].text, /Old decision/);
     assert.match(entries[1].text, /decision changed/);
-    assert.deepEqual(hints.map(hint => hint.sessionId), [first.getSessionId()]);
+    assert.equal(hints.length, 10);
+    assert.ok(hints.every(hint => hint.sessionId === first.getSessionId()));
 });
 
 test("a fork waits for its pending parent's checkpoint before extraction", async t => {

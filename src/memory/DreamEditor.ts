@@ -272,7 +272,7 @@ function lookupHints(lookups: Lookup[], snapshot: Snapshot) {
     const hints = [];
     for (const {purpose, outcome, fetched, cited} of lookups) {
         if (outcome === "failed") continue;
-        const hint = {purpose, outcome, fetched: fetched.slice(0, 8).map(reference), cited: cited.slice(0, 8).map(reference)};
+        const hint = {purpose, outcome, fetched: fetched.map(reference), cited: cited.map(reference)};
         const key = JSON.stringify(hint);
         if (!seen.has(key)) hints.push(hint);
         seen.add(key);

@@ -361,7 +361,7 @@ test("pinned lookup references survive rename and deletion but never accept unpu
     assert.deepEqual(store.recentLookups(10), [answer]);
 });
 
-test("lookup retention bounds purpose and history independently, newest first including tied times", t => {
+test("lookup history keeps full purposes and all references, newest first including tied times", t => {
     const store = fixture(t).open();
     store.publish(0, [{kind: "put", title: "A", content: ""}]);
     const before = store.snapshot();
@@ -369,15 +369,16 @@ test("lookup retention bounds purpose and history independently, newest first in
     store.db.transaction(() => {
         store.recordLookup({...lookup, callId: "first", fetched: [{id, revision}]});
         for (let i = 1; i <= 500; i++) store.recordLookup({...lookup, callId: String(i), purpose: "x".repeat(600)});
-        store.recordLookup({...lookup, callId: "older", time: 1});
+        store.recordLookup({...lookup, sessionId: "other", callId: "older", time: 1});
     }).immediate();
     assert.deepEqual(store.recentLookups(0), []);
     assert.deepEqual(store.recentLookups(2).map(row => row.callId), ["500", "499"]);
     const retained = store.recentLookups(999);
-    assert.equal(retained.length, 500);
-    assert.equal(retained.at(-1)?.callId, "1");
-    assert.equal(retained[0].purpose, "x".repeat(500));
-    assert.equal(store.db.prepare("SELECT count(*) FROM memory_lookups").pluck().get(), 500);
-    assert.equal(store.db.prepare("SELECT count(*) FROM memory_lookup_pages").pluck().get(), 0);
+    assert.equal(retained.length, 502);
+    assert.equal(retained.at(-1)?.callId, "older");
+    assert.equal(retained[0].purpose, "x".repeat(600));
+    const session = store.lookupsForSession(lookup.sessionId);
+    assert.deepEqual(session, retained.slice(0, -1));
+    assert.deepEqual(session.at(-1)?.fetched, [{id, revision}]);
     assert.deepEqual(store.snapshot(), before);
 });

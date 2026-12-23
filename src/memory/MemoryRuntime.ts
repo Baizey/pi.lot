@@ -151,7 +151,6 @@ export class MemoryRuntime {
         progress: DreamProgress, signal: AbortSignal): Promise<void> {
         if (!sessions.length) return;
         const settings = {...run.settings, model: run.model};
-        const lookups = store.recentLookups(500);
         const started = performance.now();
         let current: DreamStatus = {phase: "Reading"};
         const report = (phase = current.phase) => {
@@ -214,7 +213,7 @@ export class MemoryRuntime {
                             progress.compressed(session, snapshot, compressed, tokens);
                             snapshot = compressed;
                         }
-                        const hints = lookups.filter(lookup => lookup.sessionId === session.sessionId).slice(0, 8);
+                        const hints = store.lookupsForSession(session.sessionId);
                         const changes = await this.editor.propose(ctx, settings, snapshot, reading, hints,
                             readers.signal, usage(session), {
                                 report, sourcesFor,

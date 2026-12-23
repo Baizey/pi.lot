@@ -1,7 +1,8 @@
 import { View, div } from "gpui-kit";
 import { Editor, EditorState, h_flex, v_flex } from "gpui-base";
 import { checking, focused, nextCommand, notify, panes, pickFiles, run, theme } from "herdr";
-import { describe, format, localPath } from "./document.js";
+import { BrowserSurface } from "./browser.js";
+import { describe, format, localPath, pageAsset } from "./document.js";
 import { discard, readDocument } from "./files.js";
 import { MOD, takeRequest } from "./link.js";
 import { PhotoViewport } from "./photo.js";
@@ -25,6 +26,9 @@ export default class Inspector extends View {
     doc = null;
     /** @type {Mode} */
     mode = "preview";
+    // Keep the native mode and its read-only document underneath a running page.
+    /** @type {{surface: BrowserSurface, assets: string[]} | null} */
+    live = null;
 
     /** @param {unknown} _ @param {Context} cx */
     init(_, cx) {
@@ -48,9 +52,10 @@ export default class Inspector extends View {
 
     async close() {
         this.version++;
+        this.tab = undefined;
         this.deadline?.cancel();
         this.editor?.release();
-        await discard(this.doc);
+        await Promise.all([this.stopBrowser(), discard(this.doc)]);
     }
 
     render() {
@@ -64,10 +69,10 @@ export default class Inspector extends View {
             bar.child(button(t, pane?.zoomed ? "Restore" : "Full width", () => this.zoom()).w(82).justify_center()
                 .tooltip("Toggle native pane zoom in this tab"));
         }
-        root.child(bar.child(button(t, "Open…", cx => this.pick(cx)).tooltip("Choose local text or an image")));
+        root.child(bar.child(button(t, "Open…", cx => this.pick(cx)).tooltip("Choose a local document, image or video")));
         if (!target) {
             return root.child(div().p(18).text_color(t.muted)
-                .child("Drop an image or text file, choose Open, or Ctrl-click a local Markdown path in this tab."));
+                .child("Drop a file, choose Open, or Ctrl-click a local Markdown, HTML or video path in this tab."));
         }
         root.child(this.controls(t, target));
         if (this.pending) {
@@ -75,6 +80,7 @@ export default class Inspector extends View {
             root.child(row(t).bg(t.selected).child("Pinned · Next:").child(title(next.path))
                 .child(button(t, "Switch", cx => this.follow(next, cx))));
         }
+        if (this.live) return root.child(this.live.surface.render());
         if (!doc || doc.error) return root.child(div().p(18).text_color(t.muted).child(doc?.error || "Reading…"));
         if (this.photo) return root.child(this.photo.render());
         if (this.mode === "source") {
@@ -104,8 +110,8 @@ export default class Inspector extends View {
 
     /** @param {Colors} t @param {Target} target */
     controls(t, target) {
-        const controls = row(t).border_b(1).border_color(t.border);
-        const photo = this.photo;
+        const controls = row(t).h_auto().py(4).flex_wrap().border_b(1).border_color(t.border);
+        const photo = this.photo, live = this.live;
         if (photo) {
             controls.child(button(t, "Fit", () => photo.fit(), photo.fitted))
                 .child(button(t, "1:1", () => photo.zoom(1)))
@@ -115,17 +121,30 @@ export default class Inspector extends View {
                 .child(button(t, "+", () => photo.zoom(photo.scale * 1.25)));
         } else if (this.doc?.source) {
             if (this.doc.markdown || this.doc.blocks) {
-                controls.child(button(t, this.doc.blocks ? "Reader" : "Preview", () => { this.mode = "preview"; }, this.mode === "preview"));
+                controls.child(button(t, this.doc.blocks ? "Reader" : "Preview",
+                    () => this.showNative("preview"), !live && this.mode === "preview"));
             }
-            if (this.doc.chart) controls.child(button(t, "Diagram", () => { this.mode = "diagram"; }, this.mode === "diagram"));
-            controls.child(button(t, "Source", () => { this.mode = "source"; }, this.mode === "source"));
+            if (this.doc.chart) controls.child(button(t, "Diagram", () => this.showNative("diagram"), this.mode === "diagram"));
+            controls.child(button(t, "Source", () => this.showNative("source"), !live && this.mode === "source"));
         }
-        return controls.child(div().flex_1().min_w(0))
-            .child(button(t, "Reload", cx => this.load(target, cx, this.mode)))
+        const html = this.doc && format(target.path) === "html";
+        if (html) {
+            const version = this.version;
+            controls.child(button(t, "Run page", cx => {
+                if (version === this.version && live === this.live) this.startBrowser("html", live?.assets || [], cx);
+            }, !!live).tooltip("Run this page’s scripts in Chromium. Only run pages you trust."));
+            if (live) controls.child(button(t, "+ Assets…", cx => {
+                if (live === this.live) this.pickAssets(cx);
+            }).tooltip("Add selected styles, scripts, images, fonts or media under this page’s folder and restart."));
+        }
+        // Wrap the file actions together when the pane is narrow.
+        return controls.child(h_flex().flex_none().ml_auto().gap(2)
+            .child(button(t, "Reload", cx => this.load(target, cx, this.mode))
+                .tooltip(live && html ? "Stop scripts and reload the native view" : "Reload this file"))
             .child(button(t, this.pinned ? "Unpin" : "Pin", () => {
                 this.pinned = !this.pinned;
                 this.pending = null;
-            }, this.pinned).w(53).justify_center().tooltip(this.pinned ? "Follow future clicks; keep this file" : "Hold this file across link clicks"));
+            }, this.pinned).w(53).justify_center().tooltip(this.pinned ? "Follow future clicks; keep this file" : "Hold this file across link clicks")));
     }
 
     ownPane() {
@@ -163,6 +182,45 @@ export default class Inspector extends View {
         });
     }
 
+    /** @param {Context} cx */
+    pickAssets(cx) {
+        const live = this.live, page = this.target.path;
+        cx.spawn(async cx => {
+            let paths;
+            try {
+                paths = await pickFiles({ prompt: "Add assets and run page", multiple: true });
+            } catch {
+                if (live === this.live) notify({ title: "File picker unavailable", level: "warning" });
+                return;
+            }
+            if (!paths?.length || live !== this.live) return;
+            if (!paths.every(path => pageAsset(page, path))) {
+                return notify({ title: "Choose supported assets under this page’s folder, excluding hidden paths", level: "warning" });
+            }
+            this.startBrowser("html", [...new Set([...live.assets, ...paths])], cx);
+            cx.notify();
+        });
+    }
+
+    /** @param {"html" | "video"} kind @param {string[]} assets @param {Context} cx */
+    startBrowser(kind, assets, cx) {
+        this.stopBrowser();
+        const surface = new BrowserSurface(this.target.path, kind, assets, this.tab, cx);
+        this.live = { surface, assets };
+    }
+
+    stopBrowser() {
+        const live = this.live;
+        this.live = null;
+        return live?.surface.close();
+    }
+
+    /** @param {Mode} mode */
+    showNative(mode) {
+        this.stopBrowser();
+        this.mode = mode;
+    }
+
     /** @param {string} path @param {Context} cx */
     open(path, cx) {
         if (!localPath(path)) return notify({ title: "Choose a local file", level: "warning" });
@@ -179,13 +237,18 @@ export default class Inspector extends View {
     /** @param {Target} target @param {Context} cx @param {Mode} mode */
     load(target, cx, mode) {
         const version = ++this.version, previous = this.doc;
+        this.showNative(mode);
         this.target = target;
-        this.mode = mode;
         this.doc = null;
         this.photo = null;
         this.editor?.release();
         this.editor = null;
         this.deadline?.cancel();
+        if (format(target.path) === "video") {
+            cx.spawn(() => discard(previous));
+            this.startBrowser("video", [], cx);
+            return;
+        }
         this.deadline = cx.timer.after(10000, cx => {
             if (this.version !== version) return;
             this.version++;

@@ -3,7 +3,7 @@
 Optional desktop components for Herdr App 0.1.21 on Linux. Pi never installs or loads these mods. They don't depend on the [legacy reporter](../docs/herdr.md), the Herdr TUI or a pi.server connection.
 
 - [Agents](agents.md) replaces the Agents **block** only. The folder and branch belong to the pane, not necessarily to the task. Spaces, tabs, pane headers and the attention system remain Herdr's.
-- [Artifact inspector](viewer.md) opens a local Markdown link alongside its terminal. Subsequent links reuse that tab's inspector. Existing image handlers take precedence.
+- [Artifact inspector](viewer.md) opens local Markdown, HTML, MP4 and WebM links alongside the terminal. [Interactive pages and playback](viewer.md#optional-chromium-preview-linux) use an optional isolated Chromium renderer. Subsequent links reuse that tab's inspector. Existing image handlers take precedence.
 
 ## Stage without installing
 
@@ -26,7 +26,7 @@ Continue only if staging and both checks succeed. The output must **not exist** 
 
 ## Try it in Herdr
 
-Review the staged files first. **Mods run with your desktop user's authority**, outside Pi's sandbox. The inspector reads selected local files; its image and HTML previews run a local Python helper. Read [its limits](viewer.md) before installing.
+Review the staged files first. **Mods run with your desktop user's authority**, outside Pi's sandbox. The inspector reads selected local files; its native image and HTML Reader views use Python. Video and explicit **Run page** can also launch a private Chromium process via Node and Playwright. Read [its limits](viewer.md) before installing.
 
 1. Select Herdr's stock **main** layout before adding a new link handler. When first discovered, a handler can be added to the current personal layout automatically. Back up any personal layout first.
 2. If either mod name or `pilot.json` is already installed, stop and compare the files. Never overwrite an existing personal mod. Copy the two staged mod folders into `$app/mods/` and the staged layout into `$app/layouts/`. Do not copy the staging directory over the app home.

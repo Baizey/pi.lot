@@ -6,7 +6,6 @@ import { MOD } from "./link.js";
 /** @param {import("./link.js").Target} target @returns {Promise<import("./document.js").Document>} */
 export async function readDocument(target) {
     const kind = format(target.path);
-    if (kind === "video") return { error: "Video playback is not available in the native inspector." };
     if (kind !== "image" && kind !== "html") {
         try {
             return describe(await readTextFile(target.path), target);

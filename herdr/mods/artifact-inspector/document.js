@@ -1,3 +1,4 @@
+import { assetTypes } from "./assets.js";
 import { flowchart } from "./flowchart.js";
 
 /**
@@ -25,6 +26,23 @@ export function format(path) {
     if (/\.(mmd|mermaid)$/i.test(path)) return "diagram";
     if (/\.(mp4|mov|webm|mkv|avi|m4v|mpg|mpeg)$/i.test(path)) return "video";
     return "text";
+}
+
+// The picker grants individual files, not a directory. Filesystem checks
+// (including symlinks) belong to the renderer helper.
+/** @param {string} page @param {string} path */
+export function pageAsset(page, path) {
+    if (!localPath(path)) return false;
+    // Clicks may include /./ and use a different spelling of the home directory
+    // from the picker. The renderer verifies the actual roots and selected inodes.
+    const alias = value => value.replace(/^\/var\/home\//, "/home/");
+    const folder = alias(page.slice(0, page.lastIndexOf("/") + 1).replace(/\/(?:\.?\/)+/g, "/"));
+    const file = alias(path);
+    if (!file.startsWith(folder)) return false;
+    const parts = file.slice(folder.length).split("/");
+    if (parts.some(part => !part || part.startsWith(".") || part.includes("\\"))) return false;
+    const extension = /\.([a-z0-9]+)$/i.exec(parts[parts.length - 1]);
+    return !!extension && assetTypes.has(extension[1].toLowerCase());
 }
 
 /** @param {string | null} text @param {Target} target @param {Block[]} [blocks] @returns {Document} */

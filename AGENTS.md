@@ -1,5 +1,13 @@
 # Local development learnings
 
+## Change policy
+
+- **Data: Compatible.** Existing records must survive and remain usable.
+- **Contracts: Breakable.** No compatibility layer is required. A change to the contract with pi.server must be released and upgraded together with the corresponding pi.server change. Do not ship either side alone.
+- **Behaviour: Breakable.** Previous outcomes and side effects need not be preserved.
+
+These policies do not authorize deployment, migrations or changes to live data.
+
 ## Keep test runs bounded
 
 - On this workstation, an unrestricted Pilot runtime test run coincided with a system freeze that required a hard reboot. Start with the smallest relevant tests and run one suite at a time, including across subagents.

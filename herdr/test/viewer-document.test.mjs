@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { describe, format, localPath } from "../mods/artifact-inspector/document.js";
+import { describe, format, localPath, pageAsset } from "../mods/artifact-inspector/document.js";
 import { flowchart } from "../mods/artifact-inspector/flowchart.js";
 
 const target = { path: "/review.MARKDOWN" };
@@ -11,8 +11,24 @@ test("only absolute local paths; format selection is not a catch-all link handle
     assert.ok(localPath("/work docs/a.md"));
     assert.equal(format("/a.JPEG"), "image");
     assert.equal(format("/a.html"), "html");
+    assert.equal(format("/a.HTM"), "html");
+    assert.equal(format("/a.WeBm"), "video");
+    assert.equal(format("/a.mp4.js"), "text");
     assert.equal(format("/a.svg"), "text");
     assert.equal(format("/a.md.js"), "text");
+});
+
+test("only supported assets in or below the page directory, excluding hidden paths and traversal", () => {
+    const page = "/project files/index.html";
+    for (const ext of ["CSS", "js", "mjs", "png", "jpg", "jpeg", "gif", "bmp", "avif", "webp", "svg", "ico",
+        "ttf", "otf", "woff", "woff2", "mp4", "webm", "mp3", "wav", "ogg"]) {
+        assert.ok(pageAsset(page, `/project files/asset.${ext}`), ext);
+        assert.ok(pageAsset(page, `/project files/nested/media/asset.${ext}`), ext);
+    }
+    for (const path of [null, "./app.js", "https://example.invalid/x.js", "/project files2/app.js", "/other/app.js",
+        "/project files/nested/../app.js", "/project files/../app.js", "/project files/bad\n.js", "/project files/secret.txt",
+        "/project files/./app.js", "/project files/.hidden/a.js", "/project files/.app.js", "/project files/foo//app.js",
+        "/project files/base.css.bak", "/project files/movie.mov", "/project files/js", page]) assert.equal(pageAsset(page, path), false, path);
 });
 
 test("Markdown image syntax never reaches the native Markdown parser; source stays intact", () => {

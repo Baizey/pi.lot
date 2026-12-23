@@ -2,14 +2,14 @@
     "title": "Artifact inspector",
     "place": "none",
     "link_handlers": [
-        { "kind": "file", "pattern": "(?i)\\.(md|markdown)$" }
+        { "kind": "file", "pattern": "(?i)\\.(md|markdown|html?|mp4|webm)$" }
     ],
     "palette": [
         {
             "title": "New inspector beside this pane",
             "command": "pane.split",
             "args": { "direction": "right", "mod": "artifact-inspector" },
-            "words": "open local file image markdown html diagram preview"
+            "words": "open local file image markdown html video diagram preview"
         }
     ]
 }

@@ -11,7 +11,8 @@ const source = { machine: null, tab: "A", pane: "chat", space: "here", terminal:
 const host = {
     checking: () => false, focused: () => app.focus, panes: () => app.panes, theme: () => ({}),
     settings: () => ({ zoom: 1 }), appHome: () => "/app", notify: n => app.notices.push(n),
-    pickFiles: async () => [app.pick], readTextFile: path => app.request({ path }),
+    window: () => ({ visible: true }), writeTextFile: async (path, text) => app.writes.push({ path, text }),
+    pickFiles: async options => { app.picker = options; return app.pick; }, readTextFile: path => app.request({ path }),
     exec: (program, args, options) => app.request({ program, args, options }),
     nextCommand: () => new Promise(resolve => { app.deliver = resolve; }),
     run(cmd, args) {
@@ -28,6 +29,8 @@ const host = {
 function element(props = {}) {
     return new Proxy({}, { get: (self, method, el) => arg => {
         props[method] = arg;
+        if (method === "child" && typeof arg === "string") app.labels.push(arg);
+        if (method === "tooltip" && props.id) app.tooltips.set(props.id, arg);
         if (method === "on_click") app.buttons.set(props.id, () => arg({}, app.cx));
         if (method === "on_drop") app.drop = path => arg({ paths: [path] }, app.cx);
         return el;
@@ -46,6 +49,7 @@ const hooks = registerHooks({ resolve(name, context, next) {
     return { url: "data:text/javascript," + encodeURIComponent(js), shortCircuit: true };
 } });
 const { handleLink, takeRequest } = await import("../mods/artifact-inspector/link.js");
+const { BrowserSurface } = await import("../mods/artifact-inspector/browser.js");
 const { default: Inspector } = await import("../mods/artifact-inspector/main.js");
 hooks.deregister();
 delete globalThis.viewerModules;
@@ -55,14 +59,20 @@ class Harness {
     panes = [{ ...source }, { tab: "B", mod: "artifact-inspector" }];
     commands = [];
     requests = [];
+    writes = [];
+    labels = [];
+    tooltips = new Map();
     deleted = [];
     notices = [];
     buttons = new Map();
     storage = new Map();
     view = new Inspector();
     cx = {
-        notify() {}, spawn: fn => fn(this.cx),
-        timer: { after: (ms, fn) => this.timer = { ms, fire: () => fn(this.cx), cancel() { this.cancelled = true; } } }
+        notify() {}, spawn: fn => fn(this.cx), focus_handle: () => ({ focus() {} }),
+        timer: {
+            after: (ms, fn) => this.timer = { ms, fire: () => fn(this.cx), cancel() { this.cancelled = true; } },
+            every: () => ({ cancel() {} })
+        }
     };
 
     click(path, coords, changes) {
@@ -81,12 +91,24 @@ class Harness {
         await tick();
         this.requests[0].resolve(content);
         await tick();
+        this.render();
+    }
+
+    browser(kind, path, assets = []) {
+        const request = this.requests.at(-1);
+        assert.equal(request.program, "/usr/bin/python3");
+        assert.deepEqual(request.args, ["-I", "-B", "/app/mods/artifact-inspector/browser.py", "/app", kind, path, ...assets]);
+        return request;
+    }
+
+    render() {
+        this.buttons.clear();
+        this.labels = [];
         this.view.render();
     }
 
     press(label) {
-        this.buttons.clear();
-        this.view.render();
+        this.render();
         assert.ok(this.buttons.has(label), label);
         this.buttons.get(label)();
     }
@@ -100,16 +122,26 @@ beforeEach(() => {
     } });
 });
 
-test("manifest is Markdown-only; image, remote, missing and unrelated links pass through", () => {
+test("manifest handles Markdown, pages and video; image, remote, missing and unrelated links pass through", () => {
     const manifest = JSON.parse(readFileSync(new URL("../mods/artifact-inspector/mod.json", import.meta.url)));
-    assert.deepEqual(manifest.link_handlers, [{ kind: "file", pattern: "(?i)\\.(md|markdown)$" }]);
+    assert.equal(manifest.link_handlers.length, 1);
+    const [{ kind, pattern }] = manifest.link_handlers;
+    assert.equal(kind, "file");
+    assert.ok(pattern.startsWith("(?i)"));
+    const rule = new RegExp(pattern.slice(4), "i");
+    for (const ext of ["md", "MARKDOWN", "htm", "HTML", "mp4", "webm"])
+        assert.ok(rule.test(`/file.${ext}`), ext);
+    for (const ext of ["png", "JPG", "webp", "txt", "md.js", "mp4.html.bak", "mov", "mkv", "avi", "m4v", "mpg", "mpeg"]) {
+        assert.ok(!rule.test(`/file.${ext}`), ext);
+        assert.equal(app.click(`/file.${ext}`), "pass");
+    }
     assert.equal(manifest.place, "none");
     assert.equal(manifest.palette[0].command, "pane.split");
-    for (const path of [null, "./x.md", "//host/share.md", "/x.png", "/x.txt", "/x.md.js", "/x.html", "/x\n.md"])
+    for (const path of [null, "./x.md", "//host/share.md", "/x.png", "/x.txt", "/x.md.js", "/x.html.js", "/x\n.md", "/proc/self/clip.mp4"])
         assert.equal(app.click(path), "pass");
     assert.equal(app.click("/x.md", { kind: "url", url: "https://example.invalid/x.md" }), "pass");
     for (const changes of [{ machine: "remote" }, { pane: null }, { pane: "stale" }, { tab: "B" }])
-        assert.equal(app.click("/x.md", {}, changes), "pass");
+        for (const path of ["/x.md", "/x.HTML", "/x.mp4"]) assert.equal(app.click(path, {}, changes), "pass");
     app.panes[0].zoomed = true;
     assert.equal(app.click("/x.md"), "handled");
     assert.match(app.notices.at(-1).title, /Unzoom/);
@@ -121,6 +153,9 @@ test("one-shot handoff rejects stale, malformed or wrong-tab requests and clears
     assert.equal(takeRequest("B"), null);
     assert.deepEqual(takeRequest("A"), { path: "/a.md" });
     assert.equal(takeRequest("A"), null);
+    app.storage.set("artifact-inspector.next", JSON.stringify({ tab: "A", time: Date.now(),
+        target: { path: "/page.html", mode: "run", assets: ["/chosen.js"] } }));
+    assert.deepEqual(takeRequest("A"), { path: "/page.html" });
     for (const raw of ["{", JSON.stringify({ tab: "A", target: { path: "/a.md" }, time: 1 }),
         JSON.stringify({ tab: "A", target: { path: "/x.png" }, time: Date.now() })]) {
         app.storage.set("artifact-inspector.next", raw);
@@ -181,18 +216,14 @@ test("reuse and pin defer reads; newest request wins and never refocuses", async
     assert.ok(app.commands.slice(2).every(([cmd]) => cmd === "artifact-inspector.inspect"));
 });
 
-test("timeouts and failed reads are retryable, manual text uses source; video never launches", async () => {
+test("timeouts and failed reads are retryable, manual text uses source", async () => {
     await app.start();
     app.press("Reload"); await tick(); app.timer.fire();
     app.requests.at(-1).resolve("late"); await tick(); assert.match(app.view.doc.error, /timed out/);
     app.press("Reload"); await tick(); app.requests.at(-1).reject(new Error("private")); await tick();
     assert.match(app.view.doc.error, /Cannot read/);
-    app.pick = "/example.json"; app.press("Open…"); await tick(); app.requests.at(-1).resolve("{}"); await tick();
+    app.pick = ["/example.json"]; app.press("Open…"); await tick(); app.requests.at(-1).resolve("{}"); await tick();
     assert.equal(app.view.mode, "source");
-    const count = app.requests.length;
-    app.drop("/clip.mp4"); await tick();
-    assert.match(app.view.doc.error, /Video playback/);
-    assert.equal(app.requests.length, count);
 });
 
 test("HTML reader is plain text only; bad helper output or a missing interpreter fails closed", async () => {
@@ -213,6 +244,119 @@ test("HTML reader is plain text only; bad helper output or a missing interpreter
     app.press("Reload"); await tick();
     app.requests.at(-1).reject(new Error("unavailable")); await tick();
     assert.match(app.view.doc.error, /Python/);
+});
+
+const page = "/demo/index.HTML";
+const reader = { code: 0, stdout: JSON.stringify({
+    source: '<script src="app.js"></script>\n<p>Example</p>', blocks: [{ tag: "p", text: "Example" }]
+}) };
+
+test("HTML clicks stay inert, including forged run hints, line links and reloads after running", async () => {
+    await app.start(page, reader);
+    assert.deepEqual(app.commands[0], ["pane.split", { direction: "right", pane: "chat", mod: "artifact-inspector" }]);
+    assert.equal(app.view.mode, "preview");
+    assert.ok(app.buttons.has("Reader") && !app.buttons.has("+ Assets…"));
+    assert.match(app.tooltips.get("Run page"), /scripts/);
+    const staleRun = app.buttons.get("Run page");
+    app.click(page, { line: 2, run: true, mode: "html", assets: ["/demo/app.js"] }); await tick();
+    app.requests.at(-1).resolve(reader); await tick();
+    staleRun(); await tick();
+    assert.equal(app.view.mode, "source");
+    assert.equal(app.view.doc.location.label, "L2");
+    assert.equal(app.requests.length, 2);
+    for (const { args } of app.requests) assert.deepEqual(args, ["-I", "-B", "/app/mods/artifact-inspector/render.py", "html", page, "/app"]);
+    app.press("Run page"); await tick();
+    const launch = app.browser("html", page);
+    app.press("Full width"); app.press("Restore");
+    assert.equal(app.requests.length, 3);
+    launch.resolve({ code: 0, stdout: JSON.stringify({ error: "Chromium unavailable" }) }); await tick();
+    app.render();
+    assert.match(app.labels.join(" "), /Chromium unavailable/);
+    app.press("Reader");
+    assert.equal(app.view.mode, "preview");
+    app.press("Run page"); await tick();
+    app.browser("html", page);
+    app.press("Reload"); await tick();
+    assert.equal(app.requests.at(-1).args[2], "/app/mods/artifact-inspector/render.py");
+    app.requests.at(-1).resolve(reader); await tick(); app.render();
+    assert.equal(app.requests.length, 5);
+    assert.ok(!app.buttons.has("+ Assets…"));
+});
+
+test("a script-only page opens in Source and returns there without running again", async () => {
+    const source = "<script>run()</script>";
+    await app.start(page, { code: 0, stdout: JSON.stringify({ source, blocks: [] }) });
+    assert.equal(app.view.mode, "source");
+    assert.equal(app.requests.length, 1);
+    assert.ok(!app.buttons.has("Reader"));
+    app.press("Run page"); await tick();
+    app.browser("html", page);
+    app.press("Source"); app.render();
+    assert.equal(app.view.editor.options.value, source);
+    assert.equal(app.requests.length, 2);
+    assert.ok(!app.buttons.has("+ Assets…"));
+});
+
+test("only explicitly selected page assets restart a running page; stale picker results are ignored", async t => {
+    const close = t.mock.method(BrowserSurface.prototype, "close");
+    await app.start(page, reader);
+    app.press("Run page"); await tick();
+    for (const selection of [null, ["/demo/a.css", "/other/app.js"], ["/demo/private.txt"]]) {
+        app.pick = selection;
+        app.press("+ Assets…"); await tick();
+    }
+    assert.equal(app.picker.multiple, true);
+    assert.equal(app.notices.length, 2);
+    assert.equal(app.requests.length, 2);
+    assert.equal(close.mock.callCount(), 0);
+    const chosen = ["/demo/a.css", "/demo/scripts/app.js", "/demo/media/photo.png"];
+    app.pick = chosen;
+    app.press("+ Assets…"); await tick();
+    app.browser("html", page, chosen);
+    assert.equal(close.mock.callCount(), 1);
+    app.pick = [chosen[1], "/demo/chart.js"];
+    app.press("+ Assets…"); await tick();
+    app.browser("html", page, [...chosen, "/demo/chart.js"]);
+    const late = Promise.withResolvers();
+    app.pick = late.promise;
+    app.press("+ Assets…"); app.press("Source");
+    late.resolve(["/demo/late.js"]); await tick();
+    assert.equal(app.requests.length, 4);
+    assert.equal(close.mock.callCount(), 3);
+    app.press("Run page"); await tick();
+    app.browser("html", page);
+    await app.view.close();
+    assert.equal(close.mock.callCount(), 4);
+});
+
+test("pinned video waits for Switch; reload retries; replacement and close stop the renderer", async t => {
+    const close = t.mock.method(BrowserSurface.prototype, "close");
+    await app.start();
+    app.press("Pin");
+    app.click(page); await tick(); app.click("/clip.mp4", { line: 4 }); await tick();
+    assert.equal(app.requests.length, 1);
+    app.press("Switch"); await tick();
+    app.browser("video", "/clip.mp4");
+    app.press("Full width"); app.press("Restore");
+    assert.equal(app.requests.length, 2);
+    assert.ok(!app.buttons.has("Run page"));
+    app.press("Reload"); await tick();
+    app.browser("video", "/clip.mp4");
+    assert.equal(close.mock.callCount(), 1);
+    app.pick = [page]; app.press("Open…"); await tick();
+    assert.equal(close.mock.callCount(), 2);
+    const pending = app.requests.at(-1), timeout = app.timer;
+    assert.equal(pending.args[3], "html");
+    app.drop("/other.WeBM"); await tick();
+    assert.ok(timeout.cancelled);
+    timeout.fire(); pending.resolve(reader); await tick(); app.render();
+    assert.ok(!app.buttons.has("Run page"));
+    app.browser("video", "/other.WeBM");
+    app.pick = ["/movie.mp4"]; app.press("Open…"); await tick();
+    app.browser("video", "/movie.mp4");
+    await app.view.close();
+    assert.equal(close.mock.callCount(), 4);
+    assert.equal(app.writes.length, 0);
 });
 
 test("explicit image path goes to a fixed program; pan bounds and cache ownership survive races and close", async () => {

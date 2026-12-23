@@ -11,7 +11,7 @@ const KEY = "artifact-inspector.next";
 /** @param {import("herdr").LinkClick} click */
 export function handleLink({ link, source }) {
     if (checking() || link.kind !== "file" || source.machine !== null || !source.tab || !source.pane) return "pass";
-    const target = markdownTarget(link);
+    const target = linkTarget(link);
     if (!target) return "pass";
     const before = focused();
     if (!before?.pane || before.tab !== source.tab || before.space !== source.space) return "pass";
@@ -55,13 +55,16 @@ export function takeRequest(tab) {
     }
     if (!tab || tab !== request.tab) return null;
     localStorage.removeItem(KEY);
-    return markdownTarget(request.target);
+    return linkTarget(request.target);
 }
 
 /** @param {Target} input @returns {Target | null} */
-function markdownTarget(input) {
-    if (!localPath(input?.path) || format(input.path) !== "markdown") return null;
+function linkTarget(input) {
+    if (!localPath(input?.path)) return null;
     const { path, line, column } = input;
+    const kind = format(path);
+    if (kind === "video") return /\.(mp4|webm)$/i.test(path) ? { path } : null;
+    if (kind !== "markdown" && kind !== "html") return null;
     if (!Number.isSafeInteger(line) || line < 1) return { path };
     return Number.isSafeInteger(column) && column > 0 ? { path, line, column } : { path, line };
 }

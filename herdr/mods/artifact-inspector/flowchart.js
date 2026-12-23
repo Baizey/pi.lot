@@ -68,6 +68,16 @@ function layout(nodes, edges, horizontal) {
             node.y = 16 + (horizontal ? lane : node.level) * dy;
         });
     }
+    // Labels are centered in the gap between adjacent levels. Along each
+    // lane the smallest non-zero midpoint spacing is half a lane (87 or
+    // 34 px), larger than the label (70 or 20 px). Equal midpoints would
+    // put a label on top of a different edge, so fall back to source.
+    const midpoints = new Map();
+    for (const { from, to, label } of edges) {
+        const key = `${from.x + to.x}:${from.y + to.y}`;
+        if (midpoints.has(key) && (label || midpoints.get(key))) return null;
+        midpoints.set(key, label);
+    }
     return {
         nodes, edges, horizontal,
         width: 32 + BOX_WIDTH + ((horizontal ? depth : breadth) - 1) * dx,

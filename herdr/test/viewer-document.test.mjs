@@ -57,6 +57,7 @@ test("native flowchart subset: branches, node reuse, directions and fenced Markd
 
 test("unsupported, interactive, ambiguous and unbounded graphs fall back as a whole", () => {
     for (const source of ["sequenceDiagram", "flowchart LR\nA-->B\nclick B callback", "graph TD;A-->B-->A",
+        "graph TD; A; B; C; D; A-->|yes|D; B-->|no|C", "graph LR;A;B;C;D;A-->D;B-->|no|C",
         "graph TB;A-->B-->C;A-->C", "graph TD;A-->B;A-->B", "graph TD;A[<img>]", "graph TD;A-->",
         "graph TD;" + Array.from({ length: 25 }, (_, n) => `N${n}`).join("-->")]) {
         assert.equal(flowchart(source), null, source);

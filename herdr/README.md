@@ -9,18 +9,20 @@ Optional desktop components for Herdr App 0.1.21 on Linux. Pi never installs or 
 
 From the pi.lot repository, with Node 24.2+ or 26 and an existing Herdr app home:
 
-
 ```sh
+(
+set -eu
 app="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 stage="$HOME/.agent-tmp/pilot-herdr"
 mkdir -p "$HOME/.agent-tmp"
 node herdr/stage.mjs "$app/layouts/main.json" "$stage"
 for mod in "$stage"/mods/*; do
-    HERDR_APP_HOME="$stage" herdr-app check "$mod" || break
+    HERDR_APP_HOME="$stage" herdr-app check "$mod"
 done
+)
 ```
 
-The output must **not exist**. For a personal layout with an existing image viewer, substitute that layout's JSON for `main.json`. The builder requires exactly one original `sheet-side` Agents block. It creates a new `layouts/pilot.json` and two mod directories. It does not import session data, saved layout clicks, keys or settings. The layout itself can contain private paths and references to other local mods. Keep the output local. The check command generates its own type files and checks eager rendering, not real input events.
+Continue only if staging and both checks succeed. The output must **not exist** before staging. In the instructions below, `$app` means your Herdr app home. For a personal layout with an existing image viewer, substitute that layout's JSON for `main.json`. The builder requires exactly one original `sheet-side` Agents block. It creates a new `layouts/pilot.json` and two mod directories. It does not import session data, saved layout clicks, keys or settings. The layout itself can contain private paths and references to other local mods. Keep the output local. The check command generates its own type files and checks eager rendering, not real input events.
 
 ## Try it in Herdr
 

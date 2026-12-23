@@ -31,6 +31,9 @@ test("HTML becomes text blocks, not markup, references, styles or scripts", { sk
     assert.deepEqual(render("html", path), { source: html, blocks: [
         { tag: "h1", text: "A & B" }, { tag: "p", text: "Hello reader" }, { tag: "li", text: "<img src=x>" }
     ] });
+    const unicode = "<p>" + "😀".repeat(2049) + "</p>";
+    writeFileSync(path, unicode);
+    assert.deepEqual(render("html", path), { source: unicode, blocks: [] });
     writeFileSync(path, "<p>x</p>".repeat(257));
     assert.deepEqual(render("html", path).blocks, []);
 });
@@ -69,7 +72,7 @@ test("raster helper decodes an actual PNG, preserves input, isolates cache and r
     writeFileSync(unrelated, png);
     utimesSync(unrelated, 1, 1);
     assert.notEqual(render("image", path).asset, result.asset);
-    assert.equal(existsSync(preview), false);
+    assert.ok(existsSync(preview), "another pane may still own this older preview");
     assert.ok(existsSync(unrelated));
     writeFileSync(path, '<svg><image href="https://example.invalid"/></svg>');
     assert.ok(render("image", path).error);

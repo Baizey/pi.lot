@@ -31,7 +31,7 @@ B -->|Yes| C[Ship]
 B -->|No| D[Revise]
 ```
 
-Supported: `graph` or `flowchart` with TD, TB or LR; simple IDs, `[box]`, `(label)` and `{decision}` nodes, `-->` arrows and `-->|label|` edges. Decisions are highlighted. Up to 16 Ki text units, 64 statements, 24 nodes and 32 edges. Cycles, level-skipping or duplicate edges, styling, directives, interactive callbacks and other diagram types are not supported. This is not a full Mermaid layout engine.
+Supported: `graph` or `flowchart` with TD, TB or LR; simple IDs, `[box]`, `(label)` and `{decision}` nodes, `-->` arrows and `-->|label|` edges. Decisions are highlighted. Up to 16 Ki text units, 64 statements, 24 nodes and 32 edges. Cycles, level-skipping or duplicate edges, labels covering a crossing at the midpoint, styling, directives, interactive callbacks and other diagram types are not supported. This is not a full Mermaid layout engine.
 
 ## Integration, storage and limits
 
@@ -40,7 +40,7 @@ Supported: `graph` or `flowchart` with TD, TB or LR; simple IDs, `[box]`, `(labe
 - Pane props are intentionally omitted. A null-props view and its link handler share Herdr's disk-backed, per-mod `localStorage`. One tab/path/location request is removed on consumption; requests older than ten seconds are rejected. An interrupted handoff can leave the path on disk until replaced or discarded. No content or path is published to shared pane props or shared mod state. Documents and pins are in memory; restored panes normally start empty.
 - Native `readTextFile` reads at most 1 MiB UTF-8. Binary controls, empty files and over 256 Ki UTF-16 units are rejected. Markdown layout is limited to 64 Ki units and 2,000 lines. A ten-second UI deadline and request version prevent stale display, not OS-level cancellation. The native text API has no regular-file check. Local paths may resolve through symlinks or mounted filesystems; this is **not** a sandbox.
 - Only explicit image or HTML opens/reloads use a program: `/usr/bin/python3 -I -B <appHome>/mods/artifact-inspector/render.py <kind> <absolute-path> <appHome>`, with separate arguments and no shell. Linux system Python is required for these two modes; **Pillow** only for images. The helper rejects non-regular files and final symlinks. Limits: 8 seconds wall time, 6 CPU seconds, 512 MiB address space. HTML input is limited to 1 MiB; the reader falls back to source for large or complex documents. Images are limited to 32 MiB input, 16 MP and 16,384 px per side.
-- Herdr loads images from its own app directory. The helper writes a uniquely named, metadata-stripped PNG under private `<appHome>/data/artifact-inspector/`. The mod removes its own preview on replacement, stale completion or close. Crashes or cancellation may leave a file; later image loads reap matching files older than one day. The original is never modified. No network APIs or media players are used.
+- Herdr loads images from its own app directory. The helper writes a uniquely named, metadata-stripped PNG under private `<appHome>/data/artifact-inspector/`. The mod removes its own preview on replacement, stale completion or close. Crashes or cancellation may leave a file. Age does not prove a preview is unused; clean up leftover `preview-*.png` files in this directory only with Herdr closed. The original is never modified. No network APIs or media players are used.
 
 ## Verification
 

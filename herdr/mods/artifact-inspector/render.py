@@ -5,12 +5,15 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
-import re
 import resource
 import stat
 import sys
 import tempfile
-import time
+
+
+def text_units(text):
+    """Use the same UTF-16 limits as the JS reader and source editor."""
+    return len(text.encode("utf-16-le")) // 2
 
 
 class PreviewError(Exception):
@@ -49,7 +52,7 @@ class Reader(HTMLParser):
         self.feed(source)
         self.close()
         self.flush()
-        if len(self.output) > 256 or any(len(block["text"]) > 4096 for block in self.output):
+        if len(self.output) > 256 or any(text_units(block["text"]) > 4096 for block in self.output):
             return []
         return self.output
 
@@ -107,14 +110,7 @@ def raster(path, app_home):
     info = cache.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise PreviewError("The inspector needs a private image cache directory.")
-    # Best-effort recovery of assets abandoned by crashes or a cancelled task.
-    for old in cache.iterdir():
-        if re.fullmatch(r"preview-[a-z0-9_]+\.png", old.name):
-            try:
-                if time.time() - old.lstat().st_mtime > 86400:
-                    old.unlink()
-            except OSError:
-                pass
+    # A different pane may still be displaying any previous asset, regardless of age.
     with tempfile.NamedTemporaryFile(dir=cache, prefix="preview-", suffix=".png", delete=False) as out:
         try:
             pixels.save(out, format="PNG", compress_level=1)
@@ -129,7 +125,7 @@ def preview(mode, path, app_home):
         return raster(path, app_home)
     if mode == "html":
         source = read_regular(path, 1 << 20).decode("utf-8")
-        blocks = Reader().extract(source) if len(source) <= 65536 else []
+        blocks = Reader().extract(source) if text_units(source) <= 65536 else []
         return {"source": source, "blocks": blocks}
     raise PreviewError("Unsupported preview type.")
 

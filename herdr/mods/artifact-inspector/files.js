@@ -51,5 +51,5 @@ function isBlock(block) {
 export async function discard(doc) {
     if (!doc?.photo) return;
     try { await unlink(`${appHome()}/${doc.photo.asset}`); }
-    catch { /* Already removed, or left for the helper's stale-asset cleanup. */ }
+    catch { /* Already removed or inaccessible. Never delete another pane's assets. */ }
 }

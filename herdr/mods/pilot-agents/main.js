@@ -179,14 +179,15 @@ export default class PilotAgents extends View {
 
     railRow(t, row, index) {
         const a = row.agent;
-        const hint = tooltip(`${a.space_name} · ${a.tab_name}`, row.state, null);
+        // Priority includes helper urgency, but a rail click focuses only this agent.
+        const hint = tooltip(`${a.space_name} · ${a.tab_name}`, a.status, null);
         return h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).gap(3)
             .items_center().cursor_pointer().tooltip(hint).accessibility_label(hint)
             .when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(a.focused ? t.selected : t.hover))
             .on_click(() => run("pane.focus", {pane: a.pane}))
             .child(h_flex().flex_1().min_w(0).justify_end().child(a.program?.icon ? appIcon(t, a.program, 15) :
                 div().text_color(a.focused ? t.foreground : t.muted).child(String(index + 1))))
-            .child(mark(t, row.state)));
+            .child(mark(t, a.status)));
     }
 }
 

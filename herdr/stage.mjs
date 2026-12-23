@@ -38,7 +38,7 @@ export function stage(layoutFile, destination) {
         const target = join(destination, "mods", name);
         mkdirSync(target);
         for (const file of readdirSync(source, {withFileTypes: true})) {
-            if (!file.isFile() || !/^(?:mod\.json|[\w-]+\.(?:js|py))$/.test(file.name)) continue;
+            if (!file.isFile() || !/^(?:mod\.json|[\w-]+\.(?:m?js|py))$/.test(file.name)) continue;
             copyFileSync(join(source, file.name), join(target, file.name));
         }
     }

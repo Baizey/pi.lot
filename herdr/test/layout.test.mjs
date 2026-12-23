@@ -37,7 +37,11 @@ test("stage both mods into a fresh directory, never overwrite a prior build", t 
     for (const name of ["pilot-agents", "artifact-inspector"]) {
         const files = readdirSync(join(out, "mods", name));
         assert.ok(files.includes("main.js") && files.includes("mod.json"));
-        if (name === "artifact-inspector") assert.ok(files.includes("render.py") && files.includes("link.js"));
+        if (name === "artifact-inspector") {
+            for (const file of ["render.py", "link.js", "browser.py", "browser.js", "renderer.mjs", "content.mjs"]) {
+                assert.ok(files.includes(file), file);
+            }
+        }
         else assert.ok(files.includes("LICENSE-Herdr"));
         assert.ok(!files.includes("gpui-kit.d.ts") && !files.includes("jsconfig.json"));
     }

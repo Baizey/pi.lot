@@ -29,8 +29,6 @@ export class WikiValidationError extends Error {
 export const PAGE_LIMITS = {title: 100, body: 2_500, landing: 5_000} as const;
 const MAX_PAGES = 500;
 const MAX_CHARACTERS = 500_000;
-const MAX_LOOKUPS = 500;
-const MAX_PURPOSE = 500;
 
 export function combinedSources(groups: Source[][]): Source[] {
     const distinct = new Map<string, Source>();
@@ -153,7 +151,10 @@ export class MemoryStore {
         try {
             fs.chmodSync(file, 0o600);
             this.db.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
-            this.db.transaction(() => this.migrate()).immediate();
+            this.db.transaction(() => {
+                this.migrate();
+                this.db.exec("CREATE INDEX IF NOT EXISTS memory_lookups_session ON memory_lookups(sessionId, time DESC, seq DESC)");
+            }).immediate();
             this.checkpoint = this.db.prepare("SELECT 1 FROM memory_processed WHERE sessionId=? AND entryId=? AND fingerprint=?");
         } catch (error) {
             this.db.close();
@@ -221,10 +222,9 @@ export class MemoryStore {
         checkIdentity(lookup.sessionId);
         checkIdentity(lookup.callId);
         if (!Number.isSafeInteger(lookup.time) || lookup.time < 0) throw new Error("Invalid memory lookup time.");
-        const purpose = [...lookup.purpose.slice(0, MAX_PURPOSE * 2)].slice(0, MAX_PURPOSE).join("");
         this.db.transaction(() => {
             const {lastInsertRowid} = this.db.prepare(`INSERT INTO memory_lookups(sessionId,callId,purpose,time,outcome)
-                VALUES (?,?,?,?,?)`).run(lookup.sessionId, lookup.callId, purpose, lookup.time, lookup.outcome);
+                VALUES (?,?,?,?,?)`).run(lookup.sessionId, lookup.callId, lookup.purpose, lookup.time, lookup.outcome);
             const insert = this.db.prepare(`INSERT INTO memory_lookup_pages(lookup,kind,id,revision)
                 VALUES (?,?,?,?) ON CONFLICT(lookup,kind,id) DO NOTHING`);
             const fetched = new Map<string, number>();
@@ -238,17 +238,23 @@ export class MemoryStore {
                 if (fetched.get(id) !== revision) throw new Error("Memory citation does not match a fetched page revision.");
                 insert.run(lastInsertRowid, "cited", id, revision);
             }
-            this.db.prepare(`DELETE FROM memory_lookups WHERE seq IN (
-                SELECT seq FROM memory_lookups ORDER BY time DESC,seq DESC LIMIT -1 OFFSET ?
-            )`).run(MAX_LOOKUPS);
         }).immediate();
     }
 
     recentLookups(limit: number): Lookup[] {
-        if (limit <= 0) return [];
+        return limit <= 0 ? [] : this.readLookups({limit});
+    }
+
+    lookupsForSession(sessionId: string): Lookup[] {
+        return this.readLookups({sessionId});
+    }
+
+    private readLookups(query: {limit: number} | {sessionId: string}): Lookup[] {
         return this.db.transaction(() => {
-            const rows = this.db.prepare(`SELECT seq,sessionId,callId,purpose,time,outcome FROM memory_lookups
-                ORDER BY time DESC,seq DESC LIMIT ?`).all(Math.min(limit, MAX_LOOKUPS)) as
+            const select = "SELECT seq,sessionId,callId,purpose,time,outcome FROM memory_lookups";
+            const rows = ("sessionId" in query
+                ? this.db.prepare(`${select} WHERE sessionId = ? ORDER BY time DESC,seq DESC`).all(query.sessionId)
+                : this.db.prepare(`${select} ORDER BY time DESC,seq DESC LIMIT ?`).all(query.limit)) as
                 {seq: number; sessionId: string; callId: string; purpose: string; time: number; outcome: Lookup["outcome"]}[];
             const refs = this.db.prepare("SELECT id,revision FROM memory_lookup_pages WHERE lookup=? AND kind=? ORDER BY rowid");
             return rows.map(({seq, ...lookup}) => ({...lookup,

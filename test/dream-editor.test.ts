@@ -4,7 +4,7 @@ import {
     contentText, createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage, type Context,
 } from "@earendil-works/pi-ai";
 import {ModelRegistry, ModelRuntime, type ExtensionContext, type UsageRecord} from "@earendil-works/pi-coding-agent";
-import {DreamSubmissionFailure} from "../src/memory/DreamAgent.js";
+import {DraftHistory, DreamSubmissionFailure} from "../src/memory/DreamAgent.js";
 import {DreamEditor, DreamRejected, type DraftEvent} from "../src/memory/DreamEditor.js";
 import {SessionTooLarge} from "../src/memory/MemoryAgent.js";
 import type {Evidence} from "../src/memory/MemoryHistory.js";
@@ -68,6 +68,28 @@ test("the reader sees the full dialogue; the editor self-checks selected evidenc
     assert.doesNotMatch(JSON.stringify(editor.messages), /private-|fingerprint-|Unrelated branch/);
     assert.doesNotMatch(JSON.stringify(afterFetch.messages), /private-past-session|sourceSessions|sourceSessionCount/);
     assert.deepEqual(f.progress, ["Editing wiki"]);
+});
+
+test("draft history keeps every distinct check across revisions", () => {
+    const history = new DraftHistory();
+    const checks = Array.from({length: 20}, (_, i) => ({reason: "validation", feedback: String(i)}));
+    for (const check of checks) history.remember(check);
+    assert.deepEqual(history.snapshot().earlierChecks, checks);
+});
+
+test("the editor receives all distinct lookup hints and page references", async () => {
+    const f = await fixture([candidates, {edits: []}]);
+    const {write} = await f.extract();
+    const pages = Array.from({length: 10}, (_, i) => ({...page, id: String(i), title: "Page " + i}));
+    const refs = pages.map(({id, revision}) => ({id, revision}));
+    const lookups: Lookup[] = pages.map(({title}, i) => ({
+        sessionId: entries[0].source.sessionId, callId: String(i), purpose: title, time: i,
+        outcome: "answered", fetched: refs, cited: refs,
+    }));
+    await write({...snapshot, landing: "", pages}, lookups);
+    const expected = pages.map(({title, revision}) => ({title, revision, currentRevision: revision}));
+    assert.deepEqual(prompt(f.requests[1]).lookupHints, lookups.map(({purpose, outcome}) =>
+        ({purpose, outcome, fetched: expected, cited: expected})));
 });
 
 test("the reader passes long notes to the editor intact on the first attempt", async () => {

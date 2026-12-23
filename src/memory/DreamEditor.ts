@@ -14,7 +14,7 @@ import {
 const indices = Type.Array(Type.Integer({minimum: 0}), {minItems: 1, maxItems: 12, uniqueItems: true});
 const extraction = Type.Object({
     observations: Type.Array(Type.Object({
-        note: Type.String({minLength: 1, maxLength: 1000}),
+        note: Type.String({minLength: 1}),
         evidence: indices,
         context: Type.Optional(Type.Array(Type.Integer({minimum: 0}), {uniqueItems: true})),
     }, {additionalProperties: false})),

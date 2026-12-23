@@ -1,3 +1,4 @@
+import { assetTypes } from "./assets.js";
 import { flowchart } from "./flowchart.js";
 
 /**
@@ -27,21 +28,21 @@ export function format(path) {
     return "text";
 }
 
-export const PAGE_ASSET_EXTENSIONS = [
-    "css", "js", "mjs", "png", "jpg", "jpeg", "gif", "bmp", "avif", "webp", "svg", "ico",
-    "ttf", "otf", "woff", "woff2", "mp4", "webm", "mp3", "wav", "ogg"
-];
-
 // The picker grants individual files, not a directory. Filesystem checks
 // (including symlinks) belong to the renderer helper.
 /** @param {string} page @param {string} path */
 export function pageAsset(page, path) {
-    const folder = page.slice(0, page.lastIndexOf("/") + 1);
-    if (!localPath(path) || !path.startsWith(folder)) return false;
-    const parts = path.slice(folder.length).split("/");
+    if (!localPath(path)) return false;
+    // Clicks may include /./ and use a different spelling of the home directory
+    // from the picker. The renderer verifies the actual roots and selected inodes.
+    const alias = value => value.replace(/^\/var\/home\//, "/home/");
+    const folder = alias(page.slice(0, page.lastIndexOf("/") + 1).replace(/\/(?:\.?\/)+/g, "/"));
+    const file = alias(path);
+    if (!file.startsWith(folder)) return false;
+    const parts = file.slice(folder.length).split("/");
     if (parts.some(part => !part || part.startsWith(".") || part.includes("\\"))) return false;
     const extension = /\.([a-z0-9]+)$/i.exec(parts[parts.length - 1]);
-    return !!extension && PAGE_ASSET_EXTENSIONS.includes(extension[1].toLowerCase());
+    return !!extension && assetTypes.has(extension[1].toLowerCase());
 }
 
 /** @param {string | null} text @param {Target} target @param {Block[]} [blocks] @returns {Document} */

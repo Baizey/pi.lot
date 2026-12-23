@@ -14,7 +14,11 @@ const skip = process.platform !== "linux" && "Needs Linux O_PATH and procfs";
 
 function fixture(t) {
     const dir = mkdtempSync(join(tmpdir(), "viewer-content-"));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    // FUSE can retain a tombstone until the last media handle is closed.
+    t.after(async () => {
+        for (const page of t.pages ?? []) await page.close();
+        rmSync(dir, { recursive: true, force: true });
+    });
     const preferences = join(dir, "audio.json");
     function file(name, contents) {
         const path = join(dir, name);
@@ -56,7 +60,7 @@ function browser(t, playable = true) {
         });
         return response;
     }
-    t.after(() => page.close());
+    (t.pages ??= []).push(page);
     return { context, main, child, page, request };
 }
 
@@ -142,19 +146,36 @@ test("invalid selections fail before Chromium receives content", { skip }, async
     truncateSync(hugeVideo, 128 * 1024 * 1024 + 1);
     const folder = join(dir, "directory.html");
     mkdirSync(folder);
-    symlinkSync(path, join(dir, "link.html"));
-    symlinkSync(join(dir, "site"), join(dir, "linked"));
-    symlinkSync(outside, join(dir, "site", "asset.js"));
     for (const invalid of ["a.html", "/dev/x.html", "/sys/x.html", "/proc/self/env.html", folder, huge,
-        join(dir, "link.html"), join(dir, "linked/a.html"), `${dir}/site/../site/a.html`, `${dir}/linked//../site/a.html`,
+        `${dir}/site/../site/a.html`, `${dir}/linked//../site/a.html`,
         `${dir}/site/a.html/.`, "/.//proc/self/env.html", file("empty.html", "")]) {
         await assert.rejects(openContent(context, { kind: "html", path: invalid }), PreviewError);
     }
-    for (const assets of [[outside], [join(dir, "site/asset.js")], [path], Array(65).fill(path)]) {
+    for (const assets of [[outside], [path], Array(65).fill(path)]) {
         await assert.rejects(openContent(context, { kind: "html", path, assets }), PreviewError);
     }
     await assert.rejects(openContent(context, { kind: "video", path: hugeVideo, preferences }), PreviewError);
     assert.equal(page.shell, undefined);
+});
+
+test("reject links at the leaf and in parent folders", { skip }, async t => {
+    const {dir, file} = fixture(t);
+    const {context} = browser(t);
+    mkdirSync(join(dir, "site"));
+    const path = file("site/a.html", "ok");
+    const outside = file("outside.js", "not selected");
+    try {
+        symlinkSync(path, join(dir, "link.html"));
+    } catch (error) {
+        if (error.code === "EPERM") return t.skip("Cannot create symlinks in this environment");
+        throw error;
+    }
+    symlinkSync(join(dir, "site"), join(dir, "linked"));
+    symlinkSync(outside, join(dir, "site", "asset.js"));
+    for (const name of ["link.html", "linked/a.html"]) {
+        await assert.rejects(openContent(context, {kind: "html", path: join(dir, name)}), PreviewError);
+    }
+    await assert.rejects(openContent(context, {kind: "html", path, assets: [join(dir, "site/asset.js")]}), PreviewError);
 });
 
 test("video ranges are bounded, seekable, and tied to the opened inode until close", { skip }, async t => {
@@ -163,7 +184,7 @@ test("video ranges are bounded, seekable, and tied to the opened inode until clo
     const { context, page, main, request } = browser(t);
     await openContent(context, { kind: "video", path, preferences });
     assert.match(page.shell.body, /<video controls muted/);
-    assert.doesNotMatch(page.shell.body, /autoplay|iframe/);
+    assert.doesNotMatch(page.shell.body, /autoplay|<iframe/);
     renameSync(file("replacement.mp4", "other file"), path);
     const url = page.audio.url;
     const media = range => request(url, { frame: main, range, type: "media" });

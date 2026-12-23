@@ -66,7 +66,7 @@ class Preview {
             const { chromium } = createRequire(import.meta.url)(library);
             this.browser = await chromium.launch({
                 executablePath, chromiumSandbox: true, headless: true, timeout: 10000,
-                ignoreDefaultArgs: ["--mute-audio"],
+                ignoreDefaultArgs: kind === "video" ? ["--mute-audio"] : [],
                 args: ["--disable-background-networking", "--disable-crash-reporter", "--disable-extensions",
                     "--host-resolver-rules=MAP * ~NOTFOUND", "--proxy-server=http://127.0.0.1:0",
                     "--proxy-bypass-list=<-loopback>", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
@@ -79,6 +79,7 @@ class Preview {
             this.page = await openContent(context, {kind, path, assets, preferences});
             this.page.on("crash", () => this.fail());
             this.page.on("close", () => this.fail());
+            await this.page.setViewportSize(this.viewport);
             this.frames = new Frames(await context.newCDPSession(this.page));
             if (!this.hidden) await this.frames.show(true);
         } catch (error) {

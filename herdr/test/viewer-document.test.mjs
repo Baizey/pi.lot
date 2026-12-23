@@ -25,6 +25,7 @@ test("only supported assets in or below the page directory, excluding hidden pat
         assert.ok(pageAsset(page, `/project files/asset.${ext}`), ext);
         assert.ok(pageAsset(page, `/project files/nested/media/asset.${ext}`), ext);
     }
+    assert.ok(pageAsset("/home/me/./page.html", "/var/home/me/css/theme.css"));
     for (const path of [null, "./app.js", "https://example.invalid/x.js", "/project files2/app.js", "/other/app.js",
         "/project files/nested/../app.js", "/project files/../app.js", "/project files/bad\n.js", "/project files/secret.txt",
         "/project files/./app.js", "/project files/.hidden/a.js", "/project files/.app.js", "/project files/foo//app.js",

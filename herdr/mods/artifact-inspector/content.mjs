@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-    closeSync, constants, fstatSync, openSync, readlinkSync, readSync, renameSync, unlinkSync, writeFileSync
+    closeSync, constants, fstatSync, openSync, readlinkSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync
 } from "node:fs";
 import { dirname, extname, normalize, relative } from "node:path";
 
@@ -34,9 +34,9 @@ export class PreviewError extends Error {}
 export async function openContent(context, { kind, path, assets = [], preferences }) {
     if (!Array.isArray(assets) || assets.length > 64) throw new PreviewError("Select at most 64 local assets.");
     const html = kind === "html";
-    if (![path, ...assets].every(localPath) || (!html && !localPath(preferences))) {
-        throw new PreviewError("Choose an absolute, local file path.");
-    }
+    path = localPath(path);
+    assets = Array.from(assets, localPath);
+    if (!html) preferences = localPath(preferences);
     if (!html && (kind !== "video" || assets.length || !/\.(mp4|webm)$/i.test(path))) {
         throw new PreviewError("Select an MP4 or WebM video without additional files.");
     }
@@ -158,8 +158,20 @@ function readRegular(path, limit) {
 }
 
 function localPath(path) {
-    return typeof path === "string" && path.length <= 4096 && path.startsWith("/") && normalize(path) === path
-        && !/^\/(dev|proc|sys)(\/|$)/.test(path) && !/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(path);
+    // Herdr can pass /folder/./file. Never fold '..' across a possible symlink.
+    if (typeof path !== "string" || path.length > 4096 || !path.startsWith("/") || path.split("/").includes("..")
+        || /\/\.?$/.test(path) || /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(path)) {
+        throw new PreviewError("Choose an absolute, local file path.");
+    }
+    const clean = normalize(path);
+    if (/^\/(dev|proc|sys)(\/|$)/.test(clean)) throw new PreviewError("Choose a local file, not a system device.");
+    // On Fedora Atomic clicks and picks may use different spellings of the same home.
+    if (clean.startsWith("/home/")) {
+        try {
+            if (realpathSync.native("/home") === "/var/home") return `/var${clean}`;
+        } catch { throw new PreviewError("Cannot access the local home directory."); }
+    }
+    return clean;
 }
 
 function openRegular(path, limit) {
@@ -172,8 +184,7 @@ function openRegular(path, limit) {
         const handle = `/proc/self/fd/${pin}`;
         const actual = readlinkSync(handle);
         const info = fstatSync(pin);
-        // On Fedora Atomic /home is a system alias for /var/home.
-        if (!info.isFile() || (actual !== path && !(path.startsWith("/home/") && actual === `/var${path}`))) {
+        if (!info.isFile() || actual !== path) {
             throw new PreviewError("Choose a regular file, not a link or device.");
         }
         if (!info.size || info.size > limit) {

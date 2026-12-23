@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import {
-    mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync
+    mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -102,6 +102,34 @@ test("HTML is an opaque frame; only a snapshot of explicitly selected peers can 
     assert.equal(await request(viewer, { frame: main, navigate: true }), "blocked");
 });
 
+test("Herdr link paths normalize harmless dot segments and repeated slashes for every selected file", { skip }, async t => {
+    const { dir, file, preferences } = fixture(t);
+    file("pass.html", "ok");
+    file("pass.css", "body{}");
+    file("sample.webm", "video");
+    const html = browser(t);
+    await openContent(html.context, { kind: "html", path: `${dir}/./pass.html`, assets: [`${dir}//.//pass.css`] });
+    const url = /src="([^"]+)"/.exec(html.page.shell.body)[1];
+    assert.equal((await html.request(url, { navigate: true })).body.toString(), "ok");
+    assert.equal((await html.request(artifact + "pass.css")).body.toString(), "body{}");
+    const video = browser(t);
+    await openContent(video.context, { kind: "video", path: `${dir}//./sample.webm`, preferences: `${dir}/./audio.json` });
+    await video.page.save({ frame: video.main }, { volume: 0.3, muted: true });
+    assert.equal(JSON.parse(readFileSync(preferences)).volume, 0.3);
+});
+
+test("mixed home aliases share an asset root on Fedora Atomic", { skip }, async t => {
+    const { dir, file } = fixture(t);
+    const root = realpathSync.native(dir);
+    if (!root.startsWith("/var/home/") || realpathSync.native("/home") !== "/var/home") {
+        return t.skip("Requires TMPDIR under the system /home → /var/home alias");
+    }
+    file("pass.html", "ok");
+    file("pass.js", "ok");
+    const { context } = browser(t);
+    await openContent(context, { kind: "html", path: `${root.slice(4)}/./pass.html`, assets: [`${root}/pass.js`] });
+});
+
 test("invalid selections fail before Chromium receives content", { skip }, async t => {
     const { dir, file, preferences } = fixture(t);
     const { context, page } = browser(t);
@@ -118,7 +146,8 @@ test("invalid selections fail before Chromium receives content", { skip }, async
     symlinkSync(join(dir, "site"), join(dir, "linked"));
     symlinkSync(outside, join(dir, "site", "asset.js"));
     for (const invalid of ["a.html", "/dev/x.html", "/sys/x.html", "/proc/self/env.html", folder, huge,
-        join(dir, "link.html"), join(dir, "linked/a.html"), `${dir}/site/../site/a.html`, file("empty.html", "")]) {
+        join(dir, "link.html"), join(dir, "linked/a.html"), `${dir}/site/../site/a.html`, `${dir}/linked//../site/a.html`,
+        `${dir}/site/a.html/.`, "/.//proc/self/env.html", file("empty.html", "")]) {
         await assert.rejects(openContent(context, { kind: "html", path: invalid }), PreviewError);
     }
     for (const assets of [[outside], [join(dir, "site/asset.js")], [path], Array(65).fill(path)]) {

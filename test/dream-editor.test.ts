@@ -70,6 +70,14 @@ test("the reader sees the full dialogue; the editor self-checks selected evidenc
     assert.deepEqual(f.progress, ["Editing wiki"]);
 });
 
+test("the reader passes long notes to the editor intact on the first attempt", async () => {
+    const observations = [{note: "x".repeat(4096), evidence: [3]}];
+    const f = await fixture([{observations}, {edits: []}]);
+    await f.propose();
+    assert.equal(f.requests.length, 2);
+    assert.deepEqual(prompt(f.requests[1]).observations, observations);
+});
+
 test("the editor checks existing coverage and can leave an already represented correction alone", async () => {
     const observations = [...candidates.observations, {note: "Reason: fast shutdown.", evidence: [3], context: [0]}];
     const f = await fixture([{observations}, fetchPage, {edits: []}]);

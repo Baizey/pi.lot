@@ -18,7 +18,7 @@ def node_runtime():
         if node.is_file() and os.access(node, os.X_OK):
             try:
                 version = subprocess.check_output([node, "-v"], cwd="/", env={}, timeout=1)
-                if int(version.split(b".")[0].removeprefix(b"v")) >= 22:
+                if tuple(map(int, version.removeprefix(b"v").split(b".")[:2])) >= (22, 7):
                     return node
             except (OSError, ValueError, subprocess.SubprocessError):
                 continue

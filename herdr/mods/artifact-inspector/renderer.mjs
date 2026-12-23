@@ -15,16 +15,15 @@ const preferences = join(dirname(folder), "sound.json");
 // Herdr invalidates image keys under mods/, not data/. A separate private
 // asset directory (no manifest or JS) avoids reloading the inspector itself.
 const pictures = join(dirname(import.meta.dirname), basename(folder));
-mkdirSync(pictures, {mode: 0o700});
 
 class Frames {
     number = 0;
     ready = 0;
     last = 0;
 
-    constructor(cdp, notify) {
+    constructor(cdp, preview) {
         this.cdp = cdp;
-        this.notify = notify;
+        this.preview = preview;
         cdp.on("Page.screencastFrame", event => {
             cdp.send("Page.screencastFrameAck", {sessionId: event.sessionId}).catch(() => {});
             if (!this.visible) return;
@@ -39,14 +38,19 @@ class Frames {
         this.timer = null;
         this.last = performance.now();
         const number = ++this.number;
-        writeFileSync(join(pictures, frameFile(number)), Buffer.from(this.pending, "base64"));
-        this.pending = null;
-        if (number > 12) unlinkSync(join(pictures, frameFile(number - 12)));
+        try {
+            writeFileSync(join(pictures, frameFile(number)), Buffer.from(this.pending, "base64"));
+            this.pending = null;
+            if (number > 12) unlinkSync(join(pictures, frameFile(number - 12)));
+        } catch {
+            this.visible = false;
+            return this.preview.fail(new PreviewError("Cannot write the browser preview frames."));
+        }
         // Herdr 0.1.21 batches asset invalidation for 80 ms. Drawing earlier
         // evicts the on-screen frame and flashes a stale image mid-paint.
         setTimeout(() => {
             this.ready = number;
-            this.notify();
+            this.preview.publish();
         }, 100);
     }
 
@@ -73,6 +77,8 @@ class Preview {
 
     async run() {
         try {
+            mkdirSync(pictures, {mode: 0o700});
+            this.ownsPictures = true;
             const { chromium } = createRequire(import.meta.url)(library);
             this.browser = await chromium.launch({
                 executablePath, chromiumSandbox: true, headless: true, timeout: 10000,
@@ -90,7 +96,7 @@ class Preview {
             this.page.on("crash", () => this.fail());
             this.page.on("close", () => this.fail());
             await this.page.setViewportSize(this.viewport);
-            this.frames = new Frames(await context.newCDPSession(this.page), () => this.publish());
+            this.frames = new Frames(await context.newCDPSession(this.page), this);
             await this.frames.show(!this.hidden);
         } catch (error) {
             this.fail(error);
@@ -114,8 +120,12 @@ class Preview {
 
     publish() {
         if (this.closing) return;
-        writeFileSync("next", JSON.stringify({frame: this.frames?.ready ?? 0, time: Date.now(), error: this.error}));
-        renameSync("next", "state");
+        try {
+            writeFileSync("next", JSON.stringify({frame: this.frames?.ready ?? 0, time: Date.now(), error: this.error}));
+            renameSync("next", "state");
+        } catch {
+            void this.close(); // No working control channel left to report on.
+        }
     }
 
     async drain() {
@@ -171,13 +181,16 @@ class Preview {
     async close() {
         if (this.closing) return;
         this.closing = true;
-        this.watcher.close();
+        this.watcher?.close();
         clearInterval(this.check);
         clearInterval(this.pulse);
         const finish = () => {
-            rmSync(pictures, {recursive: true, force: true});
-            rmSync(folder, {recursive: true, force: true});
-            process.exit(0);
+            let status = 0;
+            for (const dir of this.ownsPictures ? [pictures, folder] : [folder]) {
+                try { rmSync(dir, {recursive: true, force: true, maxRetries: 2}); }
+                catch { status = 1; } // Always attempt both private directories.
+            }
+            process.exit(status);
         };
         setTimeout(finish, 2000);
         await this.browser?.close().catch(() => {});
@@ -186,5 +199,9 @@ class Preview {
 }
 
 const preview = new Preview();
-preview.listen();
-await preview.run();
+try {
+    preview.listen();
+    if (!preview.closing) await preview.run();
+} catch {
+    await preview.close();
+}

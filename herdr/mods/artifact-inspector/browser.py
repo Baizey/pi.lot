@@ -13,6 +13,18 @@ def executable(paths):
     return next((p for p in paths if p.is_file() and os.access(p, os.X_OK)), None)
 
 
+def node_runtime():
+    for node in map(Path, ["/usr/bin/node", "/usr/local/bin/node", "/home/linuxbrew/.linuxbrew/bin/node"]):
+        if node.is_file() and os.access(node, os.X_OK):
+            try:
+                version = subprocess.check_output([node, "-v"], cwd="/", env={}, timeout=1)
+                if int(version.split(b".")[0].removeprefix(b"v")) >= 22:
+                    return node
+            except (OSError, ValueError, subprocess.SubprocessError):
+                continue
+    return None
+
+
 def chromium(home):
     # Playwright's headless shell has the codec support of Chrome for Testing.
     cache = home / ".cache/ms-playwright"
@@ -27,22 +39,39 @@ def launch(app, kind, path, *assets):
     if kind not in ("html", "video") or not os.path.isabs(path) or len(assets) > 64:
         return {"error": "Choose a local file and at most 64 assets."}
     home = Path.home()
-    node = executable(map(Path, ["/usr/bin/node", "/usr/local/bin/node", "/home/linuxbrew/.linuxbrew/bin/node"]))
+    node = node_runtime()
     playwright = home / ".local/share/playwright/node_modules/playwright-core"
     chrome = chromium(home)
     if not node or not chrome or not (playwright / "package.json").is_file():
         return {"error": "Browser preview needs Node, Playwright and Chromium. See herdr/viewer.md."}
 
-    cache = Path(app) / "data/artifact-inspector"
-    cache.mkdir(parents=True, mode=0o700, exist_ok=True)
+    # Herdr owns the parent (often 0755 for its localStorage). Never change
+    # its permissions, or put private frames directly in that directory.
+    parent = Path(app) / "data/artifact-inspector"
+    parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    info = parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        return {"error": "The inspector needs a user-owned data directory."}
+    cache = parent / "browser"
+    cache.mkdir(mode=0o700, exist_ok=True)
     info = cache.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         return {"error": "The inspector needs a private cache directory."}
     session = secrets.token_hex(16)
-    folder = cache / ("stream-" + session)
+    folder = cache.resolve() / ("stream-" + session)
     folder.mkdir(mode=0o700)
     env = {k: os.environ[k] for k in ("HOME", "LANG", "XDG_RUNTIME_DIR", "PULSE_SERVER", "USER") if k in os.environ}
-    env.update(PATH="/usr/bin:/bin", TMPDIR=str(folder), XDG_CONFIG_HOME=str(folder / "config"),
+    # Playwright creates its own private profile. Prefer the short, user-owned
+    # runtime root for Chromium's Unix sockets on deeply nested app homes.
+    runtime = Path(env.get("XDG_RUNTIME_DIR", str(folder)))
+    try:
+        info = runtime.lstat()
+        if not (runtime.is_absolute() and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077):
+            runtime = folder
+    except OSError:
+        runtime = folder
+    env.update(PATH="/usr/bin:/bin", TMPDIR=str(runtime), HERDR_PREVIEW_DIR=str(folder), XDG_CONFIG_HOME=str(folder / "config"),
                XDG_CACHE_HOME=str(folder / "cache"), XDG_DATA_HOME=str(folder / "data"))
     try:
         subprocess.Popen([node, Path(__file__).with_name("renderer.mjs"), playwright, chrome, kind, path, *assets],

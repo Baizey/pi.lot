@@ -53,10 +53,9 @@ export default class Inspector extends View {
     async close() {
         this.version++;
         this.tab = undefined;
-        this.stopBrowser();
         this.deadline?.cancel();
         this.editor?.release();
-        await discard(this.doc);
+        await Promise.all([this.stopBrowser(), discard(this.doc)]);
     }
 
     render() {
@@ -211,8 +210,9 @@ export default class Inspector extends View {
     }
 
     stopBrowser() {
-        this.live?.surface.close();
+        const live = this.live;
         this.live = null;
+        return live?.surface.close();
     }
 
     /** @param {Mode} mode */

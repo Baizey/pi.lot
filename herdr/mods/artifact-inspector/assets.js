@@ -1,3 +1,10 @@
+// Limit the number of decoded image keys even if a filesystem watcher stalls.
+// A slot is unlinked after 12 frames, then has 8 frames to evict before reuse.
+/** @param {number} number */
+export function frameFile(number) {
+    return "frame-" + (number % 20) + ".jpg";
+}
+
 // Shared by the native picker and the offline Chromium response handler.
 export const assetTypes = new Map(Object.entries({
     css: "text/css", js: "text/javascript", mjs: "text/javascript",

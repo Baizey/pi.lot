@@ -1,26 +1,30 @@
 // Detached worker for a single inspector. The mod and this worker exchange only
 // files in a private random directory. No listener or debugging port.
-import { existsSync, readFileSync, renameSync, rmSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { openContent, PreviewError } from "./content.mjs";
+import { frameFile } from "./assets.js";
 
 const folder = process.cwd();
-if (!/^stream-[0-9a-f]{32}$/.test(basename(folder)) || basename(dirname(folder)) !== "artifact-inspector"
-    || process.env.TMPDIR !== folder) throw new Error("Launch with browser.py");
+if (!/^stream-[0-9a-f]{32}$/.test(basename(folder)) || basename(dirname(folder)) !== "browser"
+    || process.env.HERDR_PREVIEW_DIR !== folder) throw new Error("Launch with browser.py");
 const [library, executablePath, kind, path, ...assets] = process.argv.slice(2);
 const preferences = join(dirname(folder), "sound.json");
 
-// A fresh filename prevents Herdr's asynchronous image cache from displaying a
-// stale frame. Publish only after the entire JPEG exists. Keep a short tail for
-// in-flight native decodes and coalesce bursts without losing the last frame.
+// Herdr invalidates image keys under mods/, not data/. A separate private
+// asset directory (no manifest or JS) avoids reloading the inspector itself.
+const pictures = join(dirname(import.meta.dirname), basename(folder));
+mkdirSync(pictures, {mode: 0o700});
+
 class Frames {
     number = 0;
-    visible = false;
+    ready = 0;
     last = 0;
 
-    constructor(cdp) {
+    constructor(cdp, notify) {
         this.cdp = cdp;
+        this.notify = notify;
         cdp.on("Page.screencastFrame", event => {
             cdp.send("Page.screencastFrameAck", {sessionId: event.sessionId}).catch(() => {});
             if (!this.visible) return;
@@ -34,10 +38,16 @@ class Frames {
     publish() {
         this.timer = null;
         this.last = performance.now();
-        writeFileSync(`frame-${++this.number}.jpg`, Buffer.from(this.pending, "base64"));
+        const number = ++this.number;
+        writeFileSync(join(pictures, frameFile(number)), Buffer.from(this.pending, "base64"));
         this.pending = null;
-        if (this.number > 12) unlinkSync(`frame-${this.number - 12}.jpg`);
-        preview.publish();
+        if (number > 12) unlinkSync(join(pictures, frameFile(number - 12)));
+        // Herdr 0.1.21 batches asset invalidation for 80 ms. Drawing earlier
+        // evicts the on-screen frame and flashes a stale image mid-paint.
+        setTimeout(() => {
+            this.ready = number;
+            this.notify();
+        }, 100);
     }
 
     async show(visible) {
@@ -80,8 +90,8 @@ class Preview {
             this.page.on("crash", () => this.fail());
             this.page.on("close", () => this.fail());
             await this.page.setViewportSize(this.viewport);
-            this.frames = new Frames(await context.newCDPSession(this.page));
-            if (!this.hidden) await this.frames.show(true);
+            this.frames = new Frames(await context.newCDPSession(this.page), () => this.publish());
+            await this.frames.show(!this.hidden);
         } catch (error) {
             this.fail(error);
         }
@@ -104,7 +114,7 @@ class Preview {
 
     publish() {
         if (this.closing) return;
-        writeFileSync("next", JSON.stringify({frame: this.frames?.number ?? 0, time: Date.now(), error: this.error}));
+        writeFileSync("next", JSON.stringify({frame: this.frames?.ready ?? 0, time: Date.now(), error: this.error}));
         renameSync("next", "state");
     }
 
@@ -113,7 +123,14 @@ class Preview {
         while (!this.closing) {
             const name = `input-${this.index}`;
             if (!existsSync(name)) break;
-            const events = JSON.parse(readFileSync(name, "utf8"));
+            // A create event may precede the end of Herdr's write. Wait for
+            // the complete batch; malformed/abandoned writes expire with the lease.
+            let events;
+            try { events = JSON.parse(readFileSync(name, "utf8")); }
+            catch (error) {
+                if (error instanceof SyntaxError) break;
+                throw error;
+            }
             unlinkSync(name);
             this.index++;
             this.heartbeat = Date.now();
@@ -158,6 +175,7 @@ class Preview {
         clearInterval(this.check);
         clearInterval(this.pulse);
         const finish = () => {
+            rmSync(pictures, {recursive: true, force: true});
             rmSync(folder, {recursive: true, force: true});
             process.exit(0);
         };

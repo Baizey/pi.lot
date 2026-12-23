@@ -68,7 +68,7 @@ class Harness {
     storage = new Map();
     view = new Inspector();
     cx = {
-        notify() {}, spawn: fn => fn(this.cx), focus_handle: () => ({ focus() {} }),
+        notify() {}, spawn: fn => fn(this.cx), focus_handle: () => ({ focus() {}, release() {} }),
         timer: {
             after: (ms, fn) => this.timer = { ms, fire: () => fn(this.cx), cancel() { this.cancelled = true; } },
             every: () => ({ cancel() {} })
@@ -357,6 +357,50 @@ test("pinned video waits for Switch; reload retries; replacement and close stop 
     await app.view.close();
     assert.equal(close.mock.callCount(), 4);
     assert.equal(app.writes.length, 0);
+});
+
+test("stale renderer startup closes only its own session and releases its focus", async () => {
+    const session = "a".repeat(32);
+    let released = 0;
+    app.cx.focus_handle = () => ({ release() { released++; } });
+    const surface = new BrowserSurface("/demo.mp4", "video", [], "A", app.cx);
+    await surface.close();
+    app.browser("video", "/demo.mp4").resolve({code: 0, stdout: JSON.stringify({session})});
+    await tick();
+    await surface.close();
+    assert.equal(released, 1);
+    assert.deepEqual(app.writes, [{path: `/app/data/artifact-inspector/browser/stream-${session}/close`, text: ""}]);
+});
+
+test("hidden startup can wait for a frame; resume precedes the first input", async t => {
+    let now = 100000;
+    t.mock.method(Date, "now", () => now);
+    app.focus.tab = "B";
+    const surface = new BrowserSurface("/demo.mp4", "video", [], "A", app.cx);
+    app.browser("video", "/demo.mp4").resolve({code: 0, stdout: JSON.stringify({session: "b".repeat(32)})});
+    await tick();
+    assert.deepEqual(JSON.parse(app.writes[0].text), [["visible", false]]);
+    async function frame(n) {
+        await tick(); // The input write must complete before the state read.
+        app.requests.at(-1).resolve(JSON.stringify({frame: n, time: now}));
+        await tick();
+    }
+    await frame(0);
+    now += 30000;
+    surface.tick(app.cx); await frame(0);
+    assert.equal(surface.closed, false);
+    app.focus.tab = "A";
+    now += 300;
+    surface.tick(app.cx); await frame(4);
+    assert.equal(surface.frame, 4);
+    now += 300;
+    app.focus.tab = "B";
+    surface.tick(app.cx); await frame(4);
+    app.focus.tab = "A";
+    surface.send(["down", 0.3, 0.5], app.cx);
+    assert.deepEqual(JSON.parse(app.writes.at(-1).text), [["visible", true], ["down", 0.3, 0.5]]);
+    await surface.close();
+    assert.match(app.writes.at(-1).path, /\/close$/);
 });
 
 test("explicit image path goes to a fixed program; pan bounds and cache ownership survive races and close", async () => {

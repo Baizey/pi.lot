@@ -418,8 +418,8 @@ class NetworkSandboxRunner {
     commands: readonly string[],
     family?: "-4" | "-6",
   ): Promise<void> {
-    // ip selects the family for the whole batch. Without -force it stops on
-    // the first failed line and the worker stays blocked on its startup fd.
+    // Without -force, ip stops at the first failed line. The worker stays
+    // blocked on its startup fd until every batch and firewall step succeeds.
     await this.runNamespaceCommand(
       namespacePid,
       IP_PATH,
@@ -432,44 +432,24 @@ class NetworkSandboxRunner {
   private async configureNamespaceTopology(): Promise<void> {
     const gatewayPid = this.gatewayPid();
     const workerPid = this.workerPid();
-    await this.runIpBatch(gatewayPid, "configure gateway links and IPv4 address", [
+    // Use literal prefixes so ip can infer each address family in one
+    // batch per namespace. Policy rules below have no literal prefix and
+    // still require explicit, separate -4 and -6 invocations.
+    await this.runIpBatch(gatewayPid, "configure gateway links and addresses", [
       `link add ${GATEWAY_LINK} type veth peer name ${WORKER_LINK} netns ${workerPid}`,
       "link set lo up",
       `address add ${GATEWAY_IPV4_CIDR} dev ${GATEWAY_LINK}`,
+      `address add ${GATEWAY_IPV6_CIDR} dev ${GATEWAY_LINK} nodad`,
+      `link set ${GATEWAY_LINK} up`,
     ]);
-    await this.runNamespaceCommand(
-      gatewayPid,
-      IP_PATH,
-      ["-6", "address", "add", GATEWAY_IPV6_CIDR, "dev", GATEWAY_LINK, "nodad"],
-      "configure gateway IPv6 address",
-    );
-    await this.runNamespaceCommand(
-      gatewayPid,
-      IP_PATH,
-      ["link", "set", GATEWAY_LINK, "up"],
-      "enable gateway link",
-    );
-
-    await this.runIpBatch(workerPid, "configure worker loopback and IPv4 address", [
+    await this.runIpBatch(workerPid, "configure worker links, addresses and routes", [
       "link set lo up",
       `address add ${WORKER_IPV4_CIDR} dev ${WORKER_LINK}`,
-    ]);
-    await this.runNamespaceCommand(
-      workerPid,
-      IP_PATH,
-      ["-6", "address", "add", WORKER_IPV6_CIDR, "dev", WORKER_LINK, "nodad"],
-      "configure worker IPv6 address",
-    );
-    await this.runIpBatch(workerPid, "enable worker link and configure IPv4 route", [
+      `address add ${WORKER_IPV6_CIDR} dev ${WORKER_LINK} nodad`,
       `link set ${WORKER_LINK} up`,
-      `route add default via ${GATEWAY_IPV4} dev ${WORKER_LINK}`,
+      `route add 0.0.0.0/0 via ${GATEWAY_IPV4} dev ${WORKER_LINK}`,
+      `route add ::/0 via ${GATEWAY_IPV6} dev ${WORKER_LINK}`,
     ]);
-    await this.runNamespaceCommand(
-      workerPid,
-      IP_PATH,
-      ["-6", "route", "add", "default", "via", GATEWAY_IPV6, "dev", WORKER_LINK],
-      "configure worker IPv6 route",
-    );
   }
 
   private async configureGateway(tcpIngressPort: number): Promise<void> {

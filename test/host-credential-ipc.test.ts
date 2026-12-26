@@ -12,8 +12,9 @@ import {
     workerBindMountArguments,
 } from "../src/policy/network/worker/WorkerRuntimeResource.js";
 
-test("host credential IPC imports a live Unix socket from a configured environment variable", async () => {
+test("host credential IPC imports a live Unix socket from a configured environment variable", async (t) => {
     const runtimeDirectory = mkdtempSync(path.join(os.tmpdir(), "pilot-ipc-resource-test-"));
+    t.after(() => rmSync(runtimeDirectory, {recursive: true, force: true}));
     const socketPath = path.join(runtimeDirectory, "agent.sock");
     const server = createServer();
     await new Promise<void>((resolve, reject) => {
@@ -45,7 +46,6 @@ test("host credential IPC imports a live Unix socket from a configured environme
         ]);
     } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
-        rmSync(runtimeDirectory, {recursive: true, force: true});
     }
 });
 
@@ -78,7 +78,11 @@ test("Secret Service uses a filtered private D-Bus proxy", async () => {
         "--nofork",
         `--address=unix:path=${upstreamPath}`,
         "--print-address=1",
-    ], {stdio: ["ignore", "pipe", "pipe"]});
+    ], {
+        stdio: ["ignore", "pipe", "pipe"],
+        // Keep D-Bus activation directories inside the disposable fixture.
+        env: {...process.env, XDG_RUNTIME_DIR: runtimeDirectory},
+    });
     const resources: Awaited<ReturnType<typeof prepareHostCredentialIpc>> = [];
 
     try {

@@ -412,6 +412,47 @@ test("cancellation closes an in-flight upstream DNS request", async () => {
   }
 });
 
+test("a real failure on the last IPv6 route blocks the worker and allows a clean retry", async (t) => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), "pi-network-route-"));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const marker = path.join(cwd, "started");
+  const run = () => runNetworkSandboxedCommand({
+    command: ["/bin/bash", "-c", "printf started > started"],
+    cwd,
+    timeoutSeconds: 20,
+    decide: () => NetworkDecision.DENY,
+  });
+  const spawn = ManagedChildProcess.spawn;
+  const children: number[] = [];
+  let injected = false;
+  let released = false;
+  const intercept = t.mock.method(ManagedChildProcess, "spawn", (options: ManagedChildProcessOptions) => {
+    const child = spawn(options);
+    if (child.pid) children.push(child.pid);
+    const write = child.write.bind(child);
+    t.mock.method(child, "write", (fd: number, data: string | Uint8Array) => {
+      if (options.name === "network sandbox worker" && fd === 4) released = true;
+      // Run the real batch in the private worker namespace. Only the last
+      // operation references a missing device, after the IPv4 route succeeds.
+      if (options.name === "configure worker links, addresses and routes" && typeof data === "string") {
+        assert.ok(data.endsWith("route add ::/0 via fd42:7069::1 dev pi-work0\n"));
+        data = data.replace(/pi-work0\n$/, "pi-missing\n");
+        injected = true;
+      }
+      return write(fd, data);
+    });
+    return child;
+  });
+  await assert.rejects(run(), /configure worker links, addresses and routes failed: exit code [1-9].*pi-missing/s);
+  intercept.mock.restore();
+  assert.ok(injected);
+  assert.equal(released, false);
+  assert.equal(existsSync(marker), false);
+  assert.deepEqual(children.filter(pid => existsSync(`/proc/${pid}`)), []);
+  assert.equal((await run()).exitCode, 0);
+  assert.equal(readFileSync(marker, "utf8"), "started");
+});
+
 test("IPv4 transparent routing ignores inherited mark-based source validation", async (t) => {
   const spawn = ManagedChildProcess.spawn;
   let injected = false;

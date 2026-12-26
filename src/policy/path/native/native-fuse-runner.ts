@@ -156,14 +156,16 @@ export async function withNativeFuseFilesystem<T>(
     let removalError: unknown;
     bridge?.close();
     daemon?.beginShutdown();
-    if (mounted) {
+    if (daemon) {
         try {
-            await unmount(mountpoint);
+            // Cancellation can win the race with the ready byte after the
+            // kernel has already mounted the filesystem. An idle mounted
+            // daemon will not exit on its own. No worker ran before readiness.
+            if (mounted || await isMountedPath(mountpoint)) await unmount(mountpoint);
+            else daemon.terminate();
         } catch (error) {
             unmountError = error;
         }
-    }
-    if (daemon) {
         try {
             await stopDaemon(daemon);
         } catch (error) {

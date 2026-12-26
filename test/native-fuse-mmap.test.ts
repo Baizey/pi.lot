@@ -118,11 +118,16 @@ for (const brokered of [false, true]) {
     });
 
     test(`Go linker output reaches the host through writable mmap (broker=${brokered})`, {timeout: 180_000}, async (t) => {
-        if (spawnSync("go", ["version"], {encoding: "utf8"}).status !== 0) {
+        const directory = mkdtempSync(path.join(os.tmpdir(), "pilot-mmap-go-"));
+        t.after(() => rmSync(directory, {recursive: true, force: true}));
+        // Even "go version" may create local telemetry files in the user's home.
+        const env = {...process.env, XDG_CONFIG_HOME: path.join(directory, "config"),
+            GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GOENV: "off",
+            GOWORK: "off", GO111MODULE: "off", GOCACHE: path.join(directory, "go-cache")};
+        if (spawnSync("go", ["version"], {encoding: "utf8", env}).status !== 0) {
             t.skip("Go is required for the writable-mmap linker integration test");
             return;
         }
-        const directory = mkdtempSync(path.join(os.tmpdir(), "pilot-mmap-go-"));
         const target = path.join(directory, "hello");
         writeFileSync(path.join(directory, "main.go"), 'package main\nfunc main() { println("mapped linker output") }\n');
         const policy = runtime();
@@ -133,9 +138,7 @@ for (const brokered of [false, true]) {
         try {
             const result = await runNativeFuseSandboxedCommand({
                 command: ["go", "build", "-o", target, path.join(directory, "main.go")],
-                cwd: directory, policyView: view, sessionBroker: broker,
-                env: {...process.env, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GOENV: "off",
-                    GOWORK: "off", GO111MODULE: "off", GOCACHE: path.join(directory, "go-cache")},
+                cwd: directory, policyView: view, sessionBroker: broker, env,
                 timeoutSeconds: 150, onStderr: (data) => { stderr += data; },
             });
             assert.equal(result.exitCode, 0, stderr);
@@ -148,7 +151,6 @@ for (const brokered of [false, true]) {
             view.close();
             await broker?.close();
             policy.beginShutdown();
-            rmSync(directory, {recursive: true, force: true});
         }
     });
 }

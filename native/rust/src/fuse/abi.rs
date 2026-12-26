@@ -61,6 +61,9 @@ pub unsafe extern "C" fn pilot_fuse_init(
             ffi::FUSE_CAP_ATOMIC_O_TRUNC,
             ffi::FUSE_CAP_NO_OPEN_SUPPORT,
             ffi::FUSE_CAP_NO_OPENDIR_SUPPORT,
+            // Only type hints are supplied. Avoid unused per-entry PLUS records.
+            ffi::FUSE_CAP_READDIRPLUS_AUTO,
+            ffi::FUSE_CAP_READDIRPLUS,
         ] {
             // Use the public helper: changing want fields alone would bypass
             // libfuse's enclosing-session capability bookkeeping.

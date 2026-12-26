@@ -16,7 +16,8 @@ It is **mediation, not complete isolation**:
 ## Mediated boundaries
 
 - Direct `read`, `edit`, and `write` tool calls use the policy runtime.
-- Bash filesystem effects pass through a FUSE broker.
+- Bash runs with a FUSE root. Directory listings can include file types for visible entries whose metadata the broker can read without following links. FUSE does not populate the inode or attribute cache through `READDIRPLUS`.
+- In a provisioned single-tenant Linux guest, the [optional search backend](../experiments/kernel-read/README.md) can mount a policy-controlled, read-only kernel view over one configured input for literal grep and ripgrep commands. The module, root broker, operator-controlled parent directories and native client join the trusted computing base. An unprivileged compatibility walk checks mutable inputs before launch. The kernel enforces live read policy and lower-file permissions. A concurrent change can cause an error after launch. No command is replayed. Keep this backend in a disposable guest pending validation on other systems.
 - Bash DNS, TCP, UDP, supported HTTP/HTTPS, and recognized SSH/SMTP/ADB/WebSocket/gRPC and [service protocol](network-protocols.md) effects pass through the network gate. Application-protocol admission has the mode and channel boundaries described below.
 - `web_search`, `archive_list`, and `archive_fetch` use policy-checked host-side HTTP, not Bash's network gate. Archive tools are root-only; list/download POSTs require `web_write`.
 - Subagents have principal-specific policy state.

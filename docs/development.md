@@ -92,3 +92,5 @@ The pi.lot run also verifies mount cleanup. No model or provider is involved.
   and includes setup, output handling and teardown.
 
 The separate `scripts/benchmark-sandbox.ts` measures setup components without mounting.
+
+The [optional kernel search backend](../experiments/kernel-read/README.md) accelerates eligible Bash searches over frozen archives or mutable checkouts in a provisioned Linux guest. Normal builds and installs leave the kernel alone. The registered Bash tool uses FUSE when the service is absent or a call is ineligible. Mutable inputs are validated as the invoking user before each search. All accelerated views are read-only. Writable kernel views and executable mappings remain confined to the separate experiment. The guest comparison builds separate native executables for the baseline and this checkout and verifies the selected filesystem on every launch.

@@ -512,6 +512,9 @@ unsafe fn read_directory(state: &State, path: &CStr, c: &Call) -> Result<i32, i3
         }
     }
     let directory = handle.directory;
+    let dirfd = cvt(libc::dirfd(directory))?;
+    let mut metadata: libc::stat = std::mem::zeroed();
+    let mut hint: libc::stat = std::mem::zeroed();
     if c.offset == 0 {
         libc::rewinddir(directory);
     } else {
@@ -531,9 +534,24 @@ unsafe fn read_directory(state: &State, path: &CStr, c: &Call) -> Result<i32, i3
         if hidden_child == Some(name.to_bytes()) {
             continue;
         }
-        let offset = libc::telldir(directory);
-        if c.filler.ok_or(-libc::EINVAL)?(c.buffer, name.as_ptr(), std::ptr::null(), offset, 0) != 0
+        // A readable directory need not be searchable. Check each visible
+        // name against this stream after any handle replacement, without
+        // following links. Never populate the PLUS inode or attribute cache.
+        let attributes = if !matches!(name.to_bytes(), b"." | b"..")
+            && libc::fstatat(
+                dirfd,
+                name.as_ptr(),
+                &mut metadata,
+                libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+            ) == 0
         {
+            hint.st_mode = metadata.st_mode & libc::S_IFMT;
+            &hint as *const _
+        } else {
+            std::ptr::null()
+        };
+        let offset = libc::telldir(directory);
+        if c.filler.ok_or(-libc::EINVAL)?(c.buffer, name.as_ptr(), attributes, offset, 0) != 0 {
             return Ok(0);
         }
     }

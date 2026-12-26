@@ -16,7 +16,8 @@ static bool configuration_fields_preserved;
 static uint64_t forbidden_capabilities(void) {
     return FUSE_CAP_WRITEBACK_CACHE
         | FUSE_CAP_PASSTHROUGH | FUSE_CAP_ASYNC_DIO | FUSE_CAP_ATOMIC_O_TRUNC
-        | FUSE_CAP_NO_OPEN_SUPPORT | FUSE_CAP_NO_OPENDIR_SUPPORT;
+        | FUSE_CAP_NO_OPEN_SUPPORT | FUSE_CAP_NO_OPENDIR_SUPPORT
+        | FUSE_CAP_READDIRPLUS | FUSE_CAP_READDIRPLUS_AUTO;
 }
 
 static void *probe_init(struct fuse_conn_info *connection, struct fuse_config *configuration) {
@@ -25,7 +26,7 @@ static void *probe_init(struct fuse_conn_info *connection, struct fuse_config *c
     const uint64_t capabilities[] = {
         FUSE_CAP_DIRECT_IO_ALLOW_MMAP, FUSE_CAP_WRITEBACK_CACHE, FUSE_CAP_PASSTHROUGH,
         FUSE_CAP_ASYNC_DIO, FUSE_CAP_ATOMIC_O_TRUNC, FUSE_CAP_NO_OPEN_SUPPORT,
-        FUSE_CAP_NO_OPENDIR_SUPPORT,
+        FUSE_CAP_NO_OPENDIR_SUPPORT, FUSE_CAP_READDIRPLUS_AUTO, FUSE_CAP_READDIRPLUS,
     };
     for (size_t index = 0; index < sizeof(capabilities) / sizeof(capabilities[0]); index++) {
         fuse_set_feature_flag(connection, capabilities[index]);
@@ -114,7 +115,8 @@ static int probe_negotiation(char **argv, bool supported, struct pilot_fuse_stat
     }
 
     uint64_t forbidden_flags = FUSE_WRITEBACK_CACHE | FUSE_PASSTHROUGH
-        | FUSE_ASYNC_DIO | FUSE_ATOMIC_O_TRUNC | FUSE_NO_OPEN_SUPPORT | FUSE_NO_OPENDIR_SUPPORT;
+        | FUSE_ASYNC_DIO | FUSE_ATOMIC_O_TRUNC | FUSE_NO_OPEN_SUPPORT | FUSE_NO_OPENDIR_SUPPORT
+        | FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO;
     uint64_t offered = FUSE_INIT_EXT | FUSE_ASYNC_READ | FUSE_MAX_PAGES;
     if (supported) offered |= forbidden_flags | FUSE_DIRECT_IO_ALLOW_MMAP;
     struct {

@@ -4,6 +4,8 @@ import {BashTool} from "./tools/builtin/BashTool";
 import {EditTool} from "./tools/builtin/EditTool";
 import {ReadTool} from "./tools/builtin/ReadTool";
 import {WriteTool} from "./tools/builtin/WriteTool";
+import {PolicyCommand} from "./commands/PolicyCommand.js";
+import {PolicySlips} from "./policy/PolicySlips.js";
 import {PolicyDefaultsCommand} from "./commands/PolicyDefaultsCommand.js";
 import {SubagentDefaultsCommand} from "./commands/SubagentDefaultsCommand.js";
 import {DisplayCommand} from "./commands/DisplayCommand.js";
@@ -73,6 +75,7 @@ export class PilotExtension {
     private readonly memoryCommand: MemoryCommand;
     private readonly lookup: ReturnType<typeof memoryTool>;
     private readonly roles = new RoleLibrary();
+    private readonly policySlips = new PolicySlips();
     private readonly roleLookup = roleReadTool(this.roles, this.displayRows);
     private readonly serverCommand: ServerCommand;
     private readonly serverLifecycle: ServerSessionLifecycle;
@@ -148,6 +151,7 @@ export class PilotExtension {
         this.serverLifecycle.registerPreparation();
         for (const tool of this.builtinTools) tool.register();
         new PolicyDefaultsCommand(this.pi, runtimeProvider).register();
+        new PolicyCommand(this.pi, this.policySlips, () => runtimeProvider().policyRuntime).register();
         new SubagentDefaultsCommand(
             this.pi,
             () => this.subagentRuntime.defaults(),
@@ -205,6 +209,7 @@ export class PilotExtension {
             recordMainSessionIdentity(this.pi, ctx.sessionManager);
             this.serverLifecycle.captureSource(ctx);
             runtime = this.createSessionRuntime?.(ctx) ?? new PilotSessionRuntime(ctx, {
+                policySlips: this.policySlips,
                 onHumanPolicyWaitChange: (active) => humanWaits.setPolicyWaiting(active),
             });
             this.sessionRuntime = runtime;

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs, {realpathSync} from "node:fs";
-import type {ExtensionContext, ExtensionToolContext} from "@earendil-works/pi-coding-agent";
+import type {ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionToolContext} from "@earendil-works/pi-coding-agent";
+import {PolicyCommand} from "../src/commands/PolicyCommand.js";
+import {PolicySlips} from "../src/policy/PolicySlips.js";
 import {PolicyApprovalReviewSource, type AgentPolicyApprovalRequest, type ReviewerDecision} from "../src/policy/AgentPolicyDecisionFlow.js";
 import type {PolicyApprovalAuditRecord} from "../src/policy/PolicyApprovalAuditLog.js";
 import {PolicyDecisionFlow, type QueuedPolicyApproval} from "../src/policy/PolicyDecisionFlow.js";
@@ -15,7 +17,7 @@ import {scriptedPolicyApproval} from "./fixtures/QueuedPolicyApproval.js";
 const target = "/workspace/project/issue.txt";
 const access = PolicyAccessType.FS_READ;
 const question = "Is reading project issues part of the task?";
-const explanation = "Read issue fixtures for this repository only.";
+const slip = {name: "issues", text: "Read issue fixtures for this repository only."};
 
 function escalate(request: AgentPolicyApprovalRequest): ReviewerDecision {
     return {uri: request.uri, accessType: request.accessType, reason: question, lifetime: PolicyLifetime.ONCE, status: "ASK_USER"};
@@ -45,12 +47,14 @@ function dialogs(...answers: (string | undefined)[]) {
         return answers.shift();
     };
     const ctx = {mode: "rpc", hasUI: true, ui: {select: answer, input: answer}} as unknown as ExtensionContext;
-    const flow = new PolicyDecisionFlow({decisionFlows: new UiDecisionFlowManager(ctx)});
+    const slips = new PolicySlips();
+    slips.list = () => [slip];
+    const flow = new PolicyDecisionFlow({decisionFlows: new UiDecisionFlowManager(ctx), slips});
     return {flow, prompts};
 }
 
-test("explicit escalation applies once; only requester and descendants see the explanation", async () => {
-    const {flow, prompts} = dialogs(target, "Allow", "Once + guide this branch", explanation);
+test("explicit escalation uses a previewed slip once; only requester and descendants see the explanation", async () => {
+    const {flow, prompts} = dialogs(target, "Allow", "Once + guide this branch", "/issues", "Use this slip");
     const {runtime, run, requests, records, stored} = fixture(flow);
     runtime.registerPolicyPrincipal("lead", "root", []);
     runtime.registerPolicyPrincipal("peer", "root", []);
@@ -60,14 +64,15 @@ test("explicit escalation applies once; only requester and descendants see the e
     assert.equal(first.matchedLifetime, PolicyLifetime.ONCE);
     assert.equal(first.matchedStatus, PolicyResponse.ALLOWED);
     assert.ok(prompts.every(title => title.includes(question)));
+    assert.ok(prompts.at(-1)?.includes(slip.text));
     assert.equal(records.length, 1);
     assert.equal(records[0].route, "USER");
     assert.equal(records[0].requestId, requests[0].requestId);
-    assert.deepEqual(records[0].escalation, {question, guided: true});
+    assert.deepEqual(records[0].escalation, {question, guided: true, slip: "issues"});
     assert.deepEqual(stored, []);
     const [entry] = runtime.activeGuidance();
     assert.deepEqual(entry, {agentIdentifier: "lead", target, scope: target, accessType: access,
-        status: PolicyResponse.ALLOWED, reason: explanation});
+        status: PolicyResponse.ALLOWED, reason: slip.text, slip: "issues"});
     const seen: string[] = [];
     runtime.setAgentDecisionFlow({async askForPolicy(request) {
         if (request.reviewSource === PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM && request.guidance?.length) {
@@ -84,14 +89,16 @@ test("explicit escalation applies once; only requester and descendants see the e
     assert.deepEqual(runtime.activeGuidance(), []);
 });
 
-test("writing a denial requires a nonempty answer and never installs a session deny", async () => {
-    const {flow, prompts} = dialogs(target, "Deny", "Once + guide this branch", "  ", "Private workspace", target, "Allow", "Once", "One exception");
+test("declining a slip and writing a denial requires a nonempty answer and never installs a session deny", async () => {
+    const {flow, prompts} = dialogs(target, "Deny", "Once + guide this branch", "/issues", "Choose another reason",
+        "Write a reason", "  ", "Private workspace", target, "Allow", "Once", "One exception");
     const {runtime, run} = fixture(flow);
     assert.equal((await run()).matchedReason, "Private workspace");
     assert.ok(prompts.some(title => title.startsWith("Enter 1–")));
     assert.equal((await run()).matchedStatus, PolicyResponse.ALLOWED);
     assert.equal(runtime.activeGuidance().length, 1);
     assert.equal(runtime.activeGuidance()[0].status, PolicyResponse.DENIED);
+    assert.equal(runtime.activeGuidance()[0].slip, undefined);
     runtime.beginShutdown();
     assert.deepEqual(runtime.activeGuidance(), []);
     assert.deepEqual(fixture(flow).runtime.activeGuidance(), []);
@@ -99,7 +106,7 @@ test("writing a denial requires a nonempty answer and never installs a session d
 
 test("cancellation, fake shortcuts, blank and late answers never authorize or teach", async () => {
     for (const answers of [[], ["ALLOW_ALL_ONCE"], [target, "Allow", "This session", ""],
-        [target, "Allow", "Always on this computer"], [target, "Allow", "Once + guide this branch"]]) {
+        [target, "Allow", "Always on this computer"], [target, "Allow", "Once + guide this branch", "/issues"]]) {
         const {runtime, run, stored, records} = fixture(dialogs(...answers).flow);
         const result = await run();
         assert.equal(result.matchedStatus, PolicyResponse.DENIED);
@@ -118,7 +125,7 @@ test("a reviewer cannot choose human authority, grant a session from guidance, o
         assert.equal((await run()).resolutionSource, PolicyResolutionSource.SYSTEM);
         assert.deepEqual(prompts, []);
     }
-    const {flow, prompts} = dialogs(target, "Allow", "Once + guide this branch", "Read for this job");
+    const {flow, prompts} = dialogs(target, "Allow", "Once + guide this branch", "Write a reason", "Read for this job");
     const {run, runtime} = fixture(flow);
     await run();
     runtime.setAgentDecisionFlow({async askForPolicy(request) {
@@ -129,7 +136,7 @@ test("a reviewer cannot choose human authority, grant a session from guidance, o
     runtime.registerPolicyPrincipal("child", "root", []);
     runtime.setAgentDecisionFlow({async askForPolicy(request) { return escalate(request); }});
     assert.equal((await run("child")).matchedStatus, PolicyResponse.DENIED);
-    assert.equal(prompts.length, 4);
+    assert.equal(prompts.length, 5);
 });
 
 test("a changed fallback, task, abort or invalid choice at completion fails closed without guidance", async () => {
@@ -140,7 +147,7 @@ test("a changed fallback, task, abort or invalid choice at completion fails clos
             if (change === "context") runtime.updatePolicyPrincipalContext("root", {task: "different"});
             if (change === "abort") abort.abort();
             return {uri: change === "scope" ? "/other" : uri, accessType, status: PolicyResponse.ALLOWED,
-                lifetime: change === "duration" ? PolicyLifetime.LOCAL : PolicyLifetime.ONCE, reason: "Issue fixtures", guide: true};
+                lifetime: change === "duration" ? PolicyLifetime.LOCAL : PolicyLifetime.ONCE, reason: "Issue fixtures", guide: {}};
         }));
         const result = await runtime.beginToolCall("root")(target, access, abort.signal);
         assert.equal(result.resolutionSource, PolicyResolutionSource.SYSTEM);
@@ -150,7 +157,7 @@ test("a changed fallback, task, abort or invalid choice at completion fails clos
 });
 
 test("the structured tool escalates a network root even when the scope enum lacks its trailing slash", async () => {
-    const {flow, prompts} = dialogs("example.org", "Deny", "Once + guide this branch", "No external fetches");
+    const {flow, prompts} = dialogs("example.org", "Deny", "Once + guide this branch", "Write a reason", "No external fetches");
     const {runtime, records} = fixture(flow);
     runtime.setDefaultResponse(PolicyArea.web_read, PolicyFallbackResponse.ask_llm);
     const reviewer = new SubagentPolicyDecisionFlow({
@@ -197,13 +204,33 @@ test("cancelling an active escalation cannot turn into a concurrent session allo
     assert.deepEqual(runtime.activeGuidance(), []);
 });
 
+test("a slip edited during confirmation cannot authorize or silently substitute another reason", async () => {
+    let current = slip;
+    const answers = [target, "Allow", "Once + guide this branch", "/issues", "Use this slip"];
+    const ctx = {mode: "rpc", hasUI: true, ui: {select: async () => {
+        if (answers.length === 1) current = {...slip, text: "A different rationale"};
+        return answers.shift();
+    }}} as unknown as ExtensionContext;
+    const slips = new PolicySlips();
+    slips.list = () => [current];
+    const {runtime, run, records} = fixture(new PolicyDecisionFlow({decisionFlows: new UiDecisionFlowManager(ctx), slips}));
+    const result = await run();
+    assert.equal(result.matchedStatus, PolicyResponse.DENIED);
+    assert.match(result.matchedReason, /slip changed/);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].route, "USER");
+    assert.equal(records[0].outcome, "FAILED_CLOSED");
+    assert.deepEqual(records[0].escalation, {question, guided: false, slip: slip.name});
+    assert.deepEqual(runtime.activeGuidance(), []);
+});
+
 test("the guidance budget preserves complete entries and leaves ordinary approvals available", async () => {
     const reason = "界".repeat(2000);
     let full = false;
     const {run, runtime} = fixture(scriptedPolicyApproval((uri, accessType, _signal, ctx) => {
         full = !ctx?.escalation?.canGuide;
         return {uri, accessType, status: PolicyResponse.ALLOWED, lifetime: PolicyLifetime.ONCE,
-            reason, ...(!full && {guide: true})};
+            reason, ...(!full && {guide: {}})};
     }));
     for (let i = 0; i < 24 && !full; i++) assert.equal((await run()).matchedStatus, PolicyResponse.ALLOWED);
     assert.ok(full);
@@ -212,8 +239,26 @@ test("the guidance budget preserves complete entries and leaves ordinary approva
     assert.ok(Buffer.byteLength(JSON.stringify(entries, null, 2)) <= 32_000);
 });
 
+test("/policy shows the actual guidance snapshot and revokes only after confirmation", async () => {
+    const {runtime, run} = fixture(dialogs(target, "Allow", "Once + guide this branch", "/issues", "Use this slip").flow);
+    await run();
+    let command!: Parameters<ExtensionAPI["registerCommand"]>[1];
+    const pi = {registerCommand(_name: string, value: typeof command) { command = value; }} as ExtensionAPI;
+    new PolicyCommand(pi, new PolicySlips(), () => runtime).register();
+    for (const confirm of [false, true]) {
+        let preview = "";
+        await command.handler("", {mode: "rpc", hasUI: true, ui: {
+            select: async (_title: string, choices: string[]) => choices[0],
+            confirm: async (_title: string, detail: string) => { preview = detail; return confirm; },
+            notify() {},
+        }} as unknown as ExtensionCommandContext);
+        assert.ok(preview.includes(target) && preview.includes(slip.text));
+        assert.equal(runtime.activeGuidance().length, confirm ? 0 : 1);
+    }
+});
+
 test("removing guidance invalidates in-flight model decisions", async () => {
-    const {runtime, run} = fixture(dialogs(target, "Allow", "Once + guide this branch", explanation).flow);
+    const {runtime, run} = fixture(dialogs(target, "Allow", "Once + guide this branch", "/issues", "Use this slip").flow);
     runtime.registerPolicyPrincipal("worker", "root", []);
     await run("worker");
     runtime.setAgentDecisionFlow({async askForPolicy(request) {
@@ -225,7 +270,7 @@ test("removing guidance invalidates in-flight model decisions", async () => {
 });
 
 test("recycling a principal ID never restores a released agent's guidance", async () => {
-    const {runtime, run} = fixture(dialogs(target, "Allow", "Once + guide this branch", explanation).flow);
+    const {runtime, run} = fixture(dialogs(target, "Allow", "Once + guide this branch", "/issues", "Use this slip").flow);
     runtime.registerPolicyPrincipal("worker", "root", []);
     await run("worker");
     assert.equal(runtime.activeGuidance().length, 1);
@@ -398,7 +443,7 @@ test("an explicit human denial cannot be replaced by a concurrent model allow", 
             return {...escalate(request), status: PolicyResponse.ALLOWED, lifetime: PolicyLifetime.SESSION};
         }});
         assert.equal((await run()).matchedStatus, PolicyResponse.ALLOWED);
-        return {uri, accessType, status: PolicyResponse.DENIED, lifetime: PolicyLifetime.ONCE, reason: "No", guide: true};
+        return {uri, accessType, status: PolicyResponse.DENIED, lifetime: PolicyLifetime.ONCE, reason: "No", guide: {}};
     }));
     assert.equal((await run()).matchedStatus, PolicyResponse.DENIED);
     assert.equal(records[0].result.status, PolicyResponse.ALLOWED);
@@ -419,7 +464,7 @@ for (const phase of ["queued", "prompting"]) {
             if (!first && phase === "prompting") revoke();
             return resolution.complete({uri, accessType, status: PolicyResponse.ALLOWED,
                 lifetime: first ? PolicyLifetime.ONCE : PolicyLifetime.LOCAL, reason: "Read issues",
-                ...(first && {guide: true})});
+                ...(first && {guide: {}})});
         }});
         assert.equal((await run()).matchedStatus, PolicyResponse.ALLOWED);
         assert.equal((await run()).matchedStatus, PolicyResponse.DENIED);
@@ -453,7 +498,7 @@ test("queued escalations offer guidance according to capacity when the prompt op
         assert.equal(resolution.beforePrompt(), undefined);
         const guide = context?.escalation?.canGuide;
         return resolution.complete({uri, accessType, status: PolicyResponse.ALLOWED,
-            lifetime: PolicyLifetime.ONCE, reason: "Read issues", ...(guide && {guide: true})});
+            lifetime: PolicyLifetime.ONCE, reason: "Read issues", ...(guide && {guide: {}})});
     }});
     for (let i = 0; i < 23; i++) await run();
     lastSlot = true;

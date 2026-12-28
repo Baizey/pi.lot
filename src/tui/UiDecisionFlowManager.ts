@@ -3,6 +3,7 @@ import {wrapTextWithAnsi} from "@earendil-works/pi-tui";
 import {
     decisionDisplayText,
     decisionFieldLines,
+    formatUiDecisionFields,
     formatUiDecisionPrompt,
     type UiDecisionContext,
     type UiDecisionField,
@@ -331,6 +332,17 @@ function renderOptionTitle<T>(option: UiSelectDecisionOption<T>, state: Partial<
 
 function hasShortcutUi(ctx: ExtensionContext): ctx is ExtensionContext & {ui: ShortcutCustomUi} {
     return ctx.mode === "tui" && typeof (ctx.ui as {custom?: unknown} | undefined)?.custom === "function";
+}
+
+/** Keep the full details scrollable without enabling permission shortcuts. */
+export async function confirmWithDetails(
+    ctx: ExtensionContext, title: string, action: string, fields: readonly UiDecisionField[],
+): Promise<boolean> {
+    if (!hasShortcutUi(ctx)) {
+        return ctx.ui.confirm(title, formatUiDecisionFields(fields));
+    }
+    const choice = await shortcutSelect(ctx.ui, title, ["Cancel", action], {summary: fields, details: []}, false);
+    return choice === action;
 }
 
 async function shortcutSelect(

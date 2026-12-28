@@ -164,6 +164,7 @@ test("the production extension installs built-in overrides immediately but defer
     assert.ok(harness.registeredCommandNames.includes("display"));
     assert.ok(harness.registeredCommandNames.includes("sandboxing"));
     assert.ok(harness.registeredCommandNames.includes("persona"));
+    assert.ok(harness.registeredCommandNames.includes("policy"));
     assert.ok(harness.registeredCommandNames.includes("role"));
     assert.equal(harness.registeredCommandNames.includes("network-inspection"), false);
     assert.equal(harness.registeredCommandNames.includes("mmap"), false);

@@ -16,6 +16,7 @@ export type PolicyGuideline = Readonly<{
     scope: string;
     status: PolicyResponse;
     reason: string;
+    slip?: string;
 }>;
 
 // Keep complete precedents. Never silently evict an earlier restriction to make room for an allow.

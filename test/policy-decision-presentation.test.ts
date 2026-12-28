@@ -7,7 +7,7 @@ import {PolicyDecisionFlow} from "../src/policy/PolicyDecisionFlow.js";
 import {promptPolicyChoice} from "./fixtures/QueuedPolicyApproval.js";
 import {policyScopeHierarchy} from "../src/policy/PolicyScope.js";
 import {PolicyAccessType, PolicyLifetime, PolicyResponse} from "../src/policy/types.js";
-import {UiDecisionFlowManager, type UiDecision} from "../src/tui/UiDecisionFlowManager.js";
+import {confirmWithDetails, UiDecisionFlowManager, type UiDecision} from "../src/tui/UiDecisionFlowManager.js";
 import type {TextComponent} from "../src/tui/terminalText.js";
 
 type PromptFactory<T> = (
@@ -92,6 +92,28 @@ function key(component: TextComponent, input: string): void {
     assert.ok(component.handleInput);
     component.handleInput(input);
 }
+
+test("long guidance can be inspected before revocation and defaults to cancellation", async () => {
+    const harness = new PromptHarness();
+    harness.terminal.rows = 20;
+    const confirm = () => confirmWithDetails(harness.context, "Revoke guidance?", "Revoke", [
+        {label: "Reason", value: "A line\n".repeat(30) + "Final condition", multiline: true},
+    ]);
+    const cancel = confirm();
+    const first = await harness.prompt(0);
+    assert.match(plain(first), /› Cancel/);
+    key(first, "\r");
+    assert.equal(await cancel, false);
+    const result = confirm();
+    const view = await harness.prompt(1);
+    key(view, "\t");
+    for (let i = 0; i < 40; i++) key(view, "\x1b[B");
+    assert.match(plain(view), /Final condition/);
+    key(view, "\t");
+    key(view, "\x1b[B");
+    key(view, "\r");
+    assert.equal(await result, true);
+});
 
 test("escalations retain Tab review without one-key shortcuts and default to plain once", async () => {
     const harness = new PromptHarness();

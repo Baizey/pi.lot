@@ -4,6 +4,7 @@ import {PolicyDao} from "../storage/PolicyDao";
 import {SqliteDatabase} from "../storage/sqlite.js";
 import {UiDecisionFlowManager} from "../tui/UiDecisionFlowManager.js";
 import {UiDecisionFlowQueue} from "../tui/UiDecisionFlowQueue.js";
+import type {PolicySlips} from "../policy/PolicySlips.js";
 import {PolicyDecisionFlow} from "../policy/PolicyDecisionFlow";
 import {PolicyDefaultJsonStorage, PolicyDefaultJsonStorageInterface} from "../policy/defaults";
 import type {HostCredentialIpcOptions} from "../policy/network/ipc/HostCredentialIpc.js";
@@ -23,6 +24,7 @@ export type PilotSessionRuntimeOptions = {
     credentialIpcConfigStore?: HostCredentialIpcConfigStoreInterface;
     approvalAuditLog?: PolicyApprovalAuditLogInterface;
     approvalAuditDirectory?: string;
+    policySlips?: PolicySlips;
     /** Changes in whether the root UI is waiting for a human policy decision. No initial event or request data. */
     onHumanPolicyWaitChange?: (active: boolean) => void;
 };
@@ -65,7 +67,7 @@ export class PilotSessionRuntime implements PilotSessionRuntimeInterface {
                     if (kind === "permission") return onHumanPolicyWaitChange(active);
                 }),
             );
-            const pathDecisionFlow = new PolicyDecisionFlow({decisionFlows: uiManager});
+            const pathDecisionFlow = new PolicyDecisionFlow({decisionFlows: uiManager, slips: options.policySlips});
 
             const defaultsStore = options.policyDefaultsStore ?? new PolicyDefaultJsonStorage();
             const sessionIdentifier = ctx.sessionManager.getSessionId();

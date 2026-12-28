@@ -37,7 +37,7 @@ export type PolicyApprovalAuditRecord = {
         ancestry: PolicyApprovalAgentContext[];
     };
     routingOwner?: string;
-    escalation?: {question: string; guided: boolean};
+    escalation?: {question: string; guided: boolean; slip?: string};
     operation: {
         target: string;
         accessType: PolicyAccessType;

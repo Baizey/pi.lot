@@ -13,21 +13,23 @@ import {UiFlowShortcut} from "../tui/UiDecisionFlowManager";
 import type {UiDecisionContext, UiDecisionField} from "../tui/UiDecisionPrompt.js";
 import {policyScopeHierarchy, resolveUri} from "./PolicyScope.js";
 import {isPolicyReason, MAX_POLICY_REASON_LENGTH} from "./PolicyGuidance.js";
+import type {PolicySlip, PolicySlips} from "./PolicySlips.js";
 import type {PolicyApprovalRequestContext} from "./AgentPolicyDecisionFlow.js";
 
 export interface PolicyChoice extends PolicyStatus {
     uri: string;
     /** Only the queued human flow can attach reviewer guidance. */
-    guide?: boolean;
+    guide?: {slip?: string};
 }
 
 export type PolicyDecisionFlowOptions = {
     decisionFlows: UiDecisionFlowManager;
+    slips?: PolicySlips;
 };
 
 export type QueuedPolicyResolution = {
     beforePrompt: () => PolicyResult | undefined;
-    complete: (choice: PolicyChoice) => Promise<PolicyResult>;
+    complete: (choice: PolicyChoice, failure?: string) => Promise<PolicyResult>;
 };
 
 /**
@@ -50,6 +52,8 @@ type PolicyApproval = {
     status: PolicyResponse;
     usage: {lifetime: PolicyLifetime; guide?: boolean};
     reason?: string;
+    source?: PolicySlip | null;
+    confirmed?: boolean;
 };
 
 const LIFETIME_LABELS: Record<PolicyLifetime, string> = {
@@ -84,6 +88,18 @@ export class PolicyDecisionFlow implements QueuedPolicyApproval {
         const complete = (approval: PolicyApproval | UiFlowShortcut): Promise<PolicyResult> => {
             completion ??= Promise.resolve().then(() => {
                 const choice = this.policyChoice(approval, uri, accessType, !!requestContext?.escalation);
+                const name = choice.guide?.slip;
+                if (name) {
+                    let current: PolicySlip | undefined;
+                    try {
+                        current = this.options.slips?.list().find(slip => slip.name === name);
+                    } catch {
+                        return resolution.complete(choice, "Unable to verify the selected policy slip.");
+                    }
+                    if (current?.text !== choice.reason) {
+                        return resolution.complete(choice, "Selected policy slip changed during approval. Review the current slip and retry.");
+                    }
+                }
                 return resolution.complete(choice);
             });
             return completion;
@@ -123,15 +139,28 @@ export class PolicyDecisionFlow implements QueuedPolicyApproval {
         const policyKind = isFilesystemAccess(accessType) ? "Path" : "Network";
         const escalation = requestContext?.escalation;
         const steps = escalation ? 4 : 3;
+        let slips: readonly PolicySlip[] = [];
+        let slipError = false;
+        const loadSlips = () => {
+            if (!escalation?.canGuide || !this.options.slips) return;
+            try {
+                slips = this.options.slips.list();
+            } catch {
+                // A broken local library must not prevent a manual response.
+                slipError = true;
+            }
+        };
         const requestingAgent = requestContext?.ancestry.find((agent) => (
             agent.agentIdentifier === requestContext.requestingAgentIdentifier
         ));
         const context = (state: Partial<PolicyApproval>): UiDecisionContext => ({
             summary: [
+                ...(state.source ? [{label: "Slip", value: state.source.text, multiline: true, essential: true}] : []),
                 {label: "Access", value: ACCESS_LABELS[accessType] ?? accessType, essential: true},
                 {label: "Target", value: evaluatedPath, essential: true},
                 ...(escalation ? [{label: "Reviewer", value: escalation.question, essential: true}] : []),
-                ...(escalation && !escalation.canGuide ? [{label: "Guidance", value: "Full"}] : []),
+                ...(escalation && !escalation.canGuide ? [{label: "Guidance", value: "Full · remove entries in /policy"}] : []),
+                ...(slipError ? [{label: "Slips", value: "Library unavailable · enter a reason manually"}] : []),
                 ...(escalation && state.usage ? [{
                     label: "Lifetime",
                     value: state.usage.guide ? `Once + guide ${requestContext.requestingAgentIdentifier} and descendants`
@@ -176,7 +205,30 @@ export class PolicyDecisionFlow implements QueuedPolicyApproval {
                 key: "usage",
                 title: `${policyKind} policy lifetime · 3/${steps}`,
                 context,
-                options: () => this.usageOptions(accessType, escalation),
+                options: () => {
+                    loadSlips();
+                    return this.usageOptions(accessType, escalation, slips.length > 0);
+                },
+            },
+            source: {
+                type: "select",
+                key: "source",
+                title: "Guide this branch",
+                context,
+                options: () => [
+                    {title: "Write a reason", value: null, next: "reason"},
+                    ...slips.map(slip => ({title: `/${slip.name}`, value: slip, next: "confirmed" as const})),
+                ],
+            },
+            confirmed: {
+                type: "select",
+                key: "confirmed",
+                title: state => `Use /${state.source?.name} for this branch?`,
+                context,
+                options: [
+                    {title: "Use this slip", value: true, next: null},
+                    {title: "Choose another reason", value: false, next: "source"},
+                ],
             },
             reason: {
                 type: "input",
@@ -200,6 +252,7 @@ export class PolicyDecisionFlow implements QueuedPolicyApproval {
     private usageOptions(
         accessType: PolicyAccessType,
         escalation: PolicyApprovalRequestContext["escalation"],
+        hasSlips: boolean,
     ): UiSelectDecisionOption<PolicyApproval>[] {
         const options = userPolicyLifetimes(accessType).map<UiSelectDecisionOption<PolicyApproval>>(lifetime => ({
             title: LIFETIME_LABELS[lifetime],
@@ -210,7 +263,7 @@ export class PolicyDecisionFlow implements QueuedPolicyApproval {
             options.splice(1, 0, {
                 title: "Once + guide this branch",
                 value: {lifetime: PolicyLifetime.ONCE, guide: true},
-                next: "reason",
+                next: hasSlips ? "source" : "reason",
             });
         }
         return options;
@@ -223,14 +276,15 @@ export class PolicyDecisionFlow implements QueuedPolicyApproval {
         escalated: boolean,
     ): PolicyChoice {
         const resolved = this.resolveShortcut(approval, evaluatedPath, accessType);
-        const reason = resolved.reason;
+        const slip = resolved.confirmed ? resolved.source : undefined;
+        const reason = slip?.text ?? resolved.reason;
         return {
             uri: resolved.scope,
             accessType,
             lifetime: resolved.usage.lifetime,
             status: resolved.status,
             reason: escalated ? reason ?? "" : reason || this.defaultReason(resolved.status, accessType),
-            ...(resolved.usage.guide && {guide: true}),
+            ...(resolved.usage.guide && {guide: {slip: slip?.name}}),
         };
     }
 

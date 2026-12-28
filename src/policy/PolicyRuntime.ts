@@ -960,6 +960,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
             ...(context.escalation && {escalation: {
                 question: context.escalation.question,
                 guided: outcome === "DECIDED" && !!choice.guide,
+                slip: choice.guide?.slip,
             }}),
             outcome,
             requester: {
@@ -1067,11 +1068,16 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
             && (!escalation || this.guidance.retains(escalation.request.guidance));
         let promptStarted = false;
         if (escalation) requestContext.escalation = {question: escalation.decision.reason.trim(), canGuide: false};
-        const complete = async (choice: PolicyChoice) => {
+        const complete = async (choice: PolicyChoice, failure?: string) => {
             deadline.expireIfOverdue();
             if (escalation && !promptStarted) {
                 const result = failedClosedResult(uri, accessType, userApprovalInactiveReason(signal));
                 this.auditStructuredApproval(escalation.request, escalation.decision, result, "FAILED_CLOSED");
+                return result;
+            }
+            if (failure) {
+                const result = failedClosedResult(uri, accessType, failure);
+                this.auditUserApproval(requestContext, uri, accessType, choice, result, "FAILED_CLOSED");
                 return result;
             }
             return this.completeUserApproval(
@@ -1246,6 +1252,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
                 scope: choice.uri,
                 status: choice.status,
                 reason: choice.reason,
+                slip: choice.guide.slip,
             });
         }
 

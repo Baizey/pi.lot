@@ -1,4 +1,5 @@
 import type {ThemeColor} from "../Color.js";
+import type {ToolDisplayMode} from "./ToolDisplayMode.js";
 
 export enum ToolArgumentLayout {
     INLINE = "inline",
@@ -35,6 +36,8 @@ export type ToolArgumentPresentation<TArgs extends object> = {
 };
 
 export type ToolResultPresentation = {
+    /** Show a completed answer like thinking, even in Compact. Undefined keeps ordinary tool rendering. */
+    inlineAnswer?: (text: string, mode: ToolDisplayMode) => string | undefined;
     direction?: ToolTextDirection;
     color?: ThemeColor | ((line: string) => ThemeColor);
     previewLines?: number;

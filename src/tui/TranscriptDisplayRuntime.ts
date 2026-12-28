@@ -13,13 +13,12 @@ import {AssistantThinkingRows, type ThinkingRun} from "./AssistantThinkingRows.j
 import {ThemeColor} from "./Color.js";
 import {renderLineFactory} from "./terminalText.js";
 import {ToolCallSpinner} from "./tool/ToolCallSpinner.js";
-import {ToolDisplayMode} from "./tool/ToolDisplayMode.js";
+import {THINKING_PREVIEW_LINES, ToolDisplayMode} from "./tool/ToolDisplayMode.js";
 import {ToolDisplayModes} from "./tool/ToolDisplayModes.js";
 import {ToolDisplayRows} from "./tool/ToolDisplayRows.js";
 import {ToolPresentationRenderer} from "./tool/ToolPresentationRenderer.js";
 
 const RECENT_FINISHED_LIMIT = 5;
-const THINKING_PREVIEW_LINES = 12;
 
 type AssistantMessage = Parameters<AssistantMessageComponent["updateContent"]>[0];
 type Decoration = {

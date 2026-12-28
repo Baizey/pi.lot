@@ -103,6 +103,8 @@ Children retain native codemode input: raw JavaScript where supported, otherwise
 
 Conversation retains compact headers for the five most recently finished tool/thinking items; active items do not consume that window. Finished tool text and internal summaries are hidden. Image attachments stay in the transcript in every view, even after their tool header drops out. Pi sizes images to fit the terminal; when the current terminal mode does not support inline graphics or images are disabled, Pilot keeps an attachment notice visible. Preview/Conversation show the last 12 rendered rows of active thinking. Preview retains trailing command/script/file lines, while ranked search/archive previews retain leading results. Full still has display safety limits for tool text. **Display changes never truncate stored history or limit complete archival uploads.**
 
+The `memory` tool shows its answer in thinking style even in Compact. Preview shows the last 12 wrapped lines. Full adds cited page titles. Conversation keeps only the header.
+
 ## Archive and configuration
 
 All operational archive/configuration HTTP requires an authenticated stable **pi.server 0.5.x** version handshake. `/server login` stores credentials and enables automatic current-family departure archival, outside agent policy approval. It also wakes retained work; it does not backfill all history or enable configuration sync.

@@ -132,8 +132,9 @@ export class TranscriptDisplayRuntime {
                 });
                 if (!options.isPartial && this.modes.resolve(options.expanded) === ToolDisplayMode.HIDDEN) {
                     try {
-                        // Allow renderer cleanup, but never fall back to completed output on a render failure.
-                        result(value, options, theme, context);
+                        // Run cleanup for every renderer, but keep only validated inline answers.
+                        const component = result(value, options, theme, context);
+                        if (ToolPresentationRenderer.isConversationAnswer(component)) return component;
                     } catch {
                         // The finished-result projection remains empty even if native fallback would show text.
                     }
@@ -487,7 +488,6 @@ export class TranscriptDisplayRuntime {
         const render = component.render;
         let message: ThinkingMessage | undefined;
         let rows: AssistantThinkingRows | undefined;
-        let displayedRuns: ThinkingRun[] = [];
         let displayedText = false;
         let streaming = false;
         let active = true;
@@ -509,17 +509,15 @@ export class TranscriptDisplayRuntime {
             rows?.restore();
             update.call(component, source, streaming);
             displayedText = source.content.some((block) => block.type === "text" && !!block.text.trim());
-            if (active && message) {
-                displayedRuns = this.thinkingRuns(message, source);
-                for (const run of displayedRuns) {
-                    if (!message.streaming && !run.started) {
+            const runs = active && message ? this.thinkingRuns(message, source) : [];
+            if (runs.length) {
+                for (const run of runs) {
+                    if (!message?.streaming && !run.started) {
                         run.started = true;
                         this.finishCompletion(run, false);
                     }
                 }
-            }
-            if (active && displayedRuns.length) {
-                rows = new AssistantThinkingRows(component, source, displayedRuns,
+                rows = new AssistantThinkingRows(component, source, runs,
                     (partial, width) => this.renderThinkingLabel(partial, width),
                     (lines, width) => this.renderThinkingTail(lines, width),
                     (run) => this.recentFinished.has(run));
@@ -530,8 +528,8 @@ export class TranscriptDisplayRuntime {
         component.updateContent = decoratedUpdate;
         component.invalidate();
         return {
-            thinkingRuns: () => displayedRuns,
-            contentActive: () => !!message?.streaming && (displayedText || displayedRuns.some((run) => run.active)),
+            thinkingRuns: () => rows?.visibleRuns ?? [],
+            contentActive: () => !!message?.streaming && (displayedText || !!rows?.visibleRuns.some((run) => run.active)),
             refresh: () => {
                 // Traverse native regions before the final Conversation projection so
                 // the first Ctrl+O Preview frame already has tail decorators installed.

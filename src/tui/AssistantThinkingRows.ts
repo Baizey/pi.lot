@@ -12,6 +12,7 @@ type ContentRow = {component: Component; gap: Spacer; run?: ThinkingRun};
 
 /** Pi public-child adapter; native messages and thinking visibility overrides stay untouched. */
 export class AssistantThinkingRows {
+    readonly visibleRuns: ThinkingRun[] = [];
     private readonly content: Container;
     private readonly nativeChildren: Component[];
     private readonly rows: ContentRow[] = [];
@@ -59,13 +60,15 @@ export class AssistantThinkingRows {
                     needsGap = true;
                 }
                 const row: Component = {
-                    render: (width) => !this.active ? native?.render(width) ?? [] : run.active
-                        ? native ? this.renderTail(native.render(width), width) : this.label(true, width)
-                        : this.label(false, width),
+                    render: (width) => {
+                        if (!this.active) return native?.render(width) ?? [];
+                        return native ? this.renderTail(native.render(width), width) : this.label(run.active, width);
+                    },
                     invalidate: () => native?.invalidate(),
                     // Native Pi's thinking handler toggles the entire run, not an individual Markdown row.
-                    handleMouse: (event) => !this.active || run.active ? native?.handleMouse?.(event) : undefined,
+                    handleMouse: (event) => native?.handleMouse?.(event),
                 };
+                this.visibleRuns.push(run);
                 this.rows.push({component: row, gap: new Spacer(1), run});
             } else {
                 index++;

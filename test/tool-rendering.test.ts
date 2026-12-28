@@ -432,7 +432,7 @@ test("memory shows the librarian reply as an inline aside, with sources only in 
     assert.deepEqual(view(), [header, ...answer.split("\n"), "Sources: Project · UI"]);
     assert.doesNotMatch(component.render(80).join(""), /\x1b\[8m/);
     rows.modes.setViews(ToolDisplayMode.HIDDEN, ToolDisplayMode.HIDDEN);
-    assert.deepEqual(view(), [header]);
+    assert.deepEqual(view(), [header, "... (2 earlier lines)", ...answer.split("\n").slice(-12)]);
 });
 
 test("memory wraps and sanitizes decoded answers without treating errors or old text as replies", (t) => {

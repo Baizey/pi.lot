@@ -3,7 +3,7 @@ import {
     DEFAULT_MAX_LINES,
     type Theme,
 } from "@earendil-works/pi-coding-agent";
-import {wrapTextWithAnsi} from "@earendil-works/pi-tui";
+import {wrapTextWithAnsi, type Component} from "@earendil-works/pi-tui";
 import {ThemeColor} from "../Color.js";
 import {renderLineFactory, sanitizeTerminalLine} from "../terminalText.js";
 import type {TextComponent} from "../terminalText.js";
@@ -53,6 +53,13 @@ type TextWindowRow =
     | {kind: "characters-omitted"};
 
 export class ToolPresentationRenderer<TArgs extends object> {
+    // Only validated inline answers may pass the transcript's completed-result filter.
+    private static readonly conversationAnswers = new WeakSet<Component>();
+
+    static isConversationAnswer(component: Component): boolean {
+        return this.conversationAnswers.has(component);
+    }
+
     private readonly consumedKeysByOwner = new Map<string, string[]>();
 
     constructor(
@@ -100,17 +107,16 @@ export class ToolPresentationRenderer<TArgs extends object> {
         options: ToolResultRenderOptions,
         mode: ToolDisplayMode,
     ): TextComponent {
-        const resultMode = mode === ToolDisplayMode.HIDDEN && options.isPartial ? ToolDisplayMode.TRUNCATED : mode;
+        const resultMode = mode === ToolDisplayMode.HIDDEN ? ToolDisplayMode.TRUNCATED : mode;
+        const answerOnly = mode === ToolDisplayMode.MINIMAL || (mode === ToolDisplayMode.HIDDEN && !options.isPartial);
         const presentation = this.presentation.result ?? {};
         const inlineAnswer = options.isPartial || options.isError ? undefined : presentation.inlineAnswer;
-        if (resultMode === ToolDisplayMode.HIDDEN || (resultMode === ToolDisplayMode.MINIMAL && !inlineAnswer)) {
-            return renderLineFactory(() => []);
-        }
+        if (answerOnly && !inlineAnswer) return renderLineFactory(() => []);
         const text = collectResultText(result);
         const answer = inlineAnswer?.(text, resultMode);
-        if (!text || (resultMode === ToolDisplayMode.MINIMAL && answer === undefined)) return renderLineFactory(() => []);
+        if (!text || (answerOnly && answer === undefined)) return renderLineFactory(() => []);
 
-        return renderLineFactory((width) => {
+        const component = renderLineFactory((width) => {
             const rows = selectTextRows(answer ?? text, {
                 mode: resultMode === ToolDisplayMode.MINIMAL ? ToolDisplayMode.FULL : resultMode,
                 direction: presentation.direction ?? ToolTextDirection.TAIL,
@@ -127,6 +133,8 @@ export class ToolPresentationRenderer<TArgs extends object> {
                 return this.textRow(row, theme, this.resultRowColor(row, presentation, options));
             })];
         }, options.outputPad);
+        if (mode === ToolDisplayMode.HIDDEN && answer !== undefined) ToolPresentationRenderer.conversationAnswers.add(component);
+        return component;
     }
 
     private toolCallLines(

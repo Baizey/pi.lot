@@ -17,6 +17,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {Container, getCapabilities, Image, MouseRegion, setCapabilities, Text, TuiAltScreen, TuiMainScreen, type Terminal, type TUI} from "@earendil-works/pi-tui";
 import {createChatViewport} from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js";
+import {memoryTool} from "../src/memory/Librarian.js";
 import {ReadTool} from "../src/tools/builtin/ReadTool.js";
 import {TranscriptDisplayRuntime} from "../src/tui/TranscriptDisplayRuntime.js";
 import {ToolDisplayMode} from "../src/tui/tool/ToolDisplayMode.js";
@@ -27,7 +28,7 @@ type AssistantMessage = Parameters<AssistantMessageComponent["updateContent"]>[0
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jp9sAAAAASUVORK5CYII=";
 initTheme("dark");
 
-test("Conversation previews active thinking and retains its compact completion on either slot", (t) => {
+test("Conversation retains the active thinking preview after completion on either slot", (t) => {
     for (const expanded of [false, true]) {
         const harness = createHarness();
         t.after(() => harness.close());
@@ -45,12 +46,12 @@ test("Conversation previews active thinking and retains its compact completion o
         assert.doesNotMatch(view(), /live thought 1(?:\s|$)/);
         const completed = {...source, stopReason: "stop" as const};
         component.updateContent(completed, false);
-        assert.match(view(), /Thinking/);
-        assert.doesNotMatch(view(), /live thought|earlier lines/);
+        assert.match(view(), /18 earlier lines/);
+        assert.match(view(), /live thought 30/);
         harness.expanded = !expanded;
         assert.match(view(), /live thought 1(?:\s|$)/, "Full still restores the complete native thinking content");
         harness.expanded = expanded;
-        assert.match(view(), /Thinking/);
+        assert.match(view(), /18 earlier lines/);
         assert.deepEqual(source, original);
     }
 });
@@ -73,14 +74,47 @@ test("thinking and top-level tools share one five-item completion window", (t) =
         calls.push(call);
     }
     const view = plain(harness.root.render(80));
-    assert.equal((view.match(/Thinking/g) ?? []).length, 2);
+    assert.deepEqual(view.match(/private thought \d/g), ["private thought 2", "private thought 3"]);
     assert.deepEqual(view.match(/read \| shared-\d/g), [1, 2, 3].map((index) => `read | shared-${index}`));
     assert.deepEqual(thoughts[0]!.render(80), []);
     assert.deepEqual(thoughts[1]!.render(80), []);
     assert.deepEqual(calls[0]!.render(80), []);
-    assert.doesNotMatch(view, /private thought|hidden result/);
+    assert.doesNotMatch(view, /hidden result/);
     harness.root.invalidate();
-    assert.equal((plain(harness.root.render(80)).match(/Thinking/g) ?? []).length, 2, "redraws cannot promote older thoughts");
+    assert.equal(plain(harness.root.render(80)), view, "redraws cannot promote older thoughts");
+});
+
+test("Conversation counts the memory header and answer once alongside retained thoughts and tools", (t) => {
+    const harness = createHarness();
+    t.after(() => harness.close());
+    const memory = memoryTool(() => assert.fail("render only"), () => {}, harness.rows);
+    const lookup = harness.tool("memory", "lookup", memory, {purpose: "Earlier decisions?"});
+    const answer = Array.from({length: 14}, (_, i) => `answer line ${i + 1}`).join("\n");
+    const text = JSON.stringify({outcome: "answered", answer, citations: ["Source title"]});
+    harness.root.addChild(lookup);
+    harness.endTool("lookup");
+    lookup.updateResult({content: [{type: "text", text}], isError: false});
+    const summary = assistant([{type: "thinking", thinking: "Visible summary"}]);
+    harness.endMessage(summary);
+    harness.root.addChild(new AssistantMessageComponent(summary));
+    const view = () => plain(harness.root.render(80));
+    const finish = (id: string) => {
+        const call = harness.read(id);
+        harness.root.addChild(call);
+        harness.endTool(id);
+        call.updateResult({content: [{type: "text", text: "ordinary output"}], isError: false});
+    };
+    for (const id of ["one", "two", "three"]) finish(id);
+    assert.match(view(), /memory \| Earlier decisions\?/);
+    assert.match(view(), /2 earlier lines/);
+    assert.match(view(), /answer line 14/);
+    assert.match(view(), /Visible summary/);
+    assert.doesNotMatch(view(), /ordinary output|Source title|answer line 1\b/);
+    finish("four");
+    assert.doesNotMatch(view(), /memory|answer line|earlier lines/);
+    assert.match(view(), /Visible summary/);
+    finish("five");
+    assert.doesNotMatch(view(), /Visible summary/);
 });
 
 test("empty provider thinking shows an active label and completes before subsequent text and tools", (t) => {
@@ -128,8 +162,7 @@ test("active thinking does not consume the shared completed window", (t) => {
     assert.match(view(), /active reasoning/);
     component.updateContent({...source, stopReason: "stop"}, false);
     assert.equal(view().match(/read \| before-thinking-/g)?.length, 4);
-    assert.match(view(), /Thinking/);
-    assert.doesNotMatch(view(), /active reasoning/);
+    assert.match(view(), /active reasoning/);
     assert.deepEqual(calls[0]!.render(80), []);
 });
 
@@ -175,17 +208,16 @@ test("adjacent provider thinking blocks resume one run while text-separated runs
     assert.match(view(), /continued thinking/);
     assert.doesNotMatch(view(), /Thinking/, "resuming a native run removes its former compact completion");
     harness.updateMessage(adjacent, {type: "thinking_end", contentIndex: 1, content: "", partial: adjacent});
-    assert.equal(view().match(/Thinking/g)?.length, 1, "two adjacent provider blocks still occupy one window entry");
+    assert.equal(view().match(/continued thinking/g)?.length, 1, "two adjacent provider blocks still occupy one window entry");
     const separated = {...adjacent, content: [...adjacent.content, {type: "text" as const, text: "Public explanation."},
         {type: "thinking" as const, thinking: "later thinking"}]};
     harness.updateMessage(separated, {type: "thinking_start", contentIndex: 3, partial: separated});
     component.updateContent(separated, true);
-    assert.equal(view().match(/Thinking/g)?.length, 1);
+    assert.equal(view().match(/continued thinking/g)?.length, 1);
     assert.match(view(), /later thinking/);
     assert.match(view(), /Public explanation/);
     harness.updateMessage(separated, {type: "thinking_end", contentIndex: 3, content: "", partial: separated});
-    assert.equal(view().match(/Thinking/g)?.length, 2);
-    assert.doesNotMatch(view(), /continued thinking|later thinking/);
+    assert.deepEqual(view().match(/(?:continued|later) thinking/g), ["continued thinking", "later thinking"]);
 });
 
 test("thinking identities survive entry persistence and cloned rebuilds even with identical messages and timestamps", (t) => {
@@ -197,10 +229,9 @@ test("thinking identities survive entry persistence and cloned rebuilds even wit
     for (const component of components) harness.root.addChild(component);
     const assertWindow = () => {
         const view = plain(harness.root.render(80));
-        assert.equal(view.match(/Thinking/g)?.length, 5);
+        assert.equal(view.match(/identical historical reasoning/g)?.length, 5);
         for (const component of components.slice(0, -5)) assert.deepEqual(component.render(80), []);
-        for (const component of components.slice(-5)) assert.equal(plain(component.render(80)).trim(), "Thinking");
-        assert.doesNotMatch(view, /historical reasoning/);
+        for (const component of components.slice(-5)) assert.equal(plain(component.render(80)).trim(), "identical historical reasoning");
     };
     assertWindow();
     const live = assistant([{type: "thinking", thinking: "identical historical reasoning"}], "pending");
@@ -229,7 +260,7 @@ test("thinking identities survive entry persistence and cloned rebuilds even wit
     assertWindow();
 });
 
-test("signature-only runs do not shift native thinking collapse preferences and completed headers ignore clicks", (t) => {
+test("signature-only rows stay inert and retained native thoughts still toggle on click", (t) => {
     const harness = createHarness();
     t.after(() => harness.close());
     const source = assistant([
@@ -254,7 +285,10 @@ test("signature-only runs do not shift native thinking collapse preferences and 
     assert.match(view(), /Custom label/);
     component.updateContent({...source, stopReason: "stop"}, false);
     view();
-    assert.equal(click(1)?.handled, undefined, "a compact completion cannot toggle invisible native content");
+    assert.equal(click(1)?.handled, undefined, "a signature-only row has no native content");
+    assert.equal(click(4)?.handled, true);
+    assert.match(view(), /18 earlier lines/);
+    assert.equal(click(4)?.handled, true);
     harness.expanded = true;
     assert.match(view(), /Custom label/);
     assert.doesNotMatch(view(), /visible thought/);
@@ -271,10 +305,9 @@ test("thinking eviction preserves native abort, error, and length-stop rows with
         const component = new AssistantMessageComponent(final);
         harness.root.addChild(component);
         const view = () => plain(harness.root.render(80));
-        assert.match(view(), /Thinking/);
+        assert.match(view(), /private unfinished reasoning/);
         const error = stopReason === "aborted" ? /Operation aborted/ : stopReason === "error" ? /Unknown error/ : /Response was truncated/;
         assert.match(view(), error);
-        assert.doesNotMatch(view(), /private unfinished reasoning/);
         for (let index = 0; index < 5; index++) {
             const call = harness.read(`${stopReason}-${index}`);
             harness.root.addChild(call);
@@ -287,7 +320,7 @@ test("thinking eviction preserves native abort, error, and length-stop rows with
     }
 });
 
-test("fullscreen Conversation previews thinking and evicts its compact completion from the shared window", (t) => {
+test("fullscreen Conversation previews thinking and evicts the retained preview from the shared window", (t) => {
     t.mock.timers.enable({apis: ["setInterval", "setTimeout"]});
     const root = new TuiAltScreen(new TestTui().terminal, false, undefined, {mouse: false});
     const harness = createHarness(root);
@@ -306,8 +339,8 @@ test("fullscreen Conversation previews thinking and evicts its compact completio
     component.updateContent(final, false);
     root.requestRender();
     root.renderNow();
-    assert.match(plain(root.getScreenLines()), /Thinking/);
-    assert.doesNotMatch(plain(root.getScreenLines()), /screen thought/);
+    assert.match(plain(root.getScreenLines()), /18 earlier lines/);
+    assert.match(plain(root.getScreenLines()), /screen thought 30/);
     for (let index = 0; index < 5; index++) {
         const call = harness.read(`screen-newer-${index}`);
         harness.root.addChild(call);
@@ -316,7 +349,7 @@ test("fullscreen Conversation previews thinking and evicts its compact completio
     }
     root.requestRender();
     root.renderNow();
-    assert.doesNotMatch(plain(root.getScreenLines()), /Thinking/);
+    assert.doesNotMatch(plain(root.getScreenLines()), /screen thought|earlier lines/);
     assert.match(plain(root.getScreenLines()), /Public final answer/);
 });
 
@@ -362,12 +395,12 @@ test("stale native invalidation cannot replace event-owned thinking completions"
     component.invalidate(); // Native UI has not received final yet.
     component.updateContent(final, false);
     const view = () => plain(harness.root.render(80));
-    assert.equal(view().match(/Thinking/g)?.length, 1);
+    assert.equal(view().match(/last private thought/g)?.length, 1);
     assert.deepEqual(view().match(/read \| before-final-thinking-\d/g),
         [1, 2, 3, 4].map((index) => `read | before-final-thinking-${index}`));
-    assert.doesNotMatch(view(), /first private thought|last private thought/);
+    assert.doesNotMatch(view(), /first private thought/);
     harness.root.invalidate();
-    assert.equal(view().match(/Thinking/g)?.length, 1);
+    assert.equal(view().match(/last private thought/g)?.length, 1);
 });
 
 test("delayed events from older output slots cannot complete a later active thinking run", (t) => {
@@ -399,7 +432,8 @@ test("delayed events from older output slots cannot complete a later active thin
         harness.updateMessage(source, {type: "thinking_delta", contentIndex: index, delta: "", partial: source});
         assert.match(view(), /current thought 30/);
         harness.updateMessage(source, {type: "thinking_end", contentIndex: index, content: "", partial: source});
-        assert.doesNotMatch(view(), /current thought|earlier lines/);
+        assert.match(view(), /18 earlier lines/);
+        assert.match(view(), /current thought 30/);
     }
 });
 
@@ -435,13 +469,13 @@ test("newly revealed older history cannot displace newer historical thinking or 
         thoughts.push(thought);
     }
     const view = () => plain(harness.root.render(80));
-    assert.equal(view().match(/Thinking/g)?.length, 2);
+    assert.equal(view().match(/historical \d/g)?.length, 2);
     const oldest = new AssistantMessageComponent({...assistant([{type: "thinking", thinking: "newly revealed oldest"}]), timestamp: -1});
     harness.root.children.unshift(oldest);
     const oldTool = harness.read("oldest-tool");
     oldTool.updateResult({content: [], isError: false});
     harness.root.children.unshift(oldTool);
-    assert.equal(view().match(/Thinking/g)?.length, 2);
+    assert.equal(view().match(/historical \d/g)?.length, 2);
     assert.deepEqual(oldest.render(80), []);
     assert.deepEqual(oldTool.render(80), []);
     assert.deepEqual(thoughts[0]!.render(80), []);
@@ -472,18 +506,19 @@ test("thinking lifecycle follows event cursors even when a shared partial alread
     assert.match(view(), /queued thought 30/);
     assert.doesNotMatch(view(), /Thinking\.\.\./, "the later thinking group has not started yet");
     harness.updateMessage(source, {type: "thinking_end", contentIndex: 0, content: "", partial: source});
-    assert.equal(view().match(/Thinking/g)?.length, 1);
+    assert.match(view(), /queued thought 30/);
     assert.equal(view().match(/read \| queued-prior-/g)?.length, 4);
     harness.updateMessage(source, {type: "thinking_start", contentIndex: 2, partial: source});
     assert.match(view(), /Thinking\.\.\./);
     assert.equal(view().match(/read \| queued-prior-/g)?.length, 4, "the active run does not consume the window");
     harness.updateMessage(source, {type: "thinking_end", contentIndex: 2, content: "", partial: source});
-    assert.equal(view().match(/Thinking/g)?.length, 2);
+    assert.equal(view().match(/Thinking/g)?.length, 1);
     assert.equal(view().match(/read \| queued-prior-/g)?.length, 3);
-    assert.doesNotMatch(view(), /Thinking\.\.\.|queued thought/);
+    assert.doesNotMatch(view(), /Thinking\.\.\./);
+    assert.match(view(), /queued thought 30/);
 });
 
-test("Conversation keeps completed thinking compact while preserving conversation and native preferences", (t) => {
+test("Conversation keeps native visibility preferences for completed thoughts and answers", (t) => {
     const harness = createHarness();
     t.after(() => harness.close());
     for (const collapsed of [false, true]) {
@@ -491,15 +526,15 @@ test("Conversation keeps completed thinking compact while preserving conversatio
         const original = structuredClone(source);
         const component = new AssistantMessageComponent(source, collapsed);
         harness.root.addChild(component);
-        assert.equal(plain(harness.root.render(80)).trim(), "Thinking");
+        assert.equal(plain(harness.root.render(80)).trim(), collapsed ? "Thinking..." : "private completed thought");
         component.invalidate();
         component.setOutputPad(2);
-        assert.equal(plain(component.render(80)).trim(), "Thinking");
+        assert.equal(plain(component.render(80)).trim(), collapsed ? "Thinking..." : "private completed thought");
         assert.deepEqual(source, original);
         harness.rows.modes.setViews(ToolDisplayMode.MINIMAL, ToolDisplayMode.FULL);
         assert.match(plain(component.render(80)), collapsed ? /Thinking\.\.\./ : /private completed thought/);
         harness.rows.modes.setViews(ToolDisplayMode.HIDDEN, ToolDisplayMode.FULL);
-        assert.equal(plain(component.render(80)).trim(), "Thinking");
+        assert.equal(plain(component.render(80)).trim(), collapsed ? "Thinking..." : "private completed thought");
         harness.root.removeChild(component);
         harness.root.render(80);
     }
@@ -509,12 +544,11 @@ test("Conversation keeps completed thinking compact while preserving conversatio
     ]);
     const component = new AssistantMessageComponent(source);
     harness.root.addChild(component);
-    assert.match(plain(harness.root.render(80)), /Thinking\s+The conversational answer\./);
-    assert.doesNotMatch(plain(component.render(80)), /private mixed thought/);
+    assert.match(plain(harness.root.render(80)), /private mixed thought\s+The conversational answer\./);
     assert.equal(source.content.length, 2);
 });
 
-test("Conversation collapses earlier thinking when speaking starts without changing native preferences or sources", (t) => {
+test("Conversation keeps a native collapsed thought collapsed when speaking starts", (t) => {
     const harness = createHarness();
     t.after(() => harness.close());
     const pending = assistant([{type: "thinking", thinking: "long private streaming thought"}], "pending");
@@ -530,8 +564,8 @@ test("Conversation collapses earlier thinking when speaking starts without chang
         {type: "text", text: "Here is the answer."},
     ], "pending");
     component.updateContent(response, true);
-    assert.match(plain(component.render(80)), /Thinking\s+Here is the answer\./);
-    assert.doesNotMatch(plain(component.render(80)), /completed private reasoning|Thinking\.\.\./);
+    assert.match(plain(component.render(80)), /Thinking\.\.\.\s+Here is the answer\./);
+    assert.doesNotMatch(plain(component.render(80)), /completed private reasoning/);
     component.updateContent({...response, stopReason: "stop"}, false);
     component.invalidate();
     harness.rows.modes.setViews(ToolDisplayMode.MINIMAL, ToolDisplayMode.FULL);
@@ -589,7 +623,9 @@ test("Preview follows the last twelve thinking rows without truncating assistant
         harness.rows.modes.setViews(ToolDisplayMode.MINIMAL, ToolDisplayMode.MINIMAL);
         assert.ok(view().includes("thought 1"), "Compact retains native thinking behavior");
         harness.rows.modes.setViews(ToolDisplayMode.HIDDEN, ToolDisplayMode.HIDDEN);
-        assert.equal(view().some((line) => line.includes("thought")), false);
+        assert.ok(view().includes("... (33 earlier lines)"));
+        assert.ok(view().includes("thought 45"));
+        assert.equal(view().includes("thought 1"), false);
         assert.ok(view().includes("answer 1"));
         assert.deepEqual(source, original);
         assert.deepEqual(grown, originalGrown);
@@ -688,6 +724,28 @@ test("empty native hidden-thinking labels omit runs and gaps without hiding answ
             assert.deepEqual(source, original);
         }
     }
+});
+
+test("omitted native thoughts do not evict visible Conversation rows", (t) => {
+    const harness = createHarness();
+    t.after(() => harness.close());
+    for (let i = 0; i < 5; i++) {
+        const call = harness.read(`prior-${i}`);
+        call.updateResult({content: [], isError: false});
+        harness.root.addChild(call);
+    }
+    const source = assistant([{type: "thinking", thinking: "Visible only when expanded"}]);
+    const component = new AssistantMessageComponent(source, true, undefined, "");
+    harness.root.addChild(component);
+    const view = () => plain(harness.root.render(80));
+    const initial = view();
+    assert.equal(initial.match(/read \| prior-/g)?.length, 5);
+    assert.doesNotMatch(initial, /Visible only/);
+    component.setHideThinkingBlock(false);
+    assert.doesNotMatch(view(), /prior-0/);
+    assert.match(view(), /Visible only/);
+    component.setHideThinkingBlock(true);
+    assert.equal(view(), initial);
 });
 
 test("empty thinking labels survive native visibility changes and streaming rebuilds", (t) => {
@@ -885,8 +943,8 @@ test("Conversation shows an animated working placeholder until tool headers or a
     assert.doesNotMatch(view(), /Working…/);
     second.updateResult({content: [], isError: true});
     thought.updateContent({...source, stopReason: "stop"}, false);
-    assert.match(view(), /Thinking/);
-    assert.match(view(), /Working…/, "compact thinking and finished tools do not suppress the next model request");
+    assert.match(view(), /private reasoning/);
+    assert.match(view(), /Working…/, "completed thinking and finished tools do not suppress the next model request");
 
     thought.updateContent(assistant([{type: "text", text: "The final answer."}], "pending"), true);
     assert.match(view(), /The final answer/);
@@ -1428,12 +1486,14 @@ test("fullscreen discovers new rows before drawing layout frames that bypass the
     const harness = createHarness(root);
     root.start();
     t.after(() => { root.stop({preserveScreen: true}); harness.close(); });
-    const thought = new AssistantMessageComponent(assistant([{type: "thinking", thinking: "must not flash in fullscreen"}]));
+    const thought = new AssistantMessageComponent(assistant([{type: "thinking",
+        thinking: Array.from({length: 14}, (_, i) => `fullscreen row ${i + 1}`).join("  \n")}]));
     harness.root.addChild(thought);
     root.requestRender();
     harness.startWork();
     root.renderNow();
-    assert.doesNotMatch(plain(root.getScreenLines()), /must not flash/);
+    assert.doesNotMatch(plain(root.getScreenLines()), /fullscreen row 1(?:\s|$)/);
+    assert.match(plain(root.getScreenLines()), /2 earlier lines/);
     assert.match(plain(root.getScreenLines()), /Working…/);
     const active = harness.read("fullscreen-active");
     harness.root.addChild(active);
@@ -1464,7 +1524,8 @@ test("fullscreen discovers new rows before drawing layout frames that bypass the
     active.setExpanded(true);
     root.requestRender();
     root.renderNow();
-    assert.match(plain(root.getScreenLines()), /must not flash/);
+    assert.match(plain(root.getScreenLines()), /fullscreen row 14/);
+    assert.match(plain(thought.render(80)), /fullscreen row 1(?:\s|$)/);
     assert.match(plain(root.getScreenLines()), /completed private output/);
 });
 
@@ -1525,7 +1586,7 @@ test("transcript projection survives a stable TUI facade replacing its renderer 
     const harness = createHarness(facade);
     t.after(() => harness.close());
     harness.root.addChild(new AssistantMessageComponent(assistant([{type: "thinking", thinking: "retained thought"}])));
-    assert.equal(plain(current.render(80)).trim(), "Thinking");
+    assert.equal(plain(current.render(80)).trim(), "retained thought");
     harness.startWork();
     assert.match(plain(current.render(80)), /Working…/);
     const sources = [...current.children];
@@ -1615,8 +1676,8 @@ function createHarness(root: TUI = new TestTui(), mode: ExtensionContext["mode"]
     runtime.startSession(context);
     runtime.attach(root);
     const read = new ReadTool(pi, () => assert.fail("rendering must not execute tools"), rows).toolDefinition();
-    const tool = (name: string, id: string, renderers: ToolRenderers | undefined) => (
-        new ToolExecutionComponent(name, id, {path: id}, {outputPad: 0}, resolver(name, () => renderers), root, process.cwd())
+    const tool = (name: string, id: string, renderers: ToolRenderers | undefined, args: Record<string, unknown> = {path: id}) => (
+        new ToolExecutionComponent(name, id, args, {outputPad: 0}, resolver(name, () => renderers), root, process.cwd())
     );
     return {
         root: transcript,

@@ -1,4 +1,4 @@
-import fs from "node:fs";
+import {JsonFile} from "../../../storage/JsonFile.js";
 import os from "node:os";
 import path from "node:path";
 import type {HostCredentialIpcOptions, HostCredentialUnixSocket} from "./HostCredentialIpc.js";
@@ -17,20 +17,8 @@ export class HostCredentialIpcConfigStore implements HostCredentialIpcConfigStor
     constructor(readonly file = defaultHostCredentialIpcConfigFile()) {}
 
     load(environment: NodeJS.ProcessEnv = process.env): HostCredentialIpcOptions {
-        if (!fs.existsSync(this.file)) return defaultHostCredentialIpcOptions();
-
-        let value: unknown;
-        try {
-            value = JSON.parse(fs.readFileSync(this.file, "utf8"));
-        } catch (error) {
-            throw new Error(`Unable to read credential IPC configuration from ${this.file}.`, {cause: error});
-        }
-
-        try {
-            return parseConfig(value, environment);
-        } catch (error) {
-            throw new Error(`Invalid credential IPC configuration in ${this.file}.`, {cause: error});
-        }
+        return new JsonFile(this.file, "credential IPC configuration",
+            value => parseConfig(value, environment), defaultHostCredentialIpcOptions).load();
     }
 }
 

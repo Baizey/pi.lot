@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import {JsonDefaultsFile} from "../../storage/JsonDefaultsFile.js";
+import {JsonFile} from "../../storage/JsonFile.js";
 import {ToolDisplayMode, type ToolDisplayViews} from "./ToolDisplayMode.js";
 import {ToolDisplayModes} from "./ToolDisplayModes.js";
 
@@ -14,23 +14,9 @@ export interface DisplayDefaultsStore {
     save(views: ToolDisplayViews): void;
 }
 
-export class DisplayDefaultsJsonStore implements DisplayDefaultsStore {
-    readonly file: string;
-    private readonly defaultsFile: JsonDefaultsFile<ToolDisplayViews>;
-
+export class DisplayDefaultsJsonStore extends JsonFile<ToolDisplayViews> implements DisplayDefaultsStore {
     constructor(filename = "display-defaults", directory = path.join(os.homedir(), ".pilot")) {
-        this.file = path.join(directory, `${filename}.json`);
-        this.defaultsFile = new JsonDefaultsFile(
-            this.file, "display defaults", parseDisplayDefaults, () => ({...initialDisplayDefaults}),
-        );
-    }
-
-    load(): ToolDisplayViews {
-        return this.defaultsFile.load();
-    }
-
-    save(views: ToolDisplayViews): void {
-        this.defaultsFile.save(views);
+        super(path.join(directory, `${filename}.json`), "display defaults", parseDisplayDefaults, () => ({...initialDisplayDefaults}));
     }
 }
 

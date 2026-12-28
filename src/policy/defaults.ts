@@ -1,5 +1,5 @@
 import {POLICY_AREAS, PolicyArea, PolicyFallbackResponse} from "./types.js";
-import {JsonDefaultsFile} from "../storage/JsonDefaultsFile.js";
+import {JsonFile} from "../storage/JsonFile.js";
 import path from "node:path";
 import os from "node:os";
 
@@ -87,30 +87,13 @@ export interface PolicyDefaultJsonStorageInterface {
     save(defaults: ResponseDefaults): void;
 }
 
-export class PolicyDefaultJsonStorage implements PolicyDefaultJsonStorageInterface {
-    readonly file: string;
-    private readonly defaultsFile: JsonDefaultsFile<ResponseDefaults>;
-
-    constructor(
-        filename: string = "policy-defaults",
-        directory = path.join(os.homedir(), ".pilot")
-    ) {
-        // Keep the shared fallback frozen from the first store construction, as before.
+export class PolicyDefaultJsonStorage extends JsonFile<ResponseDefaults> implements PolicyDefaultJsonStorageInterface {
+    constructor(filename = "policy-defaults", directory = path.join(os.homedir(), ".pilot")) {
         Object.freeze(initialPolicyDefaults);
-        this.file = path.join(directory, `${filename}.json`);
-        this.defaultsFile = new JsonDefaultsFile(
-            this.file,
-            "policy defaults",
-            parsePolicyDefaults,
-            () => initialPolicyDefaults,
-        );
+        super(path.join(directory, `${filename}.json`), "policy defaults", parsePolicyDefaults, () => initialPolicyDefaults);
     }
 
-    load(): ResponseDefaults {
-        return this.defaultsFile.load();
-    }
-
-    save(defaults: ResponseDefaults): void {
-        this.defaultsFile.save(parsePolicyDefaults(defaults));
+    override save(defaults: ResponseDefaults, expected?: ResponseDefaults): void {
+        super.save(parsePolicyDefaults(defaults), expected);
     }
 }

@@ -249,6 +249,8 @@ export enum PolicyResponse {
     DENIED = "DENIED",
 }
 
+export const MAX_GLOBAL_POLICY_REASON_BYTES = 4_096;
+
 export enum PolicyLifetime {
     ONCE = "ONCE",
     SESSION = "SESSION",

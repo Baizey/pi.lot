@@ -956,6 +956,8 @@ test("the specialized approval subagent can decide only through its bounded stru
         reviewSource: PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM,
         policyArea: PolicyArea.fs_read,
         fallbackRevision: 3,
+        guidance: [{agentIdentifier: "child", accessType: PolicyAccessType.FS_READ,
+            target: "/workspace/a", scope: "/workspace/a", status: PolicyResponse.ALLOWED, reason: "Issue fixtures only"}],
         requestingAgentIdentifier: "child",
         approvingAgentIdentifier: "parent",
         ancestry: [
@@ -980,6 +982,8 @@ test("the specialized approval subagent can decide only through its bounded stru
     assert.deepEqual(createdTools.map((tool) => tool.name), ["policy_decision"]);
     assert.match(approvalPrompt, /POLICY_DEFAULT_ASK_LLM/);
     assert.match(approvalPrompt, /Implementer/);
+    assert.match(approvalPrompt, /Issue fixtures only/);
+    assert.match(createdRequest?.systemPrompt ?? "", /ASK_USER/);
     assert.match(approvalPrompt, /read \/workspace\/file\.ts/);
     assert.deepEqual(choice, {
         uri: "/workspace/file.ts",

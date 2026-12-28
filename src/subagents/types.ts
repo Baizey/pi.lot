@@ -75,6 +75,7 @@ export interface SubagentJobMonitor {
 
 export type SubagentChildUpdate = {
     latestLine: string;
+    toolFailed?: boolean;
     output?: string;
 };
 

@@ -3,7 +3,7 @@ import {decodeArchiveBinding, decodeArchiveSequence, type Binding} from "../Arch
 import {parseDisplayDefaults} from "../../tui/tool/DisplayDefaults.js";
 import {parseSubagentDefaults} from "../../subagents/SubagentDefaults.js";
 import {parseWebSearchConfig} from "../../web-search/WebSearchConfig.js";
-import {PolicyAccessType, PolicyResponse} from "../../policy/types.js";
+import {MAX_GLOBAL_POLICY_REASON_BYTES, PolicyAccessType, PolicyResponse} from "../../policy/types.js";
 import {parsePolicyDefaults} from "../../policy/defaults.js";
 import {parsePersonaCatalog} from "../../personas/PersonaCatalog.js";
 import {parseRoleCatalog} from "../../roles/RoleCatalog.js";
@@ -89,7 +89,7 @@ export function decodeGlobalPolicyRules(content: string | null): GlobalPolicyRul
             const row = configObject(entry, ["pattern", "accessType", "status", "reason"]);
             const pattern = configText(row.pattern, 4096);
             requireConfig(pattern.length > 0 && !/[\u0000-\u001f\u007f-\u009f]/u.test(pattern));
-            const reason = configText(row.reason, 4096);
+            const reason = configText(row.reason, MAX_GLOBAL_POLICY_REASON_BYTES);
             requireConfig(row.accessType !== PolicyAccessType.FS_MMAP
                 && Object.values(PolicyAccessType).some((type) => type === row.accessType));
             requireConfig(Object.values(PolicyResponse).some((status) => status === row.status));

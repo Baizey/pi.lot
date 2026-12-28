@@ -5,6 +5,7 @@ import path from "node:path";
 import type {
     PolicyApprovalAgentContext,
     PolicyToolCallContext,
+    ReviewerVerdict,
 } from "./AgentPolicyDecisionFlow.js";
 import type {
     PolicyAccessType,
@@ -36,6 +37,7 @@ export type PolicyApprovalAuditRecord = {
         ancestry: PolicyApprovalAgentContext[];
     };
     routingOwner?: string;
+    escalation?: {question: string; guided: boolean};
     operation: {
         target: string;
         accessType: PolicyAccessType;
@@ -58,7 +60,7 @@ export type PolicyApprovalAuditRecord = {
     decision: {
         scope: string;
         lifetime: PolicyLifetime;
-        status: PolicyResponse;
+        status: ReviewerVerdict;
         reason: string;
     };
     result: {

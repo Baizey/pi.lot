@@ -288,6 +288,10 @@ export class SdkSubagentSession implements SubagentChildSession {
                 this.usage?.report();
                 return;
             }
+            if (event.type === "tool_execution_end" && event.isError) {
+                onUpdate?.({latestLine: `Failed ${event.toolName}`, toolFailed: true});
+                return;
+            }
             if (event.type === "tool_execution_start") {
                 onUpdate?.({latestLine: `Using ${event.toolName}`});
                 return;

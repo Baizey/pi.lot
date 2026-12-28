@@ -93,6 +93,30 @@ function key(component: TextComponent, input: string): void {
     component.handleInput(input);
 }
 
+test("escalations retain Tab review without one-key shortcuts and default to plain once", async () => {
+    const harness = new PromptHarness();
+    const result = harness.flow().askForPolicy(target, PolicyAccessType.FS_WRITE, undefined,
+        {...request, escalation: {question: "Why is this needed?", canGuide: true}});
+    const scope = await harness.prompt(0);
+    assert.match(plain(scope), /Reviewer: Why is this needed/);
+    assert.doesNotMatch(plain(scope), /allow once/);
+    key(scope, "\x1b[C");
+    key(scope, "\t");
+    assert.match(plain(scope), /Request lines/);
+    key(scope, "\x1b[D");
+    assert.equal(harness.completions, 0);
+    key(scope, "\t");
+    key(scope, "\r");
+    key(await harness.prompt(1), "\r");
+    const lifetime = await harness.prompt(2);
+    assert.match(plain(lifetime), /› Once *\n/);
+    assert.match(plain(lifetime), /Once \+ guide this branch/);
+    harness.inputResult = "One exception";
+    key(lifetime, "\r");
+    assert.equal((await result).reason, "One exception");
+    assert.match(harness.inputTitles[0], /Lifetime: Once/);
+});
+
 test("human policy selections separate the heading, request fields, choices, and hints", async () => {
     const harness = new PromptHarness();
     const result = harness.flow().askForPolicy(target, PolicyAccessType.FS_WRITE, undefined, request);

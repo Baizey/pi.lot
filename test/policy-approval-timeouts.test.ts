@@ -961,6 +961,9 @@ for (const route of ["ask_llm", "ancestor"] as const) {
         const reviewFlow = new SubagentPolicyDecisionFlow({
             async create(_request, tools, signal) {
                 assert.deepEqual(tools.map((tool) => tool.name), ["policy_decision"]);
+                assert.deepEqual(tools[0]!.parameters.properties.status.enum, route === "ask_llm"
+                    ? ["ALLOWED", "DENIED", "ASK_USER"]
+                    : ["ALLOWED", "DENIED"]);
                 reviewerSignal = signal;
                 return {
                     prompt: async () => new Promise<string>(() => {}),

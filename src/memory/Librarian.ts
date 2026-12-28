@@ -1,5 +1,8 @@
+import {stripVTControlCharacters} from "node:util";
 import {defineTool, type AgentToolResult, type ToolDefinition, type UsageRecord} from "@earendil-works/pi-coding-agent";
 import {Type, type Static} from "typebox";
+import {Check} from "typebox/value";
+import {ToolDisplayMode} from "../tui/tool/ToolDisplayMode.js";
 import {ToolDisplayRows} from "../tui/tool/ToolDisplayRows.js";
 import {ToolArgumentPlacement} from "../tui/tool/ToolPresentation.js";
 import {runMemoryAgent} from "./MemoryAgent.js";
@@ -36,7 +39,7 @@ export function memoryTool(
         ...displayRows.bind<{purpose: string}>({
             toolName: "memory",
             arguments: [{key: "purpose", placement: ToolArgumentPlacement.TITLE_PRIMARY}],
-            result: {wrap: true},
+            result: {wrap: true, inlineAnswer: formatMemoryAnswer},
         }),
         parameters: question,
         async execute(callId, {purpose}, signal, _update, ctx) {
@@ -92,6 +95,22 @@ export function memoryTool(
             }
         },
     });
+}
+
+function formatMemoryAnswer(text: string, mode: ToolDisplayMode): string | undefined {
+    let reply: unknown;
+    try {
+        reply = JSON.parse(text);
+    } catch {
+        return undefined;
+    }
+    if (!Check(response, reply)) return undefined;
+    const answer = reply.outcome === "partial" ? `Partial: ${reply.answer}` : reply.answer;
+    const sources = mode === ToolDisplayMode.FULL && reply.citations.length
+        ? `\nSources: ${reply.citations.join(" · ")}`
+        : "";
+    // Stripping nested escapes can leave a new introducer in decoded wiki text.
+    return stripVTControlCharacters(answer + sources).replace(/[\x1b\x80-\x9f]/g, "");
 }
 
 export function navigationTools(snapshot: Snapshot, onFetch?: (page: Page) => void): ToolDefinition<any, any>[] {

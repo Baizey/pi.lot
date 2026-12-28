@@ -18,7 +18,7 @@ import {
     ToolArgumentPlacement,
     ToolTextDirection,
 } from "./ToolPresentation.js";
-import {ToolDisplayMode} from "./ToolDisplayMode.js";
+import {THINKING_PREVIEW_LINES, ToolDisplayMode} from "./ToolDisplayMode.js";
 
 const DEFAULT_ARGUMENT_PREVIEW_LINES = 8;
 const DEFAULT_RESULT_PREVIEW_LINES = 5;
@@ -101,7 +101,32 @@ export class ToolPresentationRenderer<TArgs extends object> {
         mode: ToolDisplayMode,
     ): TextComponent {
         const resultMode = mode === ToolDisplayMode.HIDDEN && options.isPartial ? ToolDisplayMode.TRUNCATED : mode;
-        return renderLineFactory((width) => this.toolResultLines(result, theme, options, resultMode, width), options.outputPad);
+        const presentation = this.presentation.result ?? {};
+        const inlineAnswer = options.isPartial || options.isError ? undefined : presentation.inlineAnswer;
+        if (resultMode === ToolDisplayMode.HIDDEN || (resultMode === ToolDisplayMode.MINIMAL && !inlineAnswer)) {
+            return renderLineFactory(() => []);
+        }
+        const text = collectResultText(result);
+        const answer = inlineAnswer?.(text, resultMode);
+        if (!text || (resultMode === ToolDisplayMode.MINIMAL && answer === undefined)) return renderLineFactory(() => []);
+
+        return renderLineFactory((width) => {
+            const rows = selectTextRows(answer ?? text, {
+                mode: resultMode === ToolDisplayMode.MINIMAL ? ToolDisplayMode.FULL : resultMode,
+                direction: presentation.direction ?? ToolTextDirection.TAIL,
+                previewLines: answer !== undefined ? THINKING_PREVIEW_LINES : presentation.previewLines ?? DEFAULT_RESULT_PREVIEW_LINES,
+                maxCharacters: presentation.maxCharacters ?? DEFAULT_MAX_BYTES,
+                maxFullLines: presentation.maxFullLines ?? DEFAULT_MAX_LINES,
+                wrap: presentation.wrap === true,
+                width,
+            });
+            return ["", ...rows.map((row) => {
+                if (answer !== undefined && row.kind === "content") {
+                    return theme.italic(theme.fg(ThemeColor.thinkingText, row.text));
+                }
+                return this.textRow(row, theme, this.resultRowColor(row, presentation, options));
+            })];
+        }, options.outputPad);
     }
 
     private toolCallLines(
@@ -130,37 +155,6 @@ export class ToolPresentationRenderer<TArgs extends object> {
             ...inline.flatMap((argument) => this.bodyArgumentLines(argument, args, theme, showLabels, mode, width)),
             ...blocks.flatMap((argument) => this.bodyArgumentLines(argument, args, theme, showLabels, mode, width)),
         ], theme);
-    }
-
-    private toolResultLines(
-        result: ToolResultLike,
-        theme: Theme,
-        options: ToolResultRenderOptions,
-        mode: ToolDisplayMode,
-        width: number,
-    ): string[] {
-        if (mode === ToolDisplayMode.HIDDEN || mode === ToolDisplayMode.MINIMAL) return [];
-
-        const text = collectResultText(result);
-        if (!text) return [];
-        const resultPresentation = this.presentation.result ?? {};
-        const rows = selectTextRows(text, {
-            mode,
-            direction: resultPresentation.direction ?? ToolTextDirection.TAIL,
-            previewLines: resultPresentation.previewLines ?? DEFAULT_RESULT_PREVIEW_LINES,
-            maxCharacters: resultPresentation.maxCharacters ?? DEFAULT_MAX_BYTES,
-            maxFullLines: resultPresentation.maxFullLines ?? DEFAULT_MAX_LINES,
-            wrap: resultPresentation.wrap === true,
-            width,
-        });
-        return [
-            "",
-            ...rows.map((row) => this.textRow(
-                row,
-                theme,
-                this.resultRowColor(row, resultPresentation, options),
-            )),
-        ];
     }
 
     private resultRowColor(

@@ -4,9 +4,9 @@ import {
     initTheme,
     keyHint,
     keyText,
+    Theme,
     ToolExecutionComponent,
     type ExtensionAPI,
-    type Theme,
     type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -21,6 +21,7 @@ import {ThemeColor} from "../src/tui/Color.js";
 import {displayWidth} from "../src/tui/terminalText.js";
 import {ToolDisplayRows, type ToolDisplayState} from "../src/tui/tool/ToolDisplayRows.js";
 import type {ToolCallSpinnerState} from "../src/tui/tool/ToolCallSpinner.js";
+import {memoryTool} from "../src/memory/Librarian.js";
 import {EditTool} from "../src/tools/builtin/EditTool.js";
 import {WebSearchTool} from "../src/tools/web-search/WebSearchTool.js";
 // Pi's export helper is internal; using it here catches differences from TUI contexts.
@@ -411,6 +412,45 @@ test("ordinary bindings apply padding once in all configured views", () => {
         }
     }
     rows.clear();
+});
+
+test("memory shows the librarian reply as an inline aside, with sources only in Full", (t) => {
+    const italic = t.mock.method(Theme.prototype, "italic");
+    const fg = t.mock.method(Theme.prototype, "fg");
+    const {component, rows} = memoryRow(t);
+    const view = () => component.render(80).map(stripAnsi).map(line => line.trim()).filter(Boolean);
+    const header = "memory | Earlier decisions?";
+    const answer = numberedLines(14);
+    const text = JSON.stringify({outcome: "answered", answer, citations: ["Project", "\x1b[8mUI"]});
+    component.updateResult({content: [{type: "text", text}], isError: false});
+    assert.deepEqual(view(), [header, ...answer.split("\n")]);
+    const styled = fg.mock.calls.find(call => call.arguments[0] === ThemeColor.thinkingText && call.arguments[1] === "line 1");
+    assert.ok(styled && italic.mock.calls.some(call => call.arguments[0] === styled.result));
+    component.setExpanded(true);
+    assert.deepEqual(view(), [header, "... (2 earlier lines)", ...answer.split("\n").slice(-12)]);
+    rows.toggle("lookup");
+    assert.deepEqual(view(), [header, ...answer.split("\n"), "Sources: Project · UI"]);
+    assert.doesNotMatch(component.render(80).join(""), /\x1b\[8m/);
+    rows.modes.setViews(ToolDisplayMode.HIDDEN, ToolDisplayMode.HIDDEN);
+    assert.deepEqual(view(), [header]);
+});
+
+test("memory wraps and sanitizes decoded answers without treating errors or old text as replies", (t) => {
+    const {component} = memoryRow(t);
+    const update = (text: string, isError = false) => component.updateResult({content: [{type: "text", text}], isError});
+    update(JSON.stringify({outcome: "partial", answer: "\x1b[8m界🙂\x1b[2J\nNext line\x1b\x1b[0m[8m", citations: ["Page"]}));
+    assert.doesNotMatch(component.render(80).join(""), /\x1b\[(?:8m|2J)/);
+    const view = () => component.render(80).map(stripAnsi).join("\n");
+    assert.match(view(), /Partial: 界🙂\n Next line/);
+    for (const width of [1, 4, 9, 20]) assert.ok(component.render(width).every(line => displayWidth(line) <= width));
+    update(JSON.stringify({outcome: "unanswered", answer: "No memories yet.", citations: []}));
+    assert.match(view(), /No memories yet\./);
+    update("older result");
+    assert.doesNotMatch(view(), /older result/);
+    component.setExpanded(true);
+    assert.match(view(), /older result/);
+    update("Lookup failed", true);
+    assert.match(view(), /Lookup failed/);
 });
 
 test("minimal presentation shows title arguments and hides successful or failed output", () => {
@@ -1019,6 +1059,18 @@ function bashPresentation(): ToolPresentationSpec<{
         ],
         result: {direction: ToolTextDirection.TAIL},
     };
+}
+
+function memoryRow(t: test.TestContext) {
+    initTheme("dark");
+    const rows = new ToolDisplayRows();
+    t.after(() => rows.clear());
+    const tool = memoryTool(() => assert.fail("rendering must not query memory"), () => {}, rows);
+    const component = new ToolExecutionComponent("memory", "lookup", {purpose: "Earlier decisions?"},
+        {outputPad: 1}, tool, {requestRender() {}} as ConstructorParameters<typeof ToolExecutionComponent>[5], process.cwd());
+    component.setArgsComplete();
+    component.markExecutionStarted();
+    return {component, rows};
 }
 
 function stripAnsi(value: string): string {

@@ -1,3 +1,5 @@
+export const THINKING_PREVIEW_LINES = 12;
+
 export enum ToolDisplayMode {
     HIDDEN = "hidden",
     FULL = "full",

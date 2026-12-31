@@ -13,13 +13,13 @@ export type UiDecisionContext = {
 /** Dialog-only clients receive the same request information without terminal styling. */
 export function formatUiDecisionPrompt(title: string, context?: UiDecisionContext): string {
     if (!context) return title;
-    return [
-        decisionDisplayText(title),
-        "",
-        ...[...context.summary, ...context.details].map(({label, value, multiline}) => (
-            `${decisionDisplayText(label)}: ${decisionFieldLines({label, value, multiline}).join("\n  ")}`
-        )),
-    ].join("\n");
+    return [decisionDisplayText(title), "", formatUiDecisionFields([...context.summary, ...context.details])].join("\n");
+}
+
+export function formatUiDecisionFields(fields: readonly UiDecisionField[]): string {
+    return fields.map(field => (
+        `${decisionDisplayText(field.label)}: ${decisionFieldLines(field).join("\n  ")}`
+    )).join("\n");
 }
 
 export function decisionFieldLines(field: UiDecisionField): string[] {

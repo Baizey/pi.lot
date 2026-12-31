@@ -45,6 +45,7 @@ Bare commands open their settings only in terminal TUI mode; outside TUI they re
 
 | Command | Settings and persistence |
 | --- | --- |
+| `/policy` | Manage local policy slips and inspect or revoke [active reviewer guidance](policy.md#reviewer-escalation-and-policy-slips). |
 | `/policy-defaults` | Per-area fallbacks; type in the open settings to filter by area. `/policy-defaults ask_user fs_write` or `/policy-defaults deny all` changes them directly. `save` persists; `reset` reloads saved defaults, or built-ins if absent. Explicit rules still take precedence. |
 | `/subagent-defaults` | Searchable per-skill model mappings. `/subagent-defaults <provider>/<model> high` or `/subagent-defaults auto all` affects newly accepted jobs. `save` persists; `reset` reloads saved defaults. |
 | `/display` | Normal/Alternate tool views. `/display conversation full` sets the pair. `save` persists; `reset` reloads saved views, or Compact/Preview if absent. |
@@ -121,6 +122,7 @@ Pilot configuration lives in `~/.pilot`, independently of Pi's agent directory:
 | --- | --- |
 | `memory/` | Local wiki, lookup traces, processing state, settings and dream lock; never synchronized |
 | `pilot.sqlite` | Persistent rules, saved roles, and private configuration-sync bases/pending/recovery/opt-ins |
+| `policy-slips.json`, `policy-slips.lock` | Local reusable explanations for reviewer escalations; never automatically applied or synchronized |
 | `policy-defaults.json`, `subagent-defaults.json`, `display-defaults.json` | Explicitly saved defaults |
 | `personas.json`, `persona-default.json` | Saved persona library (synced) and local default ID (not synced) |
 | `web-search.json` | Search providers and credentials |

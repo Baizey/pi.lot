@@ -1,10 +1,25 @@
 import path from "node:path";
 import {ParsedUri} from "./network/ParsedUri.js";
-import {resolvePhysicalPath} from "./path/validation.js";
+import {matchesPhysicalPath, resolvePhysicalPath} from "./path/validation.js";
 import {isFilesystemAccess, type PolicyAccessType} from "./types.js";
 
 export function resolveUri(accessType: PolicyAccessType, uri: string): string {
     return isFilesystemAccess(accessType) ? resolvePhysicalPath(uri) : new ParsedUri(uri).fullUri();
+}
+
+/** Retain the spelling the tool will use as well as the resolved name reviewed by policy. */
+export class PolicyTarget {
+    readonly uri: string;
+
+    constructor(private readonly input: string, readonly accessType: PolicyAccessType) {
+        this.uri = resolveUri(accessType, input);
+    }
+
+    isCurrent(): boolean {
+        if (!isFilesystemAccess(this.accessType)) return true;
+        return matchesPhysicalPath(this.input, this.uri)
+            && (this.input === this.uri || matchesPhysicalPath(this.uri, this.uri));
+    }
 }
 
 export function policyScopeHierarchy(

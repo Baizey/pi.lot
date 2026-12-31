@@ -6,7 +6,7 @@ import test from "node:test";
 import {createMemoryPolicyDao} from "./fixtures/MemoryPolicyDao.js";
 import {scriptedPolicyApproval} from "./fixtures/QueuedPolicyApproval.js";
 import {PolicyRuntime} from "../src/policy/PolicyRuntime.js";
-import {PolicyApprovalReviewSource} from "../src/policy/AgentPolicyDecisionFlow.js";
+import {PolicyApprovalRoute, ReviewerVerdict} from "../src/policy/AgentPolicyDecisionFlow.js";
 import type {PolicyChoice} from "../src/policy/PolicyDecisionFlow.js";
 import {
     PolicyAccessType,
@@ -58,7 +58,7 @@ for (const lifetime of [PolicyLifetime.ONCE, PolicyLifetime.SESSION]) {
                     uri: scope,
                     accessType: request.accessType,
                     lifetime,
-                    status: PolicyResponse.ALLOWED,
+                    status: ReviewerVerdict.ALLOWED,
                     reason: "Bound to the public subtree",
                 };
             },
@@ -89,7 +89,7 @@ for (const lifetime of [PolicyLifetime.ONCE, PolicyLifetime.SESSION]) {
                     uri: "api.example.com",
                     accessType: request.accessType,
                     lifetime,
-                    status: PolicyResponse.ALLOWED,
+                    status: ReviewerVerdict.ALLOWED,
                     reason: "Attempted to ignore the deny exception",
                 };
             },
@@ -125,7 +125,7 @@ test("filesystem scope delegation cannot remove a narrower ancestor deny", async
                 uri: source,
                 accessType: request.accessType,
                 lifetime: PolicyLifetime.SESSION,
-                status: PolicyResponse.ALLOWED,
+                status: ReviewerVerdict.ALLOWED,
                 reason: "Delegated source subtree",
             };
         },
@@ -189,7 +189,7 @@ test("an intermediate ancestor's narrower deny is carried into a derived grant",
                 uri: "api.example.com",
                 accessType: request.accessType,
                 lifetime: PolicyLifetime.SESSION,
-                status: PolicyResponse.ALLOWED,
+                status: ReviewerVerdict.ALLOWED,
                 reason: "Broad delegation through the intermediate principal",
             };
         },
@@ -308,7 +308,7 @@ test("ask_llm broad session approval does not copy a child's denial into its all
     runtime.setDefaultResponse(PolicyArea.web_write, PolicyFallbackResponse.ask_llm);
     runtime.registerPolicyPrincipal("parent", "root", [PolicyArea.web_write]);
     runtime.registerPolicyPrincipal("child", "parent", []);
-    const reviews: PolicyApprovalReviewSource[] = [];
+    const reviews: PolicyApprovalRoute[] = [];
     runtime.setAgentDecisionFlow({
         async askForPolicy(request) {
             reviews.push(request.reviewSource);
@@ -316,7 +316,7 @@ test("ask_llm broad session approval does not copy a child's denial into its all
                 uri: reviews.length === 1 ? "api.example.com/private" : "api.example.com",
                 accessType,
                 lifetime: PolicyLifetime.SESSION,
-                status: reviews.length === 1 ? PolicyResponse.DENIED : PolicyResponse.ALLOWED,
+                status: reviews.length === 1 ? ReviewerVerdict.DENIED : ReviewerVerdict.ALLOWED,
                 reason: reviews.length === 1 ? "Child-only private denial" : "Public fallback approval",
             };
         },
@@ -325,8 +325,8 @@ test("ask_llm broad session approval does not copy a child's denial into its all
     assert.equal((await child("https://api.example.com/private/secret", accessType)).matchedStatus, PolicyResponse.DENIED);
     assert.equal((await child("https://api.example.com/public/output", accessType)).matchedStatus, PolicyResponse.ALLOWED);
     assert.deepEqual(reviews, [
-        PolicyApprovalReviewSource.ANCESTOR_AUTHORITY,
-        PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM,
+        PolicyApprovalRoute.ANCESTOR_AUTHORITY,
+        PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM,
     ]);
     const privateResult = await runtime.once("child", "https://api.example.com/private/secret", accessType);
     assert.equal(privateResult.matchedStatus, PolicyResponse.DENIED);
@@ -358,7 +358,7 @@ for (const lifetime of [PolicyLifetime.ONCE, PolicyLifetime.SESSION]) {
                     uri: "api.example.com",
                     accessType: request.accessType,
                     lifetime,
-                    status: PolicyResponse.ALLOWED,
+                    status: ReviewerVerdict.ALLOWED,
                     reason: "Broad delegated authority",
                 };
             },
@@ -396,7 +396,7 @@ test("ask_llm broad approval retains allow exceptions without root broad authori
     t.after(() => runtime.beginShutdown());
     runtime.setDefaultResponse(PolicyArea.web_write, PolicyFallbackResponse.ask_llm);
     runtime.registerPolicyPrincipal("child", "root", []);
-    const reviews: PolicyApprovalReviewSource[] = [];
+    const reviews: PolicyApprovalRoute[] = [];
     runtime.setAgentDecisionFlow({
         async askForPolicy(request) {
             reviews.push(request.reviewSource);
@@ -404,14 +404,14 @@ test("ask_llm broad approval retains allow exceptions without root broad authori
                 uri: "api.example.com",
                 accessType,
                 lifetime: PolicyLifetime.SESSION,
-                status: PolicyResponse.ALLOWED,
+                status: ReviewerVerdict.ALLOWED,
                 reason: "Broad fallback approval",
             };
         },
     });
     const child = runtime.beginToolCall("child");
     assert.equal((await child("https://api.example.com/public/output", accessType)).matchedStatus, PolicyResponse.ALLOWED);
-    assert.deepEqual(reviews, [PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM]);
+    assert.deepEqual(reviews, [PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM]);
     assert.equal((await child("https://api.example.com/private/secret", accessType)).matchedStatus, PolicyResponse.DENIED);
     assert.equal((await child("https://api.example.com/private/public/output", accessType)).matchedStatus, PolicyResponse.ALLOWED);
     assert.equal(reviews.length, 1);
@@ -434,7 +434,7 @@ test("farther root allow cannot reopen a nearer ancestor's denied subtree", asyn
                 uri: reviews === 1 ? "api.example.com/private" : "api.example.com",
                 accessType: request.accessType,
                 lifetime: PolicyLifetime.SESSION,
-                status: reviews === 1 ? PolicyResponse.DENIED : PolicyResponse.ALLOWED,
+                status: reviews === 1 ? ReviewerVerdict.DENIED : ReviewerVerdict.ALLOWED,
                 reason: reviews === 1 ? "Nearer private denial" : "Root broad delegation",
             };
         },
@@ -482,7 +482,7 @@ test("farther root denial does not override a nearer fixed snapshot allow", asyn
                 uri: "api.example.com",
                 accessType: request.accessType,
                 lifetime: PolicyLifetime.SESSION,
-                status: PolicyResponse.ALLOWED,
+                status: ReviewerVerdict.ALLOWED,
                 reason: "Delegated fixed snapshot",
             };
         },
@@ -513,7 +513,7 @@ test("an existing ONCE denial masks farther allow exceptions during a broad ONCE
                 uri: reviews === 1 ? "api.example.com/private" : "api.example.com",
                 accessType: request.accessType,
                 lifetime: PolicyLifetime.ONCE,
-                status: reviews === 1 ? PolicyResponse.DENIED : PolicyResponse.ALLOWED,
+                status: reviews === 1 ? ReviewerVerdict.DENIED : ReviewerVerdict.ALLOWED,
                 reason: reviews === 1 ? "Tool-call private denial" : "Broad tool-call approval",
             };
         },
@@ -618,7 +618,7 @@ for (const lifetime of [PolicyLifetime.ONCE, PolicyLifetime.SESSION]) {
                         uri: workspace,
                         accessType: request.accessType,
                         lifetime,
-                        status: PolicyResponse.ALLOWED,
+                        status: ReviewerVerdict.ALLOWED,
                         reason: "Workspace-only approval",
                     };
                 },

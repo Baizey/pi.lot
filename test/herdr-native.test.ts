@@ -37,7 +37,7 @@ function nativeDialogs() {
     const policy = new PolicyDecisionFlow({decisionFlows: new UiDecisionFlowManager(ctx)});
     const target = "https://example.invalid/sensitive-target";
     const access = PolicyAccessType.HTTP_GET;
-    const complete = (choice: PolicyChoice) => new PolicyResult(target, access, choice.uri, choice.lifetime,
+    const complete = async (choice: PolicyChoice) => new PolicyResult(target, access, choice.uri, choice.lifetime,
         choice.status, choice.reason, PolicyResolutionSource.NEW_USER_DECISION);
     return {
         ui, programStatus, reports,

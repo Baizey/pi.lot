@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {mkdtempSync, rmSync, statSync} from "node:fs";
+import {chmodSync, mkdtempSync, readdirSync, rmSync, statSync} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, {type TestContext} from "node:test";
@@ -35,6 +35,13 @@ test("catalog is bounded and rejects invalid IDs, reserved names, controls, and 
     ]) assert.throws(() => parsePersonaCatalog({personas: [{...legion, ...change}]}));
     assert.throws(() => parsePersonaCatalog({personas: [legion, legion]}), /unique/);
     assert.deepEqual(parsePersonaCatalog({personas: [legion, {...tali, name: legion.name}]}).personas.length, 2);
+});
+
+test("persona default checks the existing directory before publishing a snapshot", t => {
+    const {directory, store} = fixture(t);
+    chmodSync(directory, 0o755);
+    assert.throws(() => store.saveDefault(legion.id), /directory must be private/);
+    assert.deepEqual(readdirSync(directory), []);
 });
 
 test("library and local default persist separately and stale writes cannot replace a newer library", (t) => {

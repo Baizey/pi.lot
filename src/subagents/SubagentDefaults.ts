@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import {JsonDefaultsFile} from "../storage/JsonDefaultsFile.js";
+import {JsonFile} from "../storage/JsonFile.js";
 import {SubagentReasoningSkill} from "./SubagentReasoning.js";
 
 export const AUTO_SUBAGENT_MODEL = "auto";
@@ -20,29 +20,9 @@ export interface SubagentDefaultsStore {
     save(defaults: SubagentDefaultValues): void;
 }
 
-export class SubagentDefaultsJsonStore implements SubagentDefaultsStore {
-    readonly file: string;
-    private readonly defaultsFile: JsonDefaultsFile<SubagentDefaultValues>;
-
-    constructor(
-        filename = "subagent-defaults",
-        directory = path.join(os.homedir(), ".pilot"),
-    ) {
-        this.file = path.join(directory, `${filename}.json`);
-        this.defaultsFile = new JsonDefaultsFile(
-            this.file,
-            "subagent defaults",
-            parseSubagentDefaults,
-            () => ({...initialSubagentDefaults}),
-        );
-    }
-
-    load(): SubagentDefaultValues {
-        return this.defaultsFile.load();
-    }
-
-    save(defaults: SubagentDefaultValues): void {
-        this.defaultsFile.save(defaults);
+export class SubagentDefaultsJsonStore extends JsonFile<SubagentDefaultValues> implements SubagentDefaultsStore {
+    constructor(filename = "subagent-defaults", directory = path.join(os.homedir(), ".pilot")) {
+        super(path.join(directory, `${filename}.json`), "subagent defaults", parseSubagentDefaults, () => ({...initialSubagentDefaults}));
     }
 }
 

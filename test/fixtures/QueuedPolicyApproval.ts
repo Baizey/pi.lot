@@ -29,7 +29,7 @@ export async function promptPolicyChoice(
 ): Promise<PolicyChoice> {
     const result = await flow.resolveQueuedPolicy(uri, accessType, {
         beforePrompt: () => undefined,
-        complete: (choice) => PolicyResult.of({
+        complete: async (choice) => PolicyResult.of({
             evaluatedUri: uri,
             evaluatedAccessType: accessType,
             matchedPattern: choice.uri,

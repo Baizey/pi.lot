@@ -2,9 +2,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-    PolicyApprovalAgentContext,
-    PolicyToolCallContext,
+import {
+    PolicyApprovalRoute,
+    type PolicyApprovalAgentContext,
+    type PolicyToolCallContext,
+    type ReviewerVerdict,
 } from "./AgentPolicyDecisionFlow.js";
 import type {
     PolicyAccessType,
@@ -14,28 +16,25 @@ import type {
     PolicyResponse,
 } from "./types.js";
 
-export type PolicyApprovalAuditRoute =
-    | "USER"
-    | "ANCESTOR_AUTHORITY"
-    | "POLICY_DEFAULT_ASK_LLM";
-
-export type PolicyApprovalAuditOutcome =
-    | "DECIDED"
-    | "FAILED_CLOSED"
-    | "SUPERSEDED";
+export enum PolicyApprovalAuditOutcome {
+    DECIDED = "DECIDED",
+    FAILED_CLOSED = "FAILED_CLOSED",
+    SUPERSEDED = "SUPERSEDED",
+}
 
 export type PolicyApprovalAuditRecord = {
     version: 1;
     timestamp: string;
     sessionIdentifier: string;
     requestId: string;
-    route: PolicyApprovalAuditRoute;
+    route: PolicyApprovalRoute;
     outcome: PolicyApprovalAuditOutcome;
     requester: {
         agentIdentifier: string;
         ancestry: PolicyApprovalAgentContext[];
     };
     routingOwner?: string;
+    escalation?: {question: string; guided: boolean; slip?: string};
     operation: {
         target: string;
         accessType: PolicyAccessType;
@@ -43,7 +42,7 @@ export type PolicyApprovalAuditRecord = {
     };
     authority?:
         | {
-            kind: "ANCESTOR_AUTHORITY";
+            kind: PolicyApprovalRoute.ANCESTOR_AUTHORITY;
             scope: string;
             lifetime: PolicyLifetime;
             status: PolicyResponse;
@@ -51,14 +50,14 @@ export type PolicyApprovalAuditRecord = {
             resolutionSource: PolicyResolutionSource;
         }
         | {
-            kind: "POLICY_DEFAULT_ASK_LLM";
+            kind: PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM;
             policyArea: PolicyArea;
             fallbackRevision: number;
         };
     decision: {
         scope: string;
         lifetime: PolicyLifetime;
-        status: PolicyResponse;
+        status: ReviewerVerdict;
         reason: string;
     };
     result: {
@@ -143,7 +142,7 @@ export function boundedPolicyApprovalAuditRecord(
                 purpose: boundedOptionalText(record.operation.toolCall.purpose, 500),
             },
         },
-        authority: record.authority?.kind === "ANCESTOR_AUTHORITY"
+        authority: record.authority?.kind === PolicyApprovalRoute.ANCESTOR_AUTHORITY
             ? {
                 ...record.authority,
                 scope: boundedText(record.authority.scope, 16_000),

@@ -6,16 +6,20 @@ import {
     PolicyApprovalTimeoutError,
 } from "./PolicyApprovalDeadline.js";
 import {
-    PolicyApprovalReviewSource,
+    PolicyApprovalRoute,
     type AgentPolicyApprovalRequest,
+    type LlmPolicyApprovalRequest,
+    type ReviewerDecision,
+    ReviewerVerdict,
     AgentPolicyDecisionFlow,
     PolicyApprovalRequestContext,
     PolicyPrincipalContext,
     PolicyToolCallContext,
 } from "./AgentPolicyDecisionFlow.js";
 import type {PolicyChoice, QueuedPolicyApproval} from "./PolicyDecisionFlow.js";
+import {isPolicyReason, PolicyGuidance, type PolicyGuideline} from "./PolicyGuidance.js";
 import {PolicyEngine} from "./PolicyEngine";
-import {policyScopeCovers, policyScopeHierarchy, resolveUri} from "./PolicyScope.js";
+import {PolicyTarget, policyScopeCovers, policyScopeHierarchy, resolveUri} from "./PolicyScope.js";
 import {
     isFilesystemAccess,
     userPolicyLifetimes,
@@ -44,7 +48,7 @@ import {
 import {
     boundedPolicyApprovalAuditRecord,
     type PolicyApprovalAuditLogInterface,
-    type PolicyApprovalAuditOutcome,
+    PolicyApprovalAuditOutcome,
     type PolicyApprovalAuditRecord,
 } from "./PolicyApprovalAuditLog.js";
 
@@ -99,16 +103,27 @@ type FallbackSnapshot = {
     revision: number;
 };
 
+type ReviewerEscalation = {
+    request: LlmPolicyApprovalRequest;
+    decision: ReviewerDecision;
+};
+
 type AncestorAuthority = PrincipalPathSnapshot & {
     authorityPrincipal: PolicyPrincipal;
     authority: PolicyResult;
     fallback?: FallbackSnapshot;
 };
 
+enum AncestorResolutionKind {
+    AUTHORITY = "authority",
+    DENIED = "denied",
+    USER = "user",
+}
+
 type AncestorResolution =
-    | {kind: "authority"; value: AncestorAuthority}
-    | {kind: "denied"; result: PolicyResult}
-    | {kind: "user"};
+    | {kind: AncestorResolutionKind.AUTHORITY; value: AncestorAuthority}
+    | {kind: AncestorResolutionKind.DENIED; result: PolicyResult}
+    | {kind: AncestorResolutionKind.USER};
 
 const MAX_AGENT_POLICY_SCOPES = 32;
 const MAX_AGENT_POLICY_SCOPE_CHARS = 32_000;
@@ -129,6 +144,15 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
     private closing = false;
     private readonly userApprovalTimeoutMilliseconds: number;
     readonly defaultResponses: ResponseDefaults;
+    private readonly guidance = new PolicyGuidance();
+
+    activeGuidance(): readonly PolicyGuideline[] {
+        return this.guidance.list();
+    }
+
+    revokeGuidance(entry: PolicyGuideline): void {
+        this.guidance.remove(entry);
+    }
 
     constructor(
         agentIdentifier: string,
@@ -219,6 +243,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
 
     beginShutdown(): void {
         this.closing = true;
+        this.guidance.clear();
         this.agentDecisionFlow = undefined;
         for (const view of [...this.nativeFilesystemViews]) view.close();
         for (const policyBase of this.nativeFilesystemPolicyBases.values()) policyBase.close();
@@ -298,6 +323,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
         if (principal.parentAgentIdentifier) {
             this.requirePrincipal(principal.parentAgentIdentifier).children.delete(agentIdentifier);
         }
+        this.guidance.release(agentIdentifier);
         this.principals.delete(agentIdentifier);
     }
 
@@ -370,7 +396,8 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
                 "Policy target exceeds the maximum supported length.",
             );
         }
-        const uri = resolveUri(accessType, inputUri);
+        const target = new PolicyTarget(inputUri, accessType);
+        const {uri} = target;
         if (this.closing) {
             return failedClosedResult(uri, accessType, "Policy runtime is shutting down.");
         }
@@ -386,13 +413,12 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
         if (once) return once;
 
         const ancestor = this.resolveAncestorAuthority(principal, uri, accessType);
-        if (ancestor.kind === "denied") return ancestor.result;
-        if (ancestor.kind === "authority") {
+        if (ancestor.kind === AncestorResolutionKind.DENIED) return ancestor.result;
+        if (ancestor.kind === AncestorResolutionKind.AUTHORITY) {
             return this.evaluateApproval(approvalWaitScopes, () => this.askAuthorizedAncestor(
                 principal,
                 ancestor.value,
-                uri,
-                accessType,
+                target,
                 oncePolicies,
                 toolCall,
                 signal,
@@ -403,8 +429,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
         if (fallback === PolicyFallbackResponse.ask_llm) {
             return this.evaluateApproval(approvalWaitScopes, () => this.askLlmFallback(
                 principal,
-                uri,
-                accessType,
+                target,
                 oncePolicies,
                 toolCall,
                 signal,
@@ -412,7 +437,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
         }
         if (fallback === PolicyFallbackResponse.ask_user) {
             return this.evaluateApproval(approvalWaitScopes, () => (
-                this.askUser(principal, uri, accessType, oncePolicies, toolCall, signal)
+                this.askUser(principal, target, oncePolicies, toolCall, signal)
             ));
         }
         return failedClosedResult(
@@ -455,11 +480,11 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
             path.push(parent);
             const authority = this.evaluatePrincipalAuthority(parent, uri, accessType);
             if (authority?.matchedStatus === PolicyResponse.DENIED) {
-                return {kind: "denied", result: authority};
+                return {kind: AncestorResolutionKind.DENIED, result: authority};
             }
             if (authority?.matchedStatus === PolicyResponse.ALLOWED) {
                 return {
-                    kind: "authority",
+                    kind: AncestorResolutionKind.AUTHORITY,
                     value: {
                         authorityPrincipal: parent,
                         authority,
@@ -472,7 +497,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
             }
             current = parent;
         }
-        return {kind: "user"};
+        return {kind: AncestorResolutionKind.USER};
     }
 
     private evaluatePrincipalAuthority(
@@ -489,12 +514,12 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
     private async askAuthorizedAncestor(
         requester: PolicyPrincipal,
         source: AncestorAuthority,
-        uri: string,
-        accessType: PolicyAccessType,
+        target: PolicyTarget,
         oncePolicies: PolicyEngine,
         toolCall: PolicyToolCallContext,
         signal?: AbortSignal,
     ): Promise<PolicyResult> {
+        const {uri, accessType} = target;
         const requestId = crypto.randomUUID();
         let request: AgentPolicyApprovalRequest | undefined;
         let choice: PolicyChoice;
@@ -502,32 +527,34 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
         try {
             request = this.agentApprovalRequest(requestId, requester, source, uri, accessType, toolCall);
             if (!this.agentDecisionFlow) throw new Error("Authorized super-agent review is unavailable.");
-            choice = await this.agentDecisionFlow.askForPolicy(request, signal);
+            const reviewed = await this.agentDecisionFlow.askForPolicy(request, signal);
+            if (reviewed.status === ReviewerVerdict.ASK_USER) throw new Error("Ancestor review cannot escalate.");
             if (signal?.aborted || this.closing) throw new Error("the pending operation was aborted");
+            if (!target.isCurrent()) throw new Error("the operation target changed during review");
             if (!this.isActiveAuthorityPath(source)) throw new Error("the policy authority path is no longer active");
             const resolvedWhilePending = requester.policies.evaluate(uri, accessType)
                 ?? oncePolicies.evaluate(uri, accessType);
             if (resolvedWhilePending) {
-                this.auditStructuredApproval(request, choice, resolvedWhilePending, "SUPERSEDED");
+                this.auditStructuredApproval(request, reviewed, resolvedWhilePending, PolicyApprovalAuditOutcome.SUPERSEDED);
                 return resolvedWhilePending;
             }
             const currentResolution = this.resolveAncestorAuthority(requester, uri, accessType);
-            if (currentResolution.kind === "denied") {
-                this.auditStructuredApproval(request, choice, currentResolution.result, "SUPERSEDED");
+            if (currentResolution.kind === AncestorResolutionKind.DENIED) {
+                this.auditStructuredApproval(request, reviewed, currentResolution.result, PolicyApprovalAuditOutcome.SUPERSEDED);
                 return currentResolution.result;
             }
             if (!this.isUnchangedAuthorityPath(source)) {
                 throw new Error("the policy authority or request context changed while approval was pending");
             }
             if (
-                currentResolution.kind !== "authority"
+                currentResolution.kind !== AncestorResolutionKind.AUTHORITY
                 || currentResolution.value.authorityPrincipal !== source.authorityPrincipal
             ) {
                 throw new Error("the approving agent is no longer the nearest covering authority");
             }
-            choice = this.validatedAgentChoice(choice, request);
             choice = this.validatedAgentChoice(
-                choice,
+                reviewed,
+                request,
                 this.agentApprovalRequest(
                     requestId,
                     requester,
@@ -567,7 +594,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
                 request,
                 choice,
                 result,
-                validatedDecision ? "DECIDED" : "FAILED_CLOSED",
+                validatedDecision ? PolicyApprovalAuditOutcome.DECIDED : PolicyApprovalAuditOutcome.FAILED_CLOSED,
             );
         }
         return result;
@@ -575,17 +602,17 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
 
     private async askLlmFallback(
         requester: PolicyPrincipal,
-        uri: string,
-        accessType: PolicyAccessType,
+        target: PolicyTarget,
         oncePolicies: PolicyEngine,
         toolCall: PolicyToolCallContext,
         signal?: AbortSignal,
     ): Promise<PolicyResult> {
+        const {uri, accessType} = target;
         const path = this.pathToRoot(requester);
         const pathSnapshot = this.principalPathSnapshot(path);
         const fallback = this.fallbackSnapshot(accessType);
         const requestId = crypto.randomUUID();
-        let request: AgentPolicyApprovalRequest | undefined;
+        let request: LlmPolicyApprovalRequest | undefined;
         let choice: PolicyChoice;
         let validatedDecision = false;
         try {
@@ -599,25 +626,36 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
                 fallback,
             );
             if (!this.agentDecisionFlow) throw new Error("LLM policy review is unavailable.");
-            choice = await this.agentDecisionFlow.askForPolicy(request, signal);
+            const reviewed = await this.agentDecisionFlow.askForPolicy(request, signal);
             if (signal?.aborted || this.closing) throw new Error("the pending operation was aborted");
+            if (!target.isCurrent()) throw new Error("the operation target changed during review");
             const resolvedWhilePending = requester.policies.evaluate(uri, accessType)
                 ?? oncePolicies.evaluate(uri, accessType);
             if (resolvedWhilePending) {
-                this.auditStructuredApproval(request, choice, resolvedWhilePending, "SUPERSEDED");
+                this.auditStructuredApproval(request, reviewed, resolvedWhilePending, PolicyApprovalAuditOutcome.SUPERSEDED);
                 return resolvedWhilePending;
             }
             if (
                 !this.isActivePrincipalPath(path)
                 || !this.isUnchangedPrincipalPath(pathSnapshot)
+                || !this.guidance.matches(path, request.guidance)
                 || !this.isUnchangedFallback(fallback)
                 || this.defaultResponses[fallback.area] !== PolicyFallbackResponse.ask_llm
             ) {
                 throw new Error("the ask_llm policy default or request context changed while review was pending");
             }
-            choice = this.validatedAgentChoice(choice, request);
+            if (reviewed.status === ReviewerVerdict.ASK_USER) {
+                if (reviewed.accessType !== accessType || reviewed.uri !== uri || reviewed.lifetime !== PolicyLifetime.ONCE
+                    || !isPolicyReason(reviewed.reason)) {
+                    throw new Error("invalid policy escalation");
+                }
+                return await this.askUser(requester, target, oncePolicies, toolCall, signal, {
+                    request, decision: reviewed,
+                });
+            }
             choice = this.validatedAgentChoice(
-                choice,
+                reviewed,
+                request,
                 this.llmFallbackApprovalRequest(
                     requestId,
                     requester,
@@ -667,7 +705,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
                 request,
                 choice,
                 result,
-                validatedDecision ? "DECIDED" : "FAILED_CLOSED",
+                validatedDecision ? PolicyApprovalAuditOutcome.DECIDED : PolicyApprovalAuditOutcome.FAILED_CLOSED,
             );
         }
         return result;
@@ -738,7 +776,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
         }
         return {
             ...this.policyRequestContext(requestId, requester, source.path, toolCall),
-            reviewSource: PolicyApprovalReviewSource.ANCESTOR_AUTHORITY,
+            reviewSource: PolicyApprovalRoute.ANCESTOR_AUTHORITY,
             approvingAgentIdentifier: source.authorityPrincipal.agentIdentifier,
             uri,
             accessType,
@@ -756,22 +794,25 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
         accessType: PolicyAccessType,
         toolCall: PolicyToolCallContext,
         fallback: FallbackSnapshot,
-    ): AgentPolicyApprovalRequest {
+    ): LlmPolicyApprovalRequest {
         const sourceScope = fallbackScope(accessType);
         const allowedScopes = this.allowedApprovalScopes(uri, accessType, sourceScope);
         if (allowedScopes.length === 0) {
             throw new Error("The ask_llm policy default did not produce a valid request scope");
         }
+        const guidance = this.guidance.forPath(path);
         return {
             ...this.policyRequestContext(requestId, requester, path, toolCall),
-            reviewSource: PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM,
+            reviewSource: PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM,
             approvingAgentIdentifier: this.rootAgentIdentifier,
             policyArea: fallback.area,
             fallbackRevision: fallback.revision,
+            guidance,
             uri,
             accessType,
             allowedScopes,
-            allowedLifetimes: [PolicyLifetime.ONCE, PolicyLifetime.SESSION],
+            // SESSION installs along the entire ancestry. Never promote branch advice into a parent rule.
+            allowedLifetimes: guidance.length ? [PolicyLifetime.ONCE] : [PolicyLifetime.ONCE, PolicyLifetime.SESSION],
         };
     }
 
@@ -866,14 +907,14 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
 
     private auditStructuredApproval(
         request: AgentPolicyApprovalRequest,
-        choice: PolicyChoice,
+        choice: ReviewerDecision | PolicyChoice,
         result: PolicyResult,
         outcome: PolicyApprovalAuditOutcome,
     ): void {
         const authority: PolicyApprovalAuditRecord["authority"] =
-            request.reviewSource === PolicyApprovalReviewSource.ANCESTOR_AUTHORITY
+            request.reviewSource === PolicyApprovalRoute.ANCESTOR_AUTHORITY
                 ? {
-                    kind: "ANCESTOR_AUTHORITY",
+                    kind: request.reviewSource,
                     scope: request.authority.matchedPattern,
                     lifetime: request.authority.matchedLifetime,
                     status: request.authority.matchedStatus,
@@ -881,7 +922,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
                     resolutionSource: request.authority.resolutionSource,
                 }
                 : {
-                    kind: "POLICY_DEFAULT_ASK_LLM",
+                    kind: request.reviewSource,
                     policyArea: request.policyArea,
                     fallbackRevision: request.fallbackRevision,
                 };
@@ -921,7 +962,12 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
             timestamp: new Date().toISOString(),
             sessionIdentifier: this.rootAgentIdentifier,
             requestId: context.requestId,
-            route: "USER",
+            route: PolicyApprovalRoute.USER,
+            ...(context.escalation && {escalation: {
+                question: context.escalation.question,
+                guided: outcome === PolicyApprovalAuditOutcome.DECIDED && !!choice.guide,
+                slip: choice.guide?.slip,
+            }}),
             outcome,
             requester: {
                 agentIdentifier: context.requestingAgentIdentifier,
@@ -947,36 +993,43 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
     }
 
     private validatedAgentChoice(
-        choice: PolicyChoice,
-        request: AgentPolicyApprovalRequest,
+        decision: ReviewerDecision,
+        original: AgentPolicyApprovalRequest,
+        current: AgentPolicyApprovalRequest,
     ): PolicyChoice {
-        if (choice.accessType !== request.accessType) {
+        const {uri, accessType, status, lifetime, reason} = decision;
+        if (accessType !== original.accessType || accessType !== current.accessType) {
             throw new Error("the access type did not match the pending operation");
         }
-        if (choice.status !== PolicyResponse.ALLOWED && choice.status !== PolicyResponse.DENIED) {
+        if (status !== ReviewerVerdict.ALLOWED && status !== ReviewerVerdict.DENIED) {
             throw new Error("the response was unsupported");
         }
-        const scope = resolveUri(request.accessType, choice.uri);
-        if (!request.allowedScopes.includes(scope)) {
-            throw new Error("the selected scope exceeded the approving agent's authority");
-        }
-        if (!request.allowedLifetimes.includes(choice.lifetime)) {
-            throw new Error("the selected lifetime exceeded the approving agent's authority");
+        let scope = uri;
+        for (const request of [original, current]) {
+            scope = resolveUri(accessType, scope);
+            if (!request.allowedScopes.includes(scope)) {
+                throw new Error("the selected scope exceeded the approving agent's authority");
+            }
+            if (!request.allowedLifetimes.includes(lifetime)) {
+                throw new Error("the selected lifetime exceeded the approving agent's authority");
+            }
         }
         return {
-            ...choice,
             uri: scope,
-            reason: boundedText(choice.reason, 2_000) || "Agent policy approver supplied no reason.",
+            accessType,
+            status: status === ReviewerVerdict.ALLOWED ? PolicyResponse.ALLOWED : PolicyResponse.DENIED,
+            lifetime,
+            reason: boundedText(reason, 2_000) || "Agent policy approver supplied no reason.",
         };
     }
 
     private async askUser(
         requester: PolicyPrincipal,
-        uri: string,
-        accessType: PolicyAccessType,
+        target: PolicyTarget,
         oncePolicies: PolicyEngine,
         toolCall: PolicyToolCallContext,
         signal?: AbortSignal,
+        escalation?: ReviewerEscalation,
     ): Promise<PolicyResult> {
         const deadline = new PolicyApprovalDeadline(this.userApprovalTimeoutMilliseconds, {
             signal,
@@ -984,8 +1037,13 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
         });
         try {
             return await this.resolveUserApproval(
-                requester, uri, accessType, oncePolicies, toolCall, deadline,
+                requester, target, oncePolicies, toolCall, deadline, escalation,
             );
+        } catch (error) {
+            if (!escalation) throw error;
+            const result = failedClosedResult(target.uri, target.accessType, "Unable to complete reviewer escalation.");
+            this.auditStructuredApproval(escalation.request, escalation.decision, result, PolicyApprovalAuditOutcome.FAILED_CLOSED);
+            return result;
         } finally {
             deadline.dispose();
         }
@@ -993,24 +1051,41 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
 
     private async resolveUserApproval(
         requester: PolicyPrincipal,
-        uri: string,
-        accessType: PolicyAccessType,
+        target: PolicyTarget,
         oncePolicies: PolicyEngine,
         toolCall: PolicyToolCallContext,
         deadline: PolicyApprovalDeadline,
+        escalation?: ReviewerEscalation,
     ): Promise<PolicyResult> {
+        const {uri, accessType} = target;
         const signal = deadline.signal;
         const path = this.pathToRoot(requester);
         const pathSnapshot = this.principalPathSnapshot(path);
         const fallback = this.fallbackSnapshot(accessType);
         const requestContext = this.policyRequestContext(
-            crypto.randomUUID(),
+            escalation?.request.requestId ?? crypto.randomUUID(),
             requester,
             path,
             toolCall,
         );
-        const complete = (choice: PolicyChoice) => {
+        const expected = escalation ? PolicyFallbackResponse.ask_llm : PolicyFallbackResponse.ask_user;
+        const routeActive = () => this.isUnchangedFallback(fallback)
+            && this.defaultResponses[fallback.area] === expected
+            && (!escalation || this.guidance.retains(escalation.request.guidance));
+        let promptStarted = false;
+        if (escalation) requestContext.escalation = {question: escalation.decision.reason.trim(), canGuide: false};
+        const complete = async (choice: PolicyChoice, failure?: string) => {
             deadline.expireIfOverdue();
+            if (escalation && !promptStarted) {
+                const result = failedClosedResult(uri, accessType, userApprovalInactiveReason(signal));
+                this.auditStructuredApproval(escalation.request, escalation.decision, result, PolicyApprovalAuditOutcome.FAILED_CLOSED);
+                return result;
+            }
+            if (failure) {
+                const result = failedClosedResult(uri, accessType, failure);
+                this.auditUserApproval(requestContext, uri, accessType, choice, result, PolicyApprovalAuditOutcome.FAILED_CLOSED);
+                return result;
+            }
             return this.completeUserApproval(
                 requester,
                 uri,
@@ -1018,7 +1093,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
                 oncePolicies,
                 path,
                 pathSnapshot,
-                fallback,
+                routeActive() && target.isCurrent(),
                 requestContext,
                 choice,
                 signal,
@@ -1031,16 +1106,23 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
             {
                 beforePrompt: () => {
                     deadline.expireIfOverdue();
-                    return this.queuedUserApprovalResolution(
-                        requester,
-                        uri,
-                        accessType,
-                        oncePolicies,
-                        path,
-                        pathSnapshot,
-                        fallback,
-                        signal,
-                    );
+                    const active = routeActive();
+                    const result = !target.isCurrent() || (escalation && !active)
+                        ? failedClosedResult(uri, accessType, "Pending policy request is no longer active.")
+                        : this.queuedUserApprovalResolution(
+                            requester, uri, accessType, oncePolicies, path, pathSnapshot, active, signal,
+                        );
+                    promptStarted = !result;
+                    if (result && escalation) {
+                        // No human was prompted. Record the reviewer's request, not a fictional user decision.
+                        this.auditStructuredApproval(escalation.request, escalation.decision, result,
+                            result.resolutionSource === PolicyResolutionSource.SYSTEM
+                                ? PolicyApprovalAuditOutcome.FAILED_CLOSED
+                                : PolicyApprovalAuditOutcome.SUPERSEDED);
+                    } else if (requestContext.escalation) {
+                        requestContext.escalation.canGuide = this.guidance.canAdd(requester.agentIdentifier, uri);
+                    }
+                    return result;
                 },
                 complete,
             },
@@ -1056,7 +1138,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
         oncePolicies: PolicyEngine,
         path: PolicyPrincipal[],
         pathSnapshot: PrincipalPathSnapshot,
-        fallback: FallbackSnapshot,
+        routeActive: boolean,
         signal?: AbortSignal,
     ): PolicyResult | undefined {
         if (signal?.aborted || this.closing || !this.isActivePrincipalPath(path)) {
@@ -1073,17 +1155,13 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
         if (once) return once;
 
         const ancestor = this.resolveAncestorAuthority(requester, uri, accessType);
-        if (ancestor.kind === "denied") return ancestor.result;
-        if (ancestor.kind === "authority") {
+        if (ancestor.kind === AncestorResolutionKind.DENIED) return ancestor.result;
+        if (ancestor.kind === AncestorResolutionKind.AUTHORITY) {
             return failedClosedResult(uri, accessType, "Policy authority changed while approval was queued.");
         }
         // Unrelated policy revisions must not reject this request; re-resolving the
         // relevant target and checking context/fallback is the authority check.
-        if (
-            !this.isUnchangedContextPath(pathSnapshot)
-            || !this.isUnchangedFallback(fallback)
-            || this.defaultResponses[fallback.area] !== PolicyFallbackResponse.ask_user
-        ) {
+        if (!this.isUnchangedContextPath(pathSnapshot) || !routeActive) {
             return failedClosedResult(uri, accessType, "User policy approval is no longer active.");
         }
         return undefined;
@@ -1096,7 +1174,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
         oncePolicies: PolicyEngine,
         path: PolicyPrincipal[],
         pathSnapshot: PrincipalPathSnapshot,
-        fallback: FallbackSnapshot,
+        routeActive: boolean,
         requestContext: PolicyApprovalRequestContext,
         choice: PolicyChoice,
         signal?: AbortSignal,
@@ -1104,60 +1182,86 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
         if (
             signal?.aborted
             || this.closing
-            || !this.isUnchangedFallback(fallback)
-            || this.defaultResponses[fallback.area] !== PolicyFallbackResponse.ask_user
+            || !this.isActivePrincipalPath(path)
+            || !this.isUnchangedContextPath(pathSnapshot)
+            || !routeActive
         ) {
             const result = failedClosedResult(uri, accessType, userApprovalInactiveReason(signal));
-            this.auditUserApproval(requestContext, uri, accessType, choice, result, "FAILED_CLOSED");
+            this.auditUserApproval(requestContext, uri, accessType, choice, result, PolicyApprovalAuditOutcome.FAILED_CLOSED);
+            return result;
+        }
+        if (requestContext.escalation && (
+            !isPolicyReason(choice.reason, choice.lifetime)
+            || ![PolicyResponse.ALLOWED, PolicyResponse.DENIED].includes(choice.status)
+            || (choice.guide && (choice.lifetime !== PolicyLifetime.ONCE || !requestContext.escalation.canGuide
+                || !this.guidance.canAdd(requester.agentIdentifier, uri)))
+        )) {
+            const result = failedClosedResult(uri, accessType, "Reviewer escalation cancelled or invalid human response.");
+            this.auditUserApproval(requestContext, uri, accessType, choice, result, PolicyApprovalAuditOutcome.FAILED_CLOSED);
+            return result;
+        }
+        if ((requestContext.escalation || isFilesystemAccess(accessType)) && (choice.accessType !== accessType
+            || !policyScopeHierarchy(uri, accessType).includes(choice.uri)
+            || !userPolicyLifetimes(accessType).includes(choice.lifetime))) {
+            const result = failedClosedResult(uri, accessType, isFilesystemAccess(accessType)
+                ? "Invalid filesystem approval type, scope, or lifetime." : "Invalid network approval type, scope, or lifetime.");
+            this.auditUserApproval(requestContext, uri, accessType, choice, result, PolicyApprovalAuditOutcome.FAILED_CLOSED);
             return result;
         }
         const resolvedWhilePending = requester.policies.evaluate(uri, accessType)
             ?? oncePolicies.evaluate(uri, accessType);
         if (resolvedWhilePending) {
+            // Never turn a human refusal into a grant. Do not overwrite the concurrent rule either.
+            if (choice.status === PolicyResponse.DENIED && resolvedWhilePending.matchedStatus === PolicyResponse.ALLOWED) {
+                const result = failedClosedResult(uri, accessType, "Human denial conflicts with a concurrent approval.");
+                this.auditUserApproval(requestContext, uri, accessType, choice, result, PolicyApprovalAuditOutcome.FAILED_CLOSED);
+                return result;
+            }
             this.auditUserApproval(
                 requestContext,
                 uri,
                 accessType,
                 choice,
                 resolvedWhilePending,
-                "SUPERSEDED",
+                PolicyApprovalAuditOutcome.SUPERSEDED,
             );
             return resolvedWhilePending;
         }
-        if (!this.isActivePrincipalPath(path)) {
-            const result = failedClosedResult(uri, accessType, "User policy approval is no longer active.");
-            this.auditUserApproval(requestContext, uri, accessType, choice, result, "FAILED_CLOSED");
-            return result;
-        }
         const ancestor = this.resolveAncestorAuthority(requester, uri, accessType);
-        if (ancestor.kind === "denied") {
-            this.auditUserApproval(requestContext, uri, accessType, choice, ancestor.result, "SUPERSEDED");
+        if (ancestor.kind === AncestorResolutionKind.DENIED) {
+            this.auditUserApproval(requestContext, uri, accessType, choice, ancestor.result, PolicyApprovalAuditOutcome.SUPERSEDED);
             return ancestor.result;
         }
-        if (ancestor.kind === "authority") {
+        if (ancestor.kind === AncestorResolutionKind.AUTHORITY) {
             const result = failedClosedResult(uri, accessType, "Policy authority changed while approval was pending.");
-            this.auditUserApproval(requestContext, uri, accessType, choice, result, "FAILED_CLOSED");
-            return result;
-        }
-        if (!this.isUnchangedContextPath(pathSnapshot)) {
-            const result = failedClosedResult(uri, accessType, "User policy approval is no longer active.");
-            this.auditUserApproval(requestContext, uri, accessType, choice, result, "FAILED_CLOSED");
-            return result;
-        }
-        if (isFilesystemAccess(accessType) && (choice.accessType !== accessType
-            || !policyScopeHierarchy(uri, accessType).includes(choice.uri)
-            || !userPolicyLifetimes(accessType).includes(choice.lifetime))) {
-            const result = failedClosedResult(uri, accessType, "Invalid filesystem approval type, scope, or lifetime.");
-            this.auditUserApproval(requestContext, uri, accessType, choice, result, "FAILED_CLOSED");
+            this.auditUserApproval(requestContext, uri, accessType, choice, result, PolicyApprovalAuditOutcome.FAILED_CLOSED);
             return result;
         }
         if (isPersistedLifetime(choice.lifetime)) {
-            this.database.upsertPolicies([policyFromChoice(choice)]);
+            try {
+                this.database.upsertPolicies([policyFromChoice(choice)]);
+            } catch {
+                const result = failedClosedResult(uri, accessType, "Unable to save the selected user policy.");
+                this.auditUserApproval(requestContext, uri, accessType, choice, result, PolicyApprovalAuditOutcome.FAILED_CLOSED);
+                return result;
+            }
         }
         if (choice.lifetime === PolicyLifetime.ONCE) {
             oncePolicies.addStoredPolicies(this.scopedApprovalPolicies(requester, choice, oncePolicies));
         } else {
             this.installApprovalPolicies(path, choice);
+        }
+
+        if (requestContext.escalation && choice.guide) {
+            this.guidance.add({
+                agentIdentifier: requester.agentIdentifier,
+                accessType,
+                target: uri,
+                scope: choice.uri,
+                status: choice.status,
+                reason: choice.reason,
+                slip: choice.guide.slip,
+            });
         }
 
         const effectiveLifetime = requester.agentIdentifier !== this.rootAgentIdentifier
@@ -1174,7 +1278,7 @@ export class PolicyRuntime implements PolicyPrincipalRegistry {
             matchedStatus: choice.status,
             matchedReason: choice.reason,
         });
-        this.auditUserApproval(requestContext, uri, accessType, choice, result, "DECIDED");
+        this.auditUserApproval(requestContext, uri, accessType, choice, result, PolicyApprovalAuditOutcome.DECIDED);
         return result;
     }
 
@@ -1280,13 +1384,7 @@ function filesystemPolicies(policies: Policy[]): Policy[] {
         .filter((policy) => Object.keys(policy.info).length > 0);
 }
 
-function policyFromChoice(choice: {
-    uri: string;
-    accessType: PolicyAccessType;
-    lifetime: PolicyLifetime;
-    status: PolicyResponse;
-    reason: string;
-}): Policy {
+function policyFromChoice(choice: PolicyChoice): Policy {
     return {
         pattern: resolveUri(choice.accessType, choice.uri),
         info: {
@@ -1300,11 +1398,11 @@ function policyFromChoice(choice: {
     };
 }
 
-function auditDecision(choice: PolicyChoice): PolicyApprovalAuditRecord["decision"] {
+function auditDecision(choice: ReviewerDecision | PolicyChoice): PolicyApprovalAuditRecord["decision"] {
     return {
         scope: choice.uri,
         lifetime: choice.lifetime,
-        status: choice.status,
+        status: ReviewerVerdict[choice.status],
         reason: choice.reason,
     };
 }

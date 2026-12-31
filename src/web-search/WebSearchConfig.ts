@@ -1,4 +1,4 @@
-import fs from "node:fs";
+import {JsonFile} from "../storage/JsonFile.js";
 import os from "node:os";
 import path from "node:path";
 import {WebSearchProviderId} from "./SearchProvider.js";
@@ -36,19 +36,7 @@ export type WebSearchConfig = {
 };
 
 export function loadWebSearchConfig(file = defaultWebSearchConfigFile()): WebSearchConfig {
-    let contents: string;
-    try {
-        contents = fs.readFileSync(file, "utf8");
-    } catch (error) {
-        if (isNodeError(error) && error.code === "ENOENT") return defaultWebSearchConfig();
-        throw new Error(`Unable to read web-search configuration from ${file}.`, {cause: error});
-    }
-
-    try {
-        return parseWebSearchConfig(JSON.parse(contents));
-    } catch (error) {
-        throw new Error(`Invalid web-search configuration in ${file}.`, {cause: error});
-    }
+    return new JsonFile(file, "web-search configuration", parseWebSearchConfig, defaultWebSearchConfig).load();
 }
 
 export function defaultWebSearchConfigFile(): string {
@@ -176,8 +164,4 @@ function exactKeys(value: Record<string, unknown>, allowed: readonly string[], d
     if (unexpected.length > 0) {
         throw new Error(`${description} contains unsupported keys: ${unexpected.join(", ")}`);
     }
-}
-
-function isNodeError(error: unknown): error is NodeJS.ErrnoException {
-    return error instanceof Error && "code" in error;
 }

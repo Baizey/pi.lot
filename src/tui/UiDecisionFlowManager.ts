@@ -3,6 +3,7 @@ import {wrapTextWithAnsi} from "@earendil-works/pi-tui";
 import {
     decisionDisplayText,
     decisionFieldLines,
+    formatUiDecisionFields,
     formatUiDecisionPrompt,
     type UiDecisionContext,
     type UiDecisionField,
@@ -66,6 +67,11 @@ export type UiSelectDecisionOption<T> = {
     next: ValueOrLambda<T, keyof T | null>;
 };
 
+export enum UiDecisionType {
+    SELECT = "select",
+    INPUT = "input",
+}
+
 export type UiDecision<T> = UiSelectDecision<T> | UiInputDecision<T>;
 
 export enum UiFlowShortcut {
@@ -87,15 +93,15 @@ export type UiDecisionFlowOptions<T> = {
 };
 
 export type UiSelectDecision<T> = {
-    type: "select";
+    type: UiDecisionType.SELECT;
     title: ValueOrLambda<T, string>;
     context?: ValueOrLambda<T, UiDecisionContext>;
     key: keyof T;
-    options: UiSelectDecisionOption<T>[];
+    options: ValueOrLambda<T, UiSelectDecisionOption<T>[]>;
 };
 
 export type UiInputDecision<T> = {
-    type: "input";
+    type: UiDecisionType.INPUT;
     title: ValueOrLambda<T, string>;
     context?: ValueOrLambda<T, UiDecisionContext>;
     key: keyof T;
@@ -171,7 +177,7 @@ export class UiDecisionFlowManager {
         options: UiDecisionFlowOptions<T>,
     ): Promise<T | UiFlowShortcut> {
         let result: T | UiFlowShortcut;
-        if (options.signal?.aborted) {
+        if (!this.ctx.hasUI || !this.ctx.ui?.select || options.signal?.aborted) {
             result = cancel();
         } else {
             const resolvedBeforeStart = options.beforeStart?.();
@@ -194,7 +200,7 @@ export class UiDecisionFlowManager {
         cancel: () => T,
         options: UiDecisionFlowOptions<T>,
     ): Promise<T | UiFlowShortcut> {
-        if (!this.ctx.hasUI || !this.ctx.ui?.select || options.signal?.aborted) return cancel();
+        if (options.signal?.aborted) return cancel();
 
         const endAttentionWait = this.beginAttentionWait(options.attention, options.signal);
         try {
@@ -277,9 +283,9 @@ export class UiDecisionFlowManager {
         const context = decision.context ? parse(decision.context, state) : undefined;
 
         switch (decision.type) {
-            case "select":
+            case UiDecisionType.SELECT:
                 return this.resolveSelectDecision(decision, state, title, context, options);
-            case "input":
+            case UiDecisionType.INPUT:
                 return this.resolveInputDecision(decision, state, formatUiDecisionPrompt(title, context), options.signal);
             default:
                 throw new Error(`Decision type ${(decision as {type: string}).type} not supported.`);
@@ -293,18 +299,19 @@ export class UiDecisionFlowManager {
         context: UiDecisionContext | undefined,
         options: UiDecisionFlowOptions<T>,
     ): Promise<UiSelectDecisionOption<T> | UiFlowShortcut | null> {
-        const renderedOptions = decision.options.map((option) => renderOptionTitle(option, state));
+        const choices = parse(decision.options, state);
+        const renderedOptions = choices.map((option) => renderOptionTitle(option, state));
         const lookup = Object.fromEntries(renderedOptions.map((renderedTitle, index) => (
-            [renderedTitle, decision.options[index]]
+            [renderedTitle, choices[index]]
         )));
 
-        const choice = options.shortcuts?.enabled && hasShortcutUi(this.ctx)
-            ? await shortcutSelect(this.ctx.ui, title, renderedOptions, context, options.signal, options.attention)
+        const choice = options.shortcuts && hasShortcutUi(this.ctx)
+            ? await shortcutSelect(this.ctx.ui, title, renderedOptions, context, !!options.shortcuts.enabled, options.signal, options.attention)
             : await this.ctx.ui!.select(formatUiDecisionPrompt(title, context), renderedOptions, {signal: options.signal});
 
         if (!choice || options.signal?.aborted) return null;
-        if (isUiFlowShortcut(choice)) return choice;
-        return lookup[choice] ?? null;
+        if (isUiFlowShortcut(choice)) return options.shortcuts?.enabled ? choice : null;
+        return Object.hasOwn(lookup, choice) ? lookup[choice] : null;
     }
 
     private async resolveInputDecision<T>(
@@ -332,16 +339,28 @@ function hasShortcutUi(ctx: ExtensionContext): ctx is ExtensionContext & {ui: Sh
     return ctx.mode === "tui" && typeof (ctx.ui as {custom?: unknown} | undefined)?.custom === "function";
 }
 
+/** Keep the full details scrollable without enabling permission shortcuts. */
+export async function confirmWithDetails(
+    ctx: ExtensionContext, title: string, action: string, fields: readonly UiDecisionField[],
+): Promise<boolean> {
+    if (!hasShortcutUi(ctx)) {
+        return ctx.ui.confirm(title, formatUiDecisionFields(fields));
+    }
+    const choice = await shortcutSelect(ctx.ui, title, ["Cancel", action], {summary: fields, details: []}, false);
+    return choice === action;
+}
+
 async function shortcutSelect(
     ui: ShortcutCustomUi,
     title: string,
     options: string[],
     context: UiDecisionContext | undefined,
+    allowShortcuts: boolean,
     signal?: AbortSignal,
     attention?: UiDecisionAttention,
 ): Promise<string | UiFlowShortcut | undefined> {
     return ui.custom<string | UiFlowShortcut | undefined>((tui, theme, keybindings, done) => {
-        return new ShortcutSelectComponent(tui, theme, keybindings, done, title, options, context, signal);
+        return new ShortcutSelectComponent(tui, theme, keybindings, done, title, options, context, allowShortcuts, signal);
     }, attention ? {blocked: attention} : undefined);
 }
 
@@ -359,6 +378,7 @@ class ShortcutSelectComponent implements Component {
         private readonly title: string,
         private readonly options: string[],
         private readonly context: UiDecisionContext | undefined,
+        private readonly allowShortcuts: boolean,
         private readonly signal?: AbortSignal,
     ) {
         if (signal?.aborted) queueMicrotask(() => this.complete(undefined));
@@ -379,8 +399,8 @@ class ShortcutSelectComponent implements Component {
 
     handleInput(data: string): void {
         if (this.completed) return;
-        if (this.isRight(data)) return this.complete(UiFlowShortcut.ALLOW_ALL_ONCE);
-        if (this.isLeft(data)) return this.complete(UiFlowShortcut.DENY_ALL_ONCE);
+        if (this.allowShortcuts && this.isRight(data)) return this.complete(UiFlowShortcut.ALLOW_ALL_ONCE);
+        if (this.allowShortcuts && this.isLeft(data)) return this.complete(UiFlowShortcut.DENY_ALL_ONCE);
         if (this.matches(data, "tui.input.tab") || data === "\t") {
             this.showRequest = !this.showRequest;
         } else if (this.isUp(data)) {
@@ -480,6 +500,7 @@ class ShortcutSelectComponent implements Component {
         const review = `${tab} ${request ? "choices" : "full request"}`;
         const fullShortcuts = `${left} deny once · ${right} allow once`;
         const shortcuts = displayWidth(fullShortcuts) <= width ? fullShortcuts : `Once ${left}:deny ${right}:allow`;
+        if (!this.allowShortcuts) return [navigation, review].slice(0, maximum).map(hint => this.color(ThemeColor.dim, hint));
         const hints = width >= 60 ? [navigation, `${review} · ${shortcuts}`]
             : [`${movement} · ${enter} select`, `${escape} cancel · ${tab} ${request ? "choices" : "request"}`, shortcuts];
         const bounded = hints.length <= maximum ? hints

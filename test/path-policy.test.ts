@@ -7,6 +7,7 @@ import type {ExtensionContext} from "@earendil-works/pi-coding-agent";
 import {PolicyEngine} from "../src/policy/PolicyEngine";
 import PolicyRuntime from "../src/policy/PolicyRuntime";
 import {PolicyDecisionFlow} from "../src/policy/PolicyDecisionFlow";
+import {ReviewerVerdict, type ReviewerDecision} from "../src/policy/AgentPolicyDecisionFlow.js";
 import type {PolicyChoice, QueuedPolicyApproval} from "../src/policy/PolicyDecisionFlow";
 import {scriptedPolicyApproval} from "./fixtures/QueuedPolicyApproval.js";
 import {createMemoryPolicyDao} from "./fixtures/MemoryPolicyDao.js";
@@ -25,7 +26,7 @@ import {resolvePhysicalPath} from "../src/policy/path/validation.js";
 import {PolicyDao} from "../src/storage/PolicyDao";
 import {SqliteDatabase} from "../src/storage/sqlite.js";
 import type {UiDecision} from "../src/tui/UiDecisionFlowManager.js";
-import {UiDecisionFlowManager, UiFlowShortcut,} from "../src/tui/UiDecisionFlowManager.js";
+import {UiDecisionFlowManager, UiDecisionType, UiFlowShortcut} from "../src/tui/UiDecisionFlowManager.js";
 
 const TEST_AGENT_IDENTIFIER = "path-policy-test-agent";
 
@@ -482,19 +483,19 @@ test("subagent policy capabilities snapshot complete parent areas without becomi
             reason: "parent granted after spawn",
         },
     ]);
-    const agentChoices: PolicyChoice[] = [
+    const agentChoices: ReviewerDecision[] = [
         {
             uri: target,
             accessType: PolicyAccessType.FS_READ,
             lifetime: PolicyLifetime.ONCE,
-            status: PolicyResponse.ALLOWED,
+            status: ReviewerVerdict.ALLOWED,
             reason: "blank child requested read",
         },
         {
             uri: laterTarget,
             accessType: PolicyAccessType.FS_READ,
             lifetime: PolicyLifetime.ONCE,
-            status: PolicyResponse.ALLOWED,
+            status: ReviewerVerdict.ALLOWED,
             reason: "snapshot child still requested read",
         },
     ];
@@ -849,7 +850,7 @@ test("the decision flow manager supports TUI allow-once and deny-once shortcuts"
             },
         } as unknown as ExtensionContext;
         const statusDecision = {
-            type: "select",
+            type: UiDecisionType.SELECT,
             key: "status",
             title: "Path policy decision",
             options: [{title: "Allow", value: PolicyResponse.ALLOWED, next: null}],

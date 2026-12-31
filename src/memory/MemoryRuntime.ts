@@ -3,7 +3,7 @@ import type {ExtensionContext, UsageRecord} from "@earendil-works/pi-coding-agen
 import {Type, type Static} from "typebox";
 import {Check} from "typebox/value";
 import {ArchiveLock} from "../server/ArchiveLock.js";
-import {JsonDefaultsFile} from "../storage/JsonDefaultsFile.js";
+import {JsonFile} from "../storage/JsonFile.js";
 import {DreamCompressor, needsCompression} from "./DreamCompressor.js";
 import {DreamEditor} from "./DreamEditor.js";
 import {DreamSessionLog, type SessionOutcome} from "./DreamSessionLog.js";
@@ -54,14 +54,14 @@ function decode(value: unknown): MemorySettings {
 
 /** Only /memory dream starts a run; there is no scheduler. */
 export class MemoryRuntime {
-    private readonly file: JsonDefaultsFile<MemorySettings>;
+    private readonly file: JsonFile<MemorySettings>;
 
     constructor(
         private readonly directory = memoryDirectory(),
         private readonly appendUsage?: (record: UsageRecord) => void,
         private readonly editor = new DreamEditor(),
     ) {
-        this.file = new JsonDefaultsFile<MemorySettings>(path.join(directory, "settings.json"), "memory settings", decode,
+        this.file = new JsonFile<MemorySettings>(path.join(directory, "settings.json"), "memory settings", decode,
             () => ({model: AUTO_SUBAGENT_MODEL, thinking: "medium", readers: DEFAULT_READERS}));
     }
 

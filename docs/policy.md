@@ -159,6 +159,24 @@ Each area accepts one fallback:
 
 The `ask_llm` reviewer receives bounded operation and task context and only a structured decision tool. It can create `ONCE` or `SESSION` decisions, never durable policy. Missing, malformed, stale, cancelled, or timed-out reviews fail closed.
 
+### Reviewer escalation and policy slips
+
+For an unmatched operation routed to `ask_llm`, the reviewer can return **allow**, **deny**, or **ask the user**. Only an explicit, validated `ASK_USER` opens a human prompt. An error, timeout, or denial never becomes an escalation. A repeated submission invalidates the review, even if the first attempt failed validation. Reviews based on an ancestor's existing authority still only allow or deny.
+
+The prompt shows the reviewer's question alongside the original operation. Choose a scope, decision, and lifetime. Both allow and deny require a reason (1–2,000 plain-text characters; synchronized rules also have a 4,096-byte UTF-8 limit). Tab still shows the full request. One-key allow/deny shortcuts are disabled for escalations. Cancelling fails closed without adding a rule or guidance. If a concurrent grant conflicts with a human denial, the pending operation is denied without replacing that grant.
+
+- **Once** remains the default. It affects this tool call only and adds no guidance.
+- **Once + guide this branch** makes the same once-only decision and records its explanation for future `ask_llm` reviews of this agent and its descendants. Type a reason or select and confirm a saved slip. For example, “Read issue fixtures for this repository; ask before contacting external services.”
+- Ordinary session, local and synchronized lifetimes create **actual rules** with their usual reach and persistence, including the reason. They do not create sticky guidance.
+
+Guidance is reviewer context, never a rule. The reviewer sees the original access, target, scope, decision and rationale. It must still decide each miss. When guidance is present, model decisions are limited to `ONCE`: a session decision would also install rules on ancestors. A fresh session, even a reload, starts without guidance. Releasing a principal removes its entries. If the session reaches 24 entries or lacks room for another full answer in a 32 KB budget, guidance is unavailable until space is freed. Existing entries are never silently dropped.
+
+Use **`/policy` → Active guidance** to inspect and revoke individual entries. Revocation affects future reviews and invalidates outstanding model answers and pending escalations based on that entry. It does not undo decisions or effects already made.
+
+**`/policy` → Create slip** saves a named rationale in `~/.pilot/policy-slips.json`. The library is local, not synchronized. Saving a slip never activates it. Editing or deleting it does not change previously confirmed explanations. A slip changed during confirmation must be selected afresh.
+
+**Privacy:** session-only applicability does not imply secret storage. Reasons appear in approval logs and can reach the requesting agent. Active explanations are sent to the reviewer provider and can appear in saved or archived reviewer transcripts. Keep credentials out of reasons and slips.
+
 ## Configure defaults
 
 Open the per-area settings picker in the interactive terminal TUI, or report current values in other modes:
@@ -193,7 +211,7 @@ If a saved file still contains the retired `fs_mmap` key, back it up and remove 
 
 ## Interactive approvals
 
-An interactive policy miss asks for:
+A direct `ask_user` policy miss asks for:
 
 1. a filesystem path scope or network scope;
 2. allow or deny;
@@ -261,7 +279,7 @@ User, ancestor-authority, and `ask_llm` approval outcomes are appended as JSON l
 ~/.pilot/logs/<session-id>.log
 ```
 
-Records include requester ancestry, operation, command/purpose, authority route, selected scope/lifetime, reason, and result. The directory and files use user-only permissions, but their contents may be sensitive. They are approval logs, not a record of every allowed filesystem or network effect.
+Records include requester ancestry, operation, command/purpose, authority route, selected scope/lifetime, reason, and result. Escalated human decisions use the USER route and original request ID, with the reviewer question, whether guidance was added, and any selected slip name. The directory and files use user-only permissions, but their contents may be sensitive. They are approval logs, not a record of every allowed filesystem or network effect.
 
 For a denial, inspect its reason and resolution source. A `SYSTEM` block can mean a configured fallback or a fail-closed runtime safeguard, not an OS permission error or an expired user approval. Diagnose that reason rather than retrying through another tool or assuming new approval will fix it.
 

@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import {ADDITIVE_POLICY_AREAS, initialPolicyDefaults, parsePolicyDefaults, PolicyDefaultJsonStorage} from "../src/policy/defaults.js";
 import {APPLICATION_POLICY_CHANNELS} from "./fixtures/ApplicationPolicyChannels.js";
+import {ReviewerVerdict} from "../src/policy/AgentPolicyDecisionFlow.js";
 import PolicyRuntime from "../src/policy/PolicyRuntime.js";
 import {
     POLICY_AREAS,
@@ -196,7 +197,7 @@ test("a persisted ask_llm default routes policy misses to the structured reviewe
                     uri: request.allowedScopes[0]!,
                     accessType: request.accessType,
                     lifetime: PolicyLifetime.ONCE,
-                    status: PolicyResponse.ALLOWED,
+                    status: ReviewerVerdict.ALLOWED,
                     reason: "Persisted ask_llm default reviewed the request.",
                 };
             },

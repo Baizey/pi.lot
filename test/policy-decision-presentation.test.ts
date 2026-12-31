@@ -7,7 +7,7 @@ import {PolicyDecisionFlow} from "../src/policy/PolicyDecisionFlow.js";
 import {promptPolicyChoice} from "./fixtures/QueuedPolicyApproval.js";
 import {policyScopeHierarchy} from "../src/policy/PolicyScope.js";
 import {PolicyAccessType, PolicyLifetime, PolicyResponse} from "../src/policy/types.js";
-import {UiDecisionFlowManager, type UiDecision} from "../src/tui/UiDecisionFlowManager.js";
+import {confirmWithDetails, UiDecisionFlowManager, UiDecisionType, type UiDecision} from "../src/tui/UiDecisionFlowManager.js";
 import type {TextComponent} from "../src/tui/terminalText.js";
 
 type PromptFactory<T> = (
@@ -92,6 +92,52 @@ function key(component: TextComponent, input: string): void {
     assert.ok(component.handleInput);
     component.handleInput(input);
 }
+
+test("long guidance can be inspected before revocation and defaults to cancellation", async () => {
+    const harness = new PromptHarness();
+    harness.terminal.rows = 20;
+    const confirm = () => confirmWithDetails(harness.context, "Revoke guidance?", "Revoke", [
+        {label: "Reason", value: "A line\n".repeat(30) + "Final condition", multiline: true},
+    ]);
+    const cancel = confirm();
+    const first = await harness.prompt(0);
+    assert.match(plain(first), /› Cancel/);
+    key(first, "\r");
+    assert.equal(await cancel, false);
+    const result = confirm();
+    const view = await harness.prompt(1);
+    key(view, "\t");
+    for (let i = 0; i < 40; i++) key(view, "\x1b[B");
+    assert.match(plain(view), /Final condition/);
+    key(view, "\t");
+    key(view, "\x1b[B");
+    key(view, "\r");
+    assert.equal(await result, true);
+});
+
+test("escalations retain Tab review without one-key shortcuts and default to plain once", async () => {
+    const harness = new PromptHarness();
+    const result = harness.flow().askForPolicy(target, PolicyAccessType.FS_WRITE, undefined,
+        {...request, escalation: {question: "Why is this needed?", canGuide: true}});
+    const scope = await harness.prompt(0);
+    assert.match(plain(scope), /Reviewer: Why is this needed/);
+    assert.doesNotMatch(plain(scope), /allow once/);
+    key(scope, "\x1b[C");
+    key(scope, "\t");
+    assert.match(plain(scope), /Request lines/);
+    key(scope, "\x1b[D");
+    assert.equal(harness.completions, 0);
+    key(scope, "\t");
+    key(scope, "\r");
+    key(await harness.prompt(1), "\r");
+    const lifetime = await harness.prompt(2);
+    assert.match(plain(lifetime), /› Once *\n/);
+    assert.match(plain(lifetime), /Once \+ guide this branch/);
+    harness.inputResult = "One exception";
+    key(lifetime, "\r");
+    assert.equal((await result).reason, "One exception");
+    assert.match(harness.inputTitles[0], /Lifetime: Once/);
+});
 
 test("human policy selections separate the heading, request fields, choices, and hints", async () => {
     const harness = new PromptHarness();
@@ -214,7 +260,7 @@ test("display escaping and theme changes do not alter the selected scope value",
     const harness = new PromptHarness();
     const unsafe = "scope\x1b[31m\t\u202e";
     const decision: UiDecision<{choice: string}> = {
-        type: "select",
+        type: UiDecisionType.SELECT,
         key: "choice",
         title: "Choose a scope",
         context: {summary: [{label: "Target", value: unsafe}], details: []},

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type {ExtensionContext} from "@earendil-works/pi-coding-agent";
 import type {UiDecision} from "../src/tui/UiDecisionFlowManager.js";
-import {UiDecisionFlowManager} from "../src/tui/UiDecisionFlowManager.js";
+import {UiDecisionFlowManager, UiDecisionType} from "../src/tui/UiDecisionFlowManager.js";
 
 type Approval = {
     choice: string;
@@ -74,7 +74,7 @@ test("decision flows are serialized and a queued flow can be cancelled", async (
 
 function decision(title: string): UiDecision<Approval> {
     return {
-        type: "select",
+        type: UiDecisionType.SELECT,
         key: "choice",
         title,
         options: [{title, value: title, next: null}],

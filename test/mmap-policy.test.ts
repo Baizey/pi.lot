@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {ReviewerVerdict} from "../src/policy/AgentPolicyDecisionFlow.js";
 import {PolicyRuntime} from "../src/policy/PolicyRuntime.js";
 import {PolicyDao} from "../src/storage/PolicyDao.js";
 import {SqliteDatabase} from "../src/storage/sqlite.js";
@@ -69,7 +70,10 @@ test("mmap ask_llm uses normal path scopes and nonpersistent lifetimes", async (
         assert.deepEqual(request.allowedScopes, [directory, "/"]);
         assert.deepEqual(request.allowedLifetimes, [PolicyLifetime.ONCE, PolicyLifetime.SESSION]);
         assert.equal(request.toolCall.command, "go build");
-        return {uri: request.uri, accessType: request.accessType, lifetime: choice, status: PolicyResponse.ALLOWED, reason: "test decision"};
+        return {
+            uri: request.uri, accessType: request.accessType, lifetime: choice,
+            status: ReviewerVerdict.ALLOWED, reason: "test decision",
+        };
     }});
     const run = () => runtime.once(root, directory, access, undefined, {toolName: "bash", command: "go build"});
     assert.equal((await run()).matchedStatus, PolicyResponse.DENIED);

@@ -8,6 +8,10 @@
 
 These policies do not authorize deployment, migrations or changes to live data.
 
+## TypeScript conventions
+
+Use enums instead of unions of string literals. Reference enum members at call sites and in comparisons so usages stay linked to their definition.
+
 ## Keep test runs bounded
 
 - On this workstation, an unrestricted Pilot runtime test run coincided with a system freeze that required a hard reboot. Start with the smallest relevant tests and run one suite at a time, including across subagents.

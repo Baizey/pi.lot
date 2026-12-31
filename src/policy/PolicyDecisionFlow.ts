@@ -9,7 +9,7 @@ import {
     PolicyResponse,
 } from "./types";
 import type {UiDecision, UiDecisionFlowManager, UiSelectDecisionOption} from "../tui/UiDecisionFlowManager";
-import {UiFlowShortcut} from "../tui/UiDecisionFlowManager";
+import {UiDecisionType, UiFlowShortcut} from "../tui/UiDecisionFlowManager";
 import type {UiDecisionContext, UiDecisionField} from "../tui/UiDecisionPrompt.js";
 import {policyScopeHierarchy, resolveUri} from "./PolicyScope.js";
 import {isPolicyReason, MAX_POLICY_REASON_LENGTH} from "./PolicyGuidance.js";
@@ -184,14 +184,14 @@ export class PolicyDecisionFlow implements QueuedPolicyApproval {
 
         return {
             scope: {
-                type: "select",
+                type: UiDecisionType.SELECT,
                 key: "scope",
                 title: `${policyKind} policy scope · 1/${steps}`,
                 context,
                 options: scopes.map((scope) => ({title: scope, value: scope, next: "status"})),
             },
             status: {
-                type: "select",
+                type: UiDecisionType.SELECT,
                 key: "status",
                 title: `${policyKind} policy decision · 2/${steps}`,
                 context,
@@ -201,7 +201,7 @@ export class PolicyDecisionFlow implements QueuedPolicyApproval {
                 ],
             },
             usage: {
-                type: "select",
+                type: UiDecisionType.SELECT,
                 key: "usage",
                 title: `${policyKind} policy lifetime · 3/${steps}`,
                 context,
@@ -211,7 +211,7 @@ export class PolicyDecisionFlow implements QueuedPolicyApproval {
                 },
             },
             source: {
-                type: "select",
+                type: UiDecisionType.SELECT,
                 key: "source",
                 title: "Guide this branch",
                 context,
@@ -221,7 +221,7 @@ export class PolicyDecisionFlow implements QueuedPolicyApproval {
                 ],
             },
             confirmed: {
-                type: "select",
+                type: UiDecisionType.SELECT,
                 key: "confirmed",
                 title: state => `Use /${state.source?.name} for this branch?`,
                 context,
@@ -231,7 +231,7 @@ export class PolicyDecisionFlow implements QueuedPolicyApproval {
                 ],
             },
             reason: {
-                type: "input",
+                type: UiDecisionType.INPUT,
                 key: "reason",
                 title: state => {
                     if (!escalation) return "Reason for denying access (optional)";

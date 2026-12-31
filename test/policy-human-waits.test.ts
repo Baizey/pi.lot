@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import test, {type TestContext} from "node:test";
 import type {ExtensionContext} from "@earendil-works/pi-coding-agent";
-import {PolicyApprovalReviewSource, type AgentPolicyApprovalRequest} from "../src/policy/AgentPolicyDecisionFlow.js";
+import {
+    PolicyApprovalRoute,
+    ReviewerVerdict,
+    type AgentPolicyApprovalRequest,
+    type ReviewerDecision,
+} from "../src/policy/AgentPolicyDecisionFlow.js";
 import {initialPolicyDefaults} from "../src/policy/defaults.js";
-import type {PolicyChoice} from "../src/policy/PolicyDecisionFlow.js";
 import {
     PolicyAccessType,
     PolicyArea,
@@ -174,14 +178,14 @@ test("headless policy requests do not report a human wait", async (t) => {
 });
 
 for (const [fallback, requester, expected] of [
-    [PolicyFallbackResponse.ask_llm, ROOT, PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM],
-    [PolicyFallbackResponse.allow, CHILD, PolicyApprovalReviewSource.ANCESTOR_AUTHORITY],
+    [PolicyFallbackResponse.ask_llm, ROOT, PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM],
+    [PolicyFallbackResponse.allow, CHILD, PolicyApprovalRoute.ANCESTOR_AUTHORITY],
 ] as const) {
     test(`${expected} never reports a human wait`, async (t) => {
         const {events, dialogs, runtime, evaluate} = fixture(t);
         runtime.policyRuntime.registerPolicyPrincipal(CHILD, ROOT, []);
         runtime.policyRuntime.setDefaultResponse(PolicyArea.fs_write, fallback);
-        const review = deferred<PolicyChoice>();
+        const review = deferred<ReviewerDecision>();
         const requests: AgentPolicyApprovalRequest[] = [];
         runtime.policyRuntime.setAgentDecisionFlow({askForPolicy: (request) => {
             requests.push(request);
@@ -197,7 +201,7 @@ for (const [fallback, requester, expected] of [
         review.resolve({
             uri: requests[0]!.uri,
             accessType: PolicyAccessType.FS_WRITE,
-            status: PolicyResponse.ALLOWED,
+            status: ReviewerVerdict.ALLOWED,
             lifetime: PolicyLifetime.ONCE,
             reason: "Structured review approved the request",
         });

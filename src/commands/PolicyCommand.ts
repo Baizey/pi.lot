@@ -6,7 +6,15 @@ import {confirmWithDetails} from "../tui/UiDecisionFlowManager.js";
 import {decisionDisplayText} from "../tui/UiDecisionPrompt.js";
 import {chooseFromCatalog} from "../tui/SettingsChoice.js";
 
-const ACTIONS = ["Active guidance", "Create slip", "View / edit slip", "Rename slip", "Delete slip"];
+enum PolicyAction {
+    ACTIVE_GUIDANCE = "Active guidance",
+    CREATE = "Create slip",
+    EDIT = "View / edit slip",
+    RENAME = "Rename slip",
+    DELETE = "Delete slip",
+}
+
+const ACTIONS = Object.values(PolicyAction);
 
 export class PolicyCommand {
     private registered = false;
@@ -26,9 +34,10 @@ export class PolicyCommand {
                 if (!ctx.hasUI) return;
                 if (args.trim()) return ctx.ui.notify("Usage: /policy", "error");
                 try {
-                    const action = await chooseFromCatalog(ctx, "Policy", ACTIONS);
-                    if (action === "Active guidance") return await this.manageGuidance(ctx);
-                    if (action && ACTIONS.includes(action)) await this.manageSlip(ctx, action);
+                    const selected = await chooseFromCatalog(ctx, "Policy", ACTIONS);
+                    const action = ACTIONS.find(item => item === selected);
+                    if (action === PolicyAction.ACTIVE_GUIDANCE) return await this.manageGuidance(ctx);
+                    if (action) await this.manageSlip(ctx, action);
                 } catch (error) {
                     const message = error instanceof Error ? error.message : "Unable to manage policy slips.";
                     ctx.ui.notify(message.replace(/[\p{Cc}\p{Bidi_Control}]/gu, " "), "error");
@@ -41,7 +50,7 @@ export class PolicyCommand {
         const runtime = this.runtime();
         const entries = runtime.activeGuidance();
         if (!entries.length) return ctx.ui.notify("No active guidance in this session.", "info");
-        const selected = await chooseFromCatalog(ctx, "Active guidance", entries.map((entry, index) => ({
+        const selected = await chooseFromCatalog(ctx, PolicyAction.ACTIVE_GUIDANCE, entries.map((entry, index) => ({
             value: String(index),
             label: decisionDisplayText(`${index + 1}. ${entry.status} ${entry.accessType} · ${entry.slip ?? entry.scope}`),
             description: decisionDisplayText(`${entry.agentIdentifier} · ${entry.reason}`),
@@ -60,11 +69,11 @@ export class PolicyCommand {
         }
     }
 
-    private async manageSlip(ctx: ExtensionContext, action: string): Promise<void> {
+    private async manageSlip(ctx: ExtensionContext, action: PolicyAction): Promise<void> {
         const {ui} = ctx;
         const slips = this.slips.list();
         const editorTitle = `Rationale (plain text, up to ${MAX_POLICY_REASON_LENGTH} characters)`;
-        if (action === "Create slip") {
+        if (action === PolicyAction.CREATE) {
             const name = await ui.input("New slip name (1–48 printable ASCII characters)", "e.g. Local test data");
             if (name === undefined) return;
             validateSlipName(name, slips);
@@ -78,13 +87,13 @@ export class PolicyCommand {
             })));
             const slip = slips.find(({name}) => name === selected);
             if (!slip) return;
-            if (action === "Delete slip") {
+            if (action === PolicyAction.DELETE) {
                 if (!await ui.confirm("Delete policy slip?", `Remove “${slip.name}” from the local library?`)) return;
                 this.slips.save(slips, slips.filter(item => item !== slip));
                 return ui.notify("Deleted local policy slip.", "info");
             }
             const next = {...slip};
-            if (action === "Rename slip") {
+            if (action === PolicyAction.RENAME) {
                 const name = await ui.input(`New name for “${slip.name}”`);
                 if (name === undefined || name === slip.name) return;
                 next.name = name;

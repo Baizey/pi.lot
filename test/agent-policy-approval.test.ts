@@ -5,12 +5,14 @@ import path from "node:path";
 import test from "node:test";
 import type {ExtensionContext, ToolDefinition} from "@earendil-works/pi-coding-agent";
 import {
-    PolicyApprovalReviewSource,
+    PolicyApprovalRoute,
+    ReviewerVerdict,
+    type ReviewerDecision,
     type AgentPolicyApprovalRequest,
     type AgentPolicyDecisionFlow,
     type PolicyApprovalRequestContext,
 } from "../src/policy/AgentPolicyDecisionFlow.js";
-import {PolicyDecisionFlow, type PolicyChoice, type QueuedPolicyApproval} from "../src/policy/PolicyDecisionFlow.js";
+import {PolicyDecisionFlow, type QueuedPolicyApproval} from "../src/policy/PolicyDecisionFlow.js";
 import {scriptedPolicyApproval} from "./fixtures/QueuedPolicyApproval.js";
 import {PolicyEngine} from "../src/policy/PolicyEngine.js";
 import {PolicyRuntime} from "../src/policy/PolicyRuntime.js";
@@ -70,7 +72,7 @@ function noUserDecision(): QueuedPolicyApproval {
 }
 
 function agentDecisions(
-    decide: (request: AgentPolicyApprovalRequest, call: number) => PolicyChoice | Promise<PolicyChoice>,
+    decide: (request: AgentPolicyApprovalRequest, call: number) => ReviewerDecision | Promise<ReviewerDecision>,
 ): {flow: AgentPolicyDecisionFlow; requests: AgentPolicyApprovalRequest[]} {
     const requests: AgentPolicyApprovalRequest[] = [];
     return {
@@ -91,7 +93,7 @@ test("the first authorized super-agent reviews a bounded request and session app
         uri: workspace,
         accessType: request.accessType,
         lifetime: PolicyLifetime.SESSION,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: "The delegated inspection needs this workspace.",
     }));
     const runtime = new PolicyRuntime(ROOT, policyDao([
@@ -119,7 +121,7 @@ test("the first authorized super-agent reviews a bounded request and session app
     assert.equal(result.matchedLifetime, PolicyLifetime.SESSION);
     assert.equal(result.resolutionSource, PolicyResolutionSource.NEW_AGENT_DECISION);
     assert.equal(approvals.requests.length, 1);
-    assert.equal(approvals.requests[0]?.reviewSource, PolicyApprovalReviewSource.ANCESTOR_AUTHORITY);
+    assert.equal(approvals.requests[0]?.reviewSource, PolicyApprovalRoute.ANCESTOR_AUTHORITY);
     assert.equal(approvals.requests[0]?.approvingAgentIdentifier, ROOT);
     assert.deepEqual(
         approvals.requests[0]?.ancestry.map(({agentIdentifier, role, task}) => ({agentIdentifier, role, task})),
@@ -158,7 +160,7 @@ test("network approval scopes use canonical matching and stop at the super-agent
         uri: request.allowedScopes[0]!,
         accessType: request.accessType,
         lifetime: PolicyLifetime.ONCE,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: "Allow this exact request once.",
     }));
     const runtime = new PolicyRuntime(ROOT, policyDao([
@@ -191,7 +193,7 @@ test("localhost all-port authority can be delegated and reused across ports", as
         uri: "localhost",
         accessType: request.accessType,
         lifetime: PolicyLifetime.SESSION,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: "Allow local development ports.",
     }));
     const runtime = new PolicyRuntime(ROOT, policyDao([
@@ -218,7 +220,7 @@ test("single-port localhost authority cannot be widened to all ports by a delega
         uri: "localhost",
         accessType: request.accessType,
         lifetime: PolicyLifetime.SESSION,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: "Attempted all-port grant",
     }));
     const runtime = new PolicyRuntime(ROOT, policyDao([
@@ -247,7 +249,7 @@ test("agent approvals are revalidated and an invalid widening fails closed for o
         uri: "/",
         accessType: request.accessType,
         lifetime: PolicyLifetime.SESSION,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: "Attempted widening",
     }));
     const runtime = new PolicyRuntime(ROOT, policyDao([
@@ -281,8 +283,8 @@ test("agent approvals are revalidated and an invalid widening fails closed for o
 test("an approval cannot outlive the requesting principal or its recorded authority path", async () => {
     const workspace = path.join(os.tmpdir(), "pilot-agent-approval-stale");
     const target = path.join(workspace, "file.ts");
-    let releaseDecision!: (choice: PolicyChoice) => void;
-    const decision = new Promise<PolicyChoice>((resolve) => {
+    let releaseDecision!: (choice: ReviewerDecision) => void;
+    const decision = new Promise<ReviewerDecision>((resolve) => {
         releaseDecision = resolve;
     });
     const runtime = new PolicyRuntime(ROOT, policyDao([
@@ -306,7 +308,7 @@ test("an approval cannot outlive the requesting principal or its recorded author
         uri: target,
         accessType: PolicyAccessType.FS_READ,
         lifetime: PolicyLifetime.SESSION,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: "Stale approval",
     });
     const result = await pending;
@@ -320,8 +322,8 @@ test("a pending approval cannot overwrite a newer decision from a nearer super-a
     const workspace = path.join(os.tmpdir(), "pilot-agent-approval-race");
     const firstTarget = path.join(workspace, "first.ts");
     const secondTarget = path.join(workspace, "second.ts");
-    let releaseFirst!: (choice: PolicyChoice) => void;
-    const firstDecision = new Promise<PolicyChoice>((resolve) => {
+    let releaseFirst!: (choice: ReviewerDecision) => void;
+    const firstDecision = new Promise<ReviewerDecision>((resolve) => {
         releaseFirst = resolve;
     });
     const runtime = new PolicyRuntime(ROOT, policyDao([
@@ -340,7 +342,7 @@ test("a pending approval cannot overwrite a newer decision from a nearer super-a
                 uri: workspace,
                 accessType: request.accessType,
                 lifetime: PolicyLifetime.SESSION,
-                status: PolicyResponse.DENIED,
+                status: ReviewerVerdict.DENIED,
                 reason: "Parent path denied by the newer review",
             };
         },
@@ -362,7 +364,7 @@ test("a pending approval cannot overwrite a newer decision from a nearer super-a
         uri: workspace,
         accessType: PolicyAccessType.FS_READ,
         lifetime: PolicyLifetime.SESSION,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: "Stale allow",
     });
     const first = await pendingFirst;
@@ -433,7 +435,7 @@ test("a user decision owns the root lifetime while every descendant on the reque
     runtime.setDefaultResponse(PolicyArea.fs_write, PolicyFallbackResponse.ask_user);
     let reviewerCalls = 0;
     runtime.setAgentDecisionFlow({
-        async askForPolicy(): Promise<PolicyChoice> {
+        async askForPolicy(): Promise<ReviewerDecision> {
             reviewerCalls++;
             assert.fail("ask_user must bypass the installed LLM reviewer");
         },
@@ -473,7 +475,7 @@ test("automated allow and deny defaults bypass both reviewer and user flows", as
     ] as const) {
         const runtime = new PolicyRuntime(ROOT, policyDao(), noUserDecision());
         runtime.setAgentDecisionFlow({
-            async askForPolicy(): Promise<PolicyChoice> {
+            async askForPolicy(): Promise<ReviewerDecision> {
                 assert.fail(`${fallback} must not invoke the LLM reviewer`);
             },
         });
@@ -494,7 +496,7 @@ test("ask_llm routes a root policy miss to the bounded reviewer instead of the u
         uri: request.allowedScopes[0]!,
         accessType: request.accessType,
         lifetime: PolicyLifetime.ONCE,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: "The requested output is necessary.",
     }));
     const runtime = new PolicyRuntime(
@@ -517,14 +519,14 @@ test("ask_llm routes a root policy miss to the bounded reviewer instead of the u
     assert.equal(result.resolutionSource, PolicyResolutionSource.NEW_DEFAULT_LLM_DECISION);
     assert.equal(approvals.requests.length, 1);
     const request = approvals.requests[0]!;
-    assert.equal(request.reviewSource, PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM);
+    assert.equal(request.reviewSource, PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM);
     assert.equal(request.approvingAgentIdentifier, ROOT);
     assert.deepEqual(request.ancestry.map(({agentIdentifier}) => agentIdentifier), [ROOT]);
     assert.equal(request.toolCall.command, `write ${target}`);
     assert.deepEqual(request.allowedLifetimes, [PolicyLifetime.ONCE, PolicyLifetime.SESSION]);
     assert.equal(request.allowedScopes[0], target);
     assert.equal(request.allowedScopes.includes("/"), true);
-    if (request.reviewSource === PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM) {
+    if (request.reviewSource === PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM) {
         assert.equal(request.policyArea, PolicyArea.fs_write);
         assert.equal(request.fallbackRevision, 1);
     }
@@ -538,7 +540,7 @@ test("ask_llm session decisions cover the root-to-requester path but not sibling
         uri: call === 1 ? workspace : request.allowedScopes[0]!,
         accessType: request.accessType,
         lifetime: call === 1 ? PolicyLifetime.SESSION : PolicyLifetime.ONCE,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: call === 1 ? "Allow this request path for the session." : "Allow the sibling request once.",
     }));
     const runtime = new PolicyRuntime(ROOT, policyDao(), noUserDecision());
@@ -551,7 +553,7 @@ test("ask_llm session decisions cover the root-to-requester path but not sibling
     const childResult = await runtime.beginToolCall("child")(target, PolicyAccessType.FS_WRITE);
     assert.equal(childResult.matchedLifetime, PolicyLifetime.SESSION);
     assert.equal(childResult.resolutionSource, PolicyResolutionSource.NEW_DEFAULT_LLM_DECISION);
-    assert.equal(approvals.requests[0]?.reviewSource, PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM);
+    assert.equal(approvals.requests[0]?.reviewSource, PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM);
     assert.deepEqual(
         approvals.requests[0]?.ancestry.map(({agentIdentifier}) => agentIdentifier),
         [ROOT, "parent", "child"],
@@ -570,7 +572,7 @@ test("ask_llm session decisions cover the root-to-requester path but not sibling
     const siblingResult = await runtime.beginToolCall("sibling")(target, PolicyAccessType.FS_WRITE);
     assert.equal(siblingResult.matchedStatus, PolicyResponse.ALLOWED);
     assert.equal(approvals.requests.length, 2);
-    assert.equal(approvals.requests[1]?.reviewSource, PolicyApprovalReviewSource.ANCESTOR_AUTHORITY);
+    assert.equal(approvals.requests[1]?.reviewSource, PolicyApprovalRoute.ANCESTOR_AUTHORITY);
 });
 
 test("ask_llm fails closed without a reviewer and never falls through to the user", async () => {
@@ -593,7 +595,7 @@ test("ask_llm rejects durable and out-of-scope choices without installing or per
         uri: call === 1 ? request.allowedScopes[0]! : path.join(os.tmpdir(), "outside-llm-scope"),
         accessType: request.accessType,
         lifetime: call === 1 ? PolicyLifetime.LOCAL : PolicyLifetime.ONCE,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: call === 1 ? "Invalid durable model choice" : "Invalid widened model choice",
     }));
     const runtime = new PolicyRuntime(
@@ -619,8 +621,8 @@ test("ask_llm rejects durable and out-of-scope choices without installing or per
 
 test("ask_llm decisions are discarded when that area's policy default changes", async () => {
     const target = path.join(os.tmpdir(), "pilot-default-llm-stale", "file.ts");
-    let release!: (choice: PolicyChoice) => void;
-    const pendingChoice = new Promise<PolicyChoice>((resolve) => {
+    let release!: (choice: ReviewerDecision) => void;
+    const pendingChoice = new Promise<ReviewerDecision>((resolve) => {
         release = resolve;
     });
     const approvals = agentDecisions(() => pendingChoice);
@@ -635,7 +637,7 @@ test("ask_llm decisions are discarded when that area's policy default changes", 
         uri: target,
         accessType: PolicyAccessType.FS_WRITE,
         lifetime: PolicyLifetime.ONCE,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: "Stale model allow",
     });
 
@@ -651,8 +653,8 @@ test("ask_llm decisions are discarded when that area's policy default changes", 
 
 test("an unrelated policy-default change does not stale an ask_llm review", async () => {
     const target = path.join(os.tmpdir(), "pilot-default-llm-area-revision", "file.ts");
-    let release!: (choice: PolicyChoice) => void;
-    const pendingChoice = new Promise<PolicyChoice>((resolve) => {
+    let release!: (choice: ReviewerDecision) => void;
+    const pendingChoice = new Promise<ReviewerDecision>((resolve) => {
         release = resolve;
     });
     const approvals = agentDecisions(() => pendingChoice);
@@ -667,7 +669,7 @@ test("an unrelated policy-default change does not stale an ask_llm review", asyn
         uri: target,
         accessType: PolicyAccessType.FS_WRITE,
         lifetime: PolicyLifetime.ONCE,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: "The filesystem review remains current.",
     });
 
@@ -679,8 +681,8 @@ test("an unrelated policy-default change does not stale an ask_llm review", asyn
 
 test("concurrent ask_llm ONCE decisions preserve the first tool-call resolution", async () => {
     const target = path.join(os.tmpdir(), "pilot-default-llm-concurrency", "file.ts");
-    const releases: Array<(choice: PolicyChoice) => void> = [];
-    const approvals = agentDecisions(() => new Promise<PolicyChoice>((resolve) => {
+    const releases: Array<(choice: ReviewerDecision) => void> = [];
+    const approvals = agentDecisions(() => new Promise<ReviewerDecision>((resolve) => {
         releases.push(resolve);
     }));
     const runtime = new PolicyRuntime(ROOT, policyDao(), noUserDecision());
@@ -696,7 +698,7 @@ test("concurrent ask_llm ONCE decisions preserve the first tool-call resolution"
         uri: target,
         accessType: PolicyAccessType.FS_WRITE,
         lifetime: PolicyLifetime.ONCE,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: "First LLM decision allowed the tool call.",
     });
     const first = await firstPending;
@@ -704,7 +706,7 @@ test("concurrent ask_llm ONCE decisions preserve the first tool-call resolution"
         uri: target,
         accessType: PolicyAccessType.FS_WRITE,
         lifetime: PolicyLifetime.ONCE,
-        status: PolicyResponse.DENIED,
+        status: ReviewerVerdict.DENIED,
         reason: "Late conflicting LLM denial.",
     });
     const second = await secondPending;
@@ -849,7 +851,7 @@ test("concurrent ONCE approvals cannot replace a successful tool-call grant with
                 uri: request.uri,
                 accessType: request.accessType,
                 lifetime: PolicyLifetime.ONCE,
-                status: PolicyResponse.ALLOWED,
+                status: ReviewerVerdict.ALLOWED,
                 reason: "Allow this tool call once",
             };
         },
@@ -929,7 +931,7 @@ test("the specialized approval subagent can decide only through its bounded stru
                         "decision-call",
                         {
                             scope: "/workspace/file.ts",
-                            status: PolicyResponse.ALLOWED,
+                            status: ReviewerVerdict.ALLOWED,
                             lifetime: PolicyLifetime.ONCE,
                             reason: "The exact read is relevant.",
                         },
@@ -953,7 +955,7 @@ test("the specialized approval subagent can decide only through its bounded stru
     const flow = new SubagentPolicyDecisionFlow(factory, () => initialSubagentDefaults);
     const request: AgentPolicyApprovalRequest = {
         requestId: "policy-request-1",
-        reviewSource: PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM,
+        reviewSource: PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM,
         policyArea: PolicyArea.fs_read,
         fallbackRevision: 3,
         guidance: [{agentIdentifier: "child", accessType: PolicyAccessType.FS_READ,
@@ -989,7 +991,7 @@ test("the specialized approval subagent can decide only through its bounded stru
         uri: "/workspace/file.ts",
         accessType: PolicyAccessType.FS_READ,
         lifetime: PolicyLifetime.ONCE,
-        status: PolicyResponse.ALLOWED,
+        status: ReviewerVerdict.ALLOWED,
         reason: "The exact read is relevant.",
     });
     assert.equal(disposed, true);
@@ -1023,7 +1025,7 @@ test("approval timeout settles and disposes even when prompt abort never coopera
     );
     const request: AgentPolicyApprovalRequest = {
         requestId: "policy-timeout-1",
-        reviewSource: PolicyApprovalReviewSource.ANCESTOR_AUTHORITY,
+        reviewSource: PolicyApprovalRoute.ANCESTOR_AUTHORITY,
         requestingAgentIdentifier: "child",
         approvingAgentIdentifier: "parent",
         ancestry: [

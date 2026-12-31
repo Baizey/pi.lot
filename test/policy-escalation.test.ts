@@ -4,8 +4,13 @@ import fs, {realpathSync} from "node:fs";
 import type {ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionToolContext} from "@earendil-works/pi-coding-agent";
 import {PolicyCommand} from "../src/commands/PolicyCommand.js";
 import {PolicySlips} from "../src/policy/PolicySlips.js";
-import {PolicyApprovalReviewSource, type AgentPolicyApprovalRequest, type ReviewerDecision} from "../src/policy/AgentPolicyDecisionFlow.js";
-import type {PolicyApprovalAuditRecord} from "../src/policy/PolicyApprovalAuditLog.js";
+import {
+    PolicyApprovalRoute,
+    ReviewerVerdict,
+    type AgentPolicyApprovalRequest,
+    type ReviewerDecision,
+} from "../src/policy/AgentPolicyDecisionFlow.js";
+import {PolicyApprovalAuditOutcome, type PolicyApprovalAuditRecord} from "../src/policy/PolicyApprovalAuditLog.js";
 import {PolicyDecisionFlow, type QueuedPolicyApproval} from "../src/policy/PolicyDecisionFlow.js";
 import {PolicyRuntime} from "../src/policy/PolicyRuntime.js";
 import {PolicyAccessType, PolicyArea, PolicyFallbackResponse, PolicyLifetime, PolicyResolutionSource, PolicyResponse, type Policy} from "../src/policy/types.js";
@@ -20,7 +25,10 @@ const question = "Is reading project issues part of the task?";
 const slip = {name: "issues", text: "Read issue fixtures for this repository only."};
 
 function escalate(request: AgentPolicyApprovalRequest): ReviewerDecision {
-    return {uri: request.uri, accessType: request.accessType, reason: question, lifetime: PolicyLifetime.ONCE, status: "ASK_USER"};
+    return {
+        uri: request.uri, accessType: request.accessType, reason: question,
+        lifetime: PolicyLifetime.ONCE, status: ReviewerVerdict.ASK_USER,
+    };
 }
 
 function fixture(flow: QueuedPolicyApproval, review: (request: AgentPolicyApprovalRequest) => ReviewerDecision = escalate) {
@@ -66,7 +74,7 @@ test("explicit escalation uses a previewed slip once; only requester and descend
     assert.ok(prompts.every(title => title.includes(question)));
     assert.ok(prompts.at(-1)?.includes(slip.text));
     assert.equal(records.length, 1);
-    assert.equal(records[0].route, "USER");
+    assert.equal(records[0].route, PolicyApprovalRoute.USER);
     assert.equal(records[0].requestId, requests[0].requestId);
     assert.deepEqual(records[0].escalation, {question, guided: true, slip: "issues"});
     assert.deepEqual(stored, []);
@@ -75,12 +83,12 @@ test("explicit escalation uses a previewed slip once; only requester and descend
         status: PolicyResponse.ALLOWED, reason: slip.text, slip: "issues"});
     const seen: string[] = [];
     runtime.setAgentDecisionFlow({async askForPolicy(request) {
-        if (request.reviewSource === PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM && request.guidance?.length) {
+        if (request.reviewSource === PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM && request.guidance?.length) {
             seen.push(request.requestingAgentIdentifier);
             assert.deepEqual(request.guidance, [entry]);
             assert.deepEqual(request.allowedLifetimes, [PolicyLifetime.ONCE]);
         }
-        return {...escalate(request), status: PolicyResponse.DENIED};
+        return {...escalate(request), status: ReviewerVerdict.DENIED};
     }});
     for (const agent of ["worker", "lead", "peer", "root"]) assert.equal((await run(agent)).matchedStatus, PolicyResponse.DENIED);
     runtime.revokeGuidance(entry);
@@ -113,7 +121,7 @@ test("cancellation, fake shortcuts, blank and late answers never authorize or te
         assert.equal(result.resolutionSource, PolicyResolutionSource.SYSTEM);
         assert.deepEqual(stored, []);
         assert.deepEqual(runtime.activeGuidance(), []);
-        assert.equal(records[0].outcome, "FAILED_CLOSED");
+        assert.equal(records[0].outcome, PolicyApprovalAuditOutcome.FAILED_CLOSED);
     }
 });
 
@@ -129,7 +137,7 @@ test("a reviewer cannot choose human authority, grant a session from guidance, o
     const {run, runtime} = fixture(flow);
     await run();
     runtime.setAgentDecisionFlow({async askForPolicy(request) {
-        return {...escalate(request), lifetime: PolicyLifetime.SESSION, status: PolicyResponse.ALLOWED};
+        return {...escalate(request), lifetime: PolicyLifetime.SESSION, status: ReviewerVerdict.ALLOWED};
     }});
     assert.equal((await run()).resolutionSource, PolicyResolutionSource.SYSTEM);
     runtime.setDefaultResponse(PolicyArea.fs_read, PolicyFallbackResponse.allow);
@@ -165,7 +173,7 @@ test("the structured tool escalates a network root even when the scope enum lack
             return {
                 async prompt(_task, signal) {
                     await tools[0].execute("ask", {scope: "example.org", lifetime: PolicyLifetime.ONCE,
-                        status: "ASK_USER", reason: question}, signal, undefined, {} as ExtensionToolContext);
+                        status: ReviewerVerdict.ASK_USER, reason: question}, signal, undefined, {} as ExtensionToolContext);
                     return "submitted";
                 },
                 async steer() { return false; }, async abort() {}, dispose() {},
@@ -196,7 +204,7 @@ test("cancelling an active escalation cannot turn into a concurrent session allo
     const first = run();
     await opened;
     runtime.setAgentDecisionFlow({async askForPolicy(request) {
-        return {...escalate(request), status: PolicyResponse.ALLOWED, lifetime: PolicyLifetime.SESSION};
+        return {...escalate(request), status: ReviewerVerdict.ALLOWED, lifetime: PolicyLifetime.SESSION};
     }});
     assert.equal((await run()).matchedStatus, PolicyResponse.ALLOWED);
     release();
@@ -218,8 +226,8 @@ test("a slip edited during confirmation cannot authorize or silently substitute 
     assert.equal(result.matchedStatus, PolicyResponse.DENIED);
     assert.match(result.matchedReason, /slip changed/);
     assert.equal(records.length, 1);
-    assert.equal(records[0].route, "USER");
-    assert.equal(records[0].outcome, "FAILED_CLOSED");
+    assert.equal(records[0].route, PolicyApprovalRoute.USER);
+    assert.equal(records[0].outcome, PolicyApprovalAuditOutcome.FAILED_CLOSED);
     assert.deepEqual(records[0].escalation, {question, guided: false, slip: slip.name});
     assert.deepEqual(runtime.activeGuidance(), []);
 });
@@ -263,7 +271,7 @@ test("removing guidance invalidates in-flight model decisions", async () => {
     await run("worker");
     runtime.setAgentDecisionFlow({async askForPolicy(request) {
         runtime.revokeGuidance(runtime.activeGuidance()[0]);
-        return {...escalate(request), status: PolicyResponse.ALLOWED};
+        return {...escalate(request), status: ReviewerVerdict.ALLOWED};
     }});
     assert.equal((await run("worker")).resolutionSource, PolicyResolutionSource.SYSTEM);
     assert.deepEqual(runtime.activeGuidance(), []);
@@ -288,9 +296,9 @@ for (const attempt of ["bad scope", "invalid schema", "duplicate", "truncated", 
                 return {
                     async prompt(_task, signal, onUpdate) {
                         const allow = {scope: target, lifetime: PolicyLifetime.SESSION,
-                            status: PolicyResponse.ALLOWED, reason: "Read issues"};
+                            status: ReviewerVerdict.ALLOWED, reason: "Read issues"};
                         const first = attempt === "bad scope" ? {...allow, scope: "/workspace",
-                            lifetime: PolicyLifetime.ONCE, status: "ASK_USER"} : allow;
+                            lifetime: PolicyLifetime.ONCE, status: ReviewerVerdict.ASK_USER} : allow;
                         const submit = async (id: string, input: unknown) => {
                             // Like Pi, a tool error is returned to the model rather than ending the prompt.
                             try {
@@ -394,9 +402,9 @@ for (const stage of ["select", "input"]) {
         assert.ok(failed);
         assert.equal(records.length, 1);
         assert.equal(records[0].requestId, requests[0].requestId);
-        assert.equal(records[0].decision.status, "ASK_USER");
+        assert.equal(records[0].decision.status, ReviewerVerdict.ASK_USER);
         assert.equal(records[0].decision.reason, question);
-        assert.equal(records[0].outcome, "FAILED_CLOSED");
+        assert.equal(records[0].outcome, PolicyApprovalAuditOutcome.FAILED_CLOSED);
     });
 }
 
@@ -405,9 +413,9 @@ test("a headless escalation never records a human decision", async () => {
     const {run, records} = fixture(new PolicyDecisionFlow({decisionFlows: new UiDecisionFlowManager(ctx)}));
     assert.equal((await run()).matchedStatus, PolicyResponse.DENIED);
     assert.equal(records.length, 1);
-    assert.equal(records[0].route, "POLICY_DEFAULT_ASK_LLM");
-    assert.equal(records[0].decision.status, "ASK_USER");
-    assert.equal(records[0].outcome, "FAILED_CLOSED");
+    assert.equal(records[0].route, PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM);
+    assert.equal(records[0].decision.status, ReviewerVerdict.ASK_USER);
+    assert.equal(records[0].outcome, PolicyApprovalAuditOutcome.FAILED_CLOSED);
 });
 
 test("cancelling an escalation before prompting audits only the original reviewer request", async () => {
@@ -432,22 +440,22 @@ test("cancelling an escalation before prompting audits only the original reviewe
     await first;
     const cancelled = records.filter(record => record.requestId === requests[1].requestId);
     assert.equal(cancelled.length, 1);
-    assert.equal(cancelled[0].route, "POLICY_DEFAULT_ASK_LLM");
-    assert.equal(cancelled[0].decision.status, "ASK_USER");
-    assert.equal(cancelled[0].outcome, "FAILED_CLOSED");
+    assert.equal(cancelled[0].route, PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM);
+    assert.equal(cancelled[0].decision.status, ReviewerVerdict.ASK_USER);
+    assert.equal(cancelled[0].outcome, PolicyApprovalAuditOutcome.FAILED_CLOSED);
 });
 
 test("an explicit human denial cannot be replaced by a concurrent model allow", async () => {
     const {runtime, run, records} = fixture(scriptedPolicyApproval(async (uri, accessType) => {
         runtime.setAgentDecisionFlow({async askForPolicy(request) {
-            return {...escalate(request), status: PolicyResponse.ALLOWED, lifetime: PolicyLifetime.SESSION};
+            return {...escalate(request), status: ReviewerVerdict.ALLOWED, lifetime: PolicyLifetime.SESSION};
         }});
         assert.equal((await run()).matchedStatus, PolicyResponse.ALLOWED);
         return {uri, accessType, status: PolicyResponse.DENIED, lifetime: PolicyLifetime.ONCE, reason: "No", guide: {}};
     }));
     assert.equal((await run()).matchedStatus, PolicyResponse.DENIED);
     assert.equal(records[0].result.status, PolicyResponse.ALLOWED);
-    assert.equal(records.at(-1)?.route, "USER");
+    assert.equal(records.at(-1)?.route, PolicyApprovalRoute.USER);
     assert.equal(records.at(-1)?.result.status, PolicyResponse.DENIED);
     assert.deepEqual(runtime.activeGuidance(), []);
 });
@@ -470,9 +478,10 @@ for (const phase of ["queued", "prompting"]) {
         assert.equal((await run()).matchedStatus, PolicyResponse.DENIED);
         assert.deepEqual(stored, []);
         assert.equal(records.length, 2);
-        assert.equal(records[1].outcome, "FAILED_CLOSED");
-        assert.equal(records[1].route, phase === "queued" ? "POLICY_DEFAULT_ASK_LLM" : "USER");
-        if (phase === "queued") assert.equal(records[1].decision.status, "ASK_USER");
+        assert.equal(records[1].outcome, PolicyApprovalAuditOutcome.FAILED_CLOSED);
+        assert.equal(records[1].route, phase === "queued"
+            ? PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM : PolicyApprovalRoute.USER);
+        if (phase === "queued") assert.equal(records[1].decision.status, ReviewerVerdict.ASK_USER);
     });
 }
 
@@ -481,8 +490,8 @@ test("a failed durable human decision is audited as USER, not as a reviewer deni
     database.upsertPolicies = () => { throw new Error("busy"); };
     assert.equal((await run()).matchedStatus, PolicyResponse.DENIED);
     assert.equal(records.length, 1);
-    assert.equal(records[0].route, "USER");
-    assert.equal(records[0].outcome, "FAILED_CLOSED");
+    assert.equal(records[0].route, PolicyApprovalRoute.USER);
+    assert.equal(records[0].outcome, PolicyApprovalAuditOutcome.FAILED_CLOSED);
     assert.equal(records[0].decision.status, PolicyResponse.ALLOWED);
     assert.equal(records[0].escalation?.question, question);
     assert.deepEqual(runtime.activeGuidance(), []);

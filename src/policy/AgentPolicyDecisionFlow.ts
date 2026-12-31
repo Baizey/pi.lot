@@ -31,7 +31,8 @@ export type PolicyApprovalRequestContext = {
     escalation?: {question: string; canGuide: boolean};
 };
 
-export enum PolicyApprovalReviewSource {
+export enum PolicyApprovalRoute {
+    USER = "USER",
     ANCESTOR_AUTHORITY = "ANCESTOR_AUTHORITY",
     POLICY_DEFAULT_ASK_LLM = "POLICY_DEFAULT_ASK_LLM",
 }
@@ -45,22 +46,25 @@ interface ReviewRequest extends PolicyApprovalRequestContext {
 }
 
 export interface LlmPolicyApprovalRequest extends ReviewRequest {
-    reviewSource: PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM;
+    reviewSource: PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM;
     policyArea: PolicyArea;
     fallbackRevision: number;
     guidance: readonly PolicyGuideline[];
 }
 
 interface AncestorPolicyApprovalRequest extends ReviewRequest {
-    reviewSource: PolicyApprovalReviewSource.ANCESTOR_AUTHORITY;
+    reviewSource: PolicyApprovalRoute.ANCESTOR_AUTHORITY;
     authority: PolicyResult;
 }
 
 export type AgentPolicyApprovalRequest = LlmPolicyApprovalRequest | AncestorPolicyApprovalRequest;
 
 // Only the reviewer can ask for clarification. Persisted PolicyResponse stays strictly binary.
-export const ReviewerVerdict = {...PolicyResponse, ASK_USER: "ASK_USER"} as const;
-export type ReviewerVerdict = typeof ReviewerVerdict[keyof typeof ReviewerVerdict];
+export enum ReviewerVerdict {
+    ALLOWED = PolicyResponse.ALLOWED,
+    DENIED = PolicyResponse.DENIED,
+    ASK_USER = "ASK_USER",
+}
 
 export interface ReviewerDecision {
     uri: string;

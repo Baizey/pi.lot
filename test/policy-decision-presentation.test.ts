@@ -7,7 +7,7 @@ import {PolicyDecisionFlow} from "../src/policy/PolicyDecisionFlow.js";
 import {promptPolicyChoice} from "./fixtures/QueuedPolicyApproval.js";
 import {policyScopeHierarchy} from "../src/policy/PolicyScope.js";
 import {PolicyAccessType, PolicyLifetime, PolicyResponse} from "../src/policy/types.js";
-import {confirmWithDetails, UiDecisionFlowManager, type UiDecision} from "../src/tui/UiDecisionFlowManager.js";
+import {confirmWithDetails, UiDecisionFlowManager, UiDecisionType, type UiDecision} from "../src/tui/UiDecisionFlowManager.js";
 import type {TextComponent} from "../src/tui/terminalText.js";
 
 type PromptFactory<T> = (
@@ -260,7 +260,7 @@ test("display escaping and theme changes do not alter the selected scope value",
     const harness = new PromptHarness();
     const unsafe = "scope\x1b[31m\t\u202e";
     const decision: UiDecision<{choice: string}> = {
-        type: "select",
+        type: UiDecisionType.SELECT,
         key: "choice",
         title: "Choose a scope",
         context: {summary: [{label: "Target", value: unsafe}], details: []},

@@ -5,11 +5,13 @@ import path from "node:path";
 import test from "node:test";
 import type {ExtensionContext} from "@earendil-works/pi-coding-agent";
 import {
-    PolicyApprovalReviewSource,
+    PolicyApprovalRoute,
+    ReviewerVerdict,
     type AgentPolicyApprovalRequest,
 } from "../src/policy/AgentPolicyDecisionFlow.js";
 import {
     PolicyApprovalAuditLog,
+    PolicyApprovalAuditOutcome,
     type PolicyApprovalAuditRecord,
 } from "../src/policy/PolicyApprovalAuditLog.js";
 import {PolicyEngine} from "../src/policy/PolicyEngine.js";
@@ -70,7 +72,7 @@ test("ask_llm approvals append session-named JSON lines under the audit logs dir
                     uri: request.allowedScopes[0]!,
                     accessType: request.accessType,
                     lifetime: PolicyLifetime.ONCE,
-                    status: PolicyResponse.ALLOWED,
+                    status: ReviewerVerdict.ALLOWED,
                     reason: "The output is required by the active task.",
                 };
             },
@@ -85,12 +87,12 @@ test("ask_llm approvals append session-named JSON lines under the audit logs dir
 
         assert.equal(result.matchedStatus, PolicyResponse.ALLOWED);
         assert.equal(records.length, 1);
-        assert.equal(records[0]?.route, PolicyApprovalReviewSource.POLICY_DEFAULT_ASK_LLM);
-        assert.equal(records[0]?.outcome, "DECIDED");
+        assert.equal(records[0]?.route, PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM);
+        assert.equal(records[0]?.outcome, PolicyApprovalAuditOutcome.DECIDED);
         assert.equal(records[0]?.sessionIdentifier, SESSION);
         assert.equal(records[0]?.requester.agentIdentifier, SESSION);
         assert.equal(records[0]?.operation.toolCall.command, `write ${target}`);
-        assert.equal(records[0]?.decision.status, PolicyResponse.ALLOWED);
+        assert.equal(records[0]?.decision.status, ReviewerVerdict.ALLOWED);
         assert.equal(
             records[0]?.result.resolutionSource,
             PolicyResolutionSource.NEW_DEFAULT_LLM_DECISION,
@@ -103,7 +105,10 @@ test("ask_llm approvals append session-named JSON lines under the audit logs dir
         assert.equal(logger.file, path.join(directory, "logs", `${SESSION}.log`));
         const lines = readFileSync(logger.file, "utf8").trim().split("\n");
         assert.equal(lines.length, 2);
-        assert.deepEqual(JSON.parse(lines[0]!), records[0]);
+        const saved = JSON.parse(lines[0]!);
+        assert.deepEqual(saved, records[0]);
+        // Pin the on-disk spellings independently of the TypeScript enums.
+        assert.deepEqual([saved.route, saved.outcome, saved.decision.status], ["POLICY_DEFAULT_ASK_LLM", "DECIDED", "ALLOWED"]);
         assert.equal(statSync(path.dirname(logger.file)).mode & 0o777, 0o700);
         assert.equal(statSync(logger.file).mode & 0o777, 0o600);
     } finally {
@@ -167,7 +172,7 @@ test("user and super-agent decisions are recorded with their distinct routes", a
                     uri: request.allowedScopes[0]!,
                     accessType: request.accessType,
                     lifetime: PolicyLifetime.ONCE,
-                    status: PolicyResponse.ALLOWED,
+                    status: ReviewerVerdict.ALLOWED,
                     reason: "The child needs this exact read.",
                 };
             },
@@ -176,13 +181,13 @@ test("user and super-agent decisions are recorded with their distinct routes", a
         await authorityRuntime.beginToolCall("child")(childTarget, PolicyAccessType.FS_READ);
 
         assert.equal(records.length, 2);
-        assert.equal(records[0]?.route, "USER");
+        assert.equal(records[0]?.route, PolicyApprovalRoute.USER);
         assert.equal(records[0]?.decision.status, PolicyResponse.DENIED);
         assert.equal(records[0]?.decision.reason.length, 2_000);
         assert.equal(records[0]?.result.reason.length, 2_000);
-        assert.equal(records[1]?.route, PolicyApprovalReviewSource.ANCESTOR_AUTHORITY);
+        assert.equal(records[1]?.route, PolicyApprovalRoute.ANCESTOR_AUTHORITY);
         assert.equal(records[1]?.routingOwner, "authority-audit-session");
-        assert.equal(records[1]?.authority?.kind, "ANCESTOR_AUTHORITY");
+        assert.equal(records[1]?.authority?.kind, PolicyApprovalRoute.ANCESTOR_AUTHORITY);
     } finally {
         rmSync(directory, {recursive: true, force: true});
     }
@@ -235,7 +240,7 @@ test("PilotSessionRuntime wires approvals to the default file logger", async () 
             JSON.parse(line) as PolicyApprovalAuditRecord
         ));
         assert.equal(records.length, 1);
-        assert.equal(records[0]?.route, "USER");
+        assert.equal(records[0]?.route, PolicyApprovalRoute.USER);
         assert.equal(records[0]?.operation.toolCall.purpose, "Prove production audit wiring");
     } finally {
         await runtime?.close();

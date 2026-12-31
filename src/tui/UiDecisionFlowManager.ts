@@ -67,6 +67,11 @@ export type UiSelectDecisionOption<T> = {
     next: ValueOrLambda<T, keyof T | null>;
 };
 
+export enum UiDecisionType {
+    SELECT = "select",
+    INPUT = "input",
+}
+
 export type UiDecision<T> = UiSelectDecision<T> | UiInputDecision<T>;
 
 export enum UiFlowShortcut {
@@ -88,7 +93,7 @@ export type UiDecisionFlowOptions<T> = {
 };
 
 export type UiSelectDecision<T> = {
-    type: "select";
+    type: UiDecisionType.SELECT;
     title: ValueOrLambda<T, string>;
     context?: ValueOrLambda<T, UiDecisionContext>;
     key: keyof T;
@@ -96,7 +101,7 @@ export type UiSelectDecision<T> = {
 };
 
 export type UiInputDecision<T> = {
-    type: "input";
+    type: UiDecisionType.INPUT;
     title: ValueOrLambda<T, string>;
     context?: ValueOrLambda<T, UiDecisionContext>;
     key: keyof T;
@@ -278,9 +283,9 @@ export class UiDecisionFlowManager {
         const context = decision.context ? parse(decision.context, state) : undefined;
 
         switch (decision.type) {
-            case "select":
+            case UiDecisionType.SELECT:
                 return this.resolveSelectDecision(decision, state, title, context, options);
-            case "input":
+            case UiDecisionType.INPUT:
                 return this.resolveInputDecision(decision, state, formatUiDecisionPrompt(title, context), options.signal);
             default:
                 throw new Error(`Decision type ${(decision as {type: string}).type} not supported.`);

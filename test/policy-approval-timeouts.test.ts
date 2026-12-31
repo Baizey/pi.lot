@@ -6,6 +6,7 @@ import {performance} from "node:perf_hooks";
 import test, {type TestContext} from "node:test";
 import {fileURLToPath} from "node:url";
 import type {ExtensionContext, ExtensionToolContext} from "@earendil-works/pi-coding-agent";
+import {PolicyApprovalRoute, ReviewerVerdict} from "../src/policy/AgentPolicyDecisionFlow.js";
 import {PolicyDecisionFlow} from "../src/policy/PolicyDecisionFlow.js";
 import {PolicyEngine} from "../src/policy/PolicyEngine.js";
 import {PolicyRuntime, type PolicyRuntimeOptions} from "../src/policy/PolicyRuntime.js";
@@ -810,10 +811,11 @@ for (const cancellation of ["after setup failure", "during setup"]) {
     });
 }
 
-for (const route of ["ask_llm", "ancestor"] as const) {
+for (const route of [PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM, PolicyApprovalRoute.ANCESTOR_AUTHORITY]) {
+    const isFallback = route === PolicyApprovalRoute.POLICY_DEFAULT_ASK_LLM;
     test(`overdue ${route} decisions fail closed before the reviewer watchdog callback runs`, async (t) => {
         const clock = new VirtualClock(t);
-        const authority: Policy[] = route === "ancestor" ? [{
+        const authority: Policy[] = !isFallback ? [{
             pattern: WORKSPACE,
             info: {[PolicyAccessType.FS_WRITE]: PolicyEngine.createStatus(
                 PolicyAccessType.FS_WRITE, PolicyLifetime.LOCAL, PolicyResponse.ALLOWED, "Root authority",
@@ -821,7 +823,7 @@ for (const route of ["ask_llm", "ancestor"] as const) {
         }] : [];
         const fixture = new ApprovalFixture(t, authority);
         fixture.runtime.registerPolicyPrincipal("child", ROOT, []);
-        if (route === "ask_llm") fixture.runtime.setDefaultResponse(PolicyArea.fs_write, PolicyFallbackResponse.ask_llm);
+        if (isFallback) fixture.runtime.setDefaultResponse(PolicyArea.fs_write, PolicyFallbackResponse.ask_llm);
         const finishReview = deferred<void>();
         let creations = 0;
         let reviewerDisposed = false;
@@ -836,7 +838,7 @@ for (const route of ["ask_llm", "ancestor"] as const) {
                         await finishReview.promise;
                         await tools[0]!.execute("decision", {
                             scope: TARGET,
-                            status: PolicyResponse.ALLOWED,
+                            status: ReviewerVerdict.ALLOWED,
                             lifetime: PolicyLifetime.SESSION,
                             reason: "Allow this delegated operation",
                         }, signal, undefined, {} as ExtensionToolContext);
@@ -876,7 +878,7 @@ for (const route of ["ask_llm", "ancestor"] as const) {
     ]) {
         test(`${route} ${phase} at ${elapsed} ms observes the independent approval deadline`, async (t) => {
             const clock = new VirtualClock(t);
-            const authority: Policy[] = route === "ancestor" ? [{
+            const authority: Policy[] = !isFallback ? [{
                 pattern: WORKSPACE,
                 info: {[PolicyAccessType.FS_WRITE]: PolicyEngine.createStatus(
                     PolicyAccessType.FS_WRITE, PolicyLifetime.LOCAL, PolicyResponse.ALLOWED, "Root authority",
@@ -884,7 +886,7 @@ for (const route of ["ask_llm", "ancestor"] as const) {
             }] : [];
             const fixture = new ApprovalFixture(t, authority);
             fixture.runtime.registerPolicyPrincipal("child", ROOT, []);
-            if (route === "ask_llm") fixture.runtime.setDefaultResponse(PolicyArea.fs_write, PolicyFallbackResponse.ask_llm);
+            if (isFallback) fixture.runtime.setDefaultResponse(PolicyArea.fs_write, PolicyFallbackResponse.ask_llm);
             const finishReview = deferred<void>();
             const caller = new AbortController();
             let creations = 0;
@@ -902,7 +904,7 @@ for (const route of ["ask_llm", "ancestor"] as const) {
                             prompts++;
                             await tools[0]!.execute("decision", {
                                 scope: TARGET,
-                                status: PolicyResponse.ALLOWED,
+                                status: ReviewerVerdict.ALLOWED,
                                 lifetime: PolicyLifetime.SESSION,
                                 reason: "Allow this delegated operation",
                             }, signal, undefined, {} as ExtensionToolContext);
@@ -948,20 +950,20 @@ for (const route of ["ask_llm", "ancestor"] as const) {
 
     test(`${route} review pauses the source but its independent 300-second watchdog still expires`, async (t) => {
         const clock = new VirtualClock(t);
-        const authority: Policy[] = route === "ancestor" ? [{
+        const authority: Policy[] = !isFallback ? [{
             pattern: WORKSPACE,
             info: {[PolicyAccessType.FS_WRITE]: PolicyEngine.createStatus(
                 PolicyAccessType.FS_WRITE, PolicyLifetime.LOCAL, PolicyResponse.ALLOWED, "Root authority",
             )},
         }] : [];
         const fixture = new ApprovalFixture(t, authority);
-        if (route === "ask_llm") fixture.runtime.setDefaultResponse(PolicyArea.fs_write, PolicyFallbackResponse.ask_llm);
+        if (isFallback) fixture.runtime.setDefaultResponse(PolicyArea.fs_write, PolicyFallbackResponse.ask_llm);
         let reviewerSignal: AbortSignal | undefined;
         let reviewerDisposed = false;
         const reviewFlow = new SubagentPolicyDecisionFlow({
             async create(_request, tools, signal) {
                 assert.deepEqual(tools.map((tool) => tool.name), ["policy_decision"]);
-                assert.deepEqual(tools[0]!.parameters.properties.status.enum, route === "ask_llm"
+                assert.deepEqual(tools[0]!.parameters.properties.status.enum, isFallback
                     ? ["ALLOWED", "DENIED", "ASK_USER"]
                     : ["ALLOWED", "DENIED"]);
                 reviewerSignal = signal;

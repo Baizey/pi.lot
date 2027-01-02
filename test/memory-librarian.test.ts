@@ -65,17 +65,19 @@ test("child lookup uses only its selected model and navigation tools; traces pin
 
 test("long questions and searches can lead to a large fetch and a complete, fully cited answer", async t => {
     const f = await fixture(t);
-    const purpose = "What changed? " + "context ".repeat(300);
+    const purpose = "Return the decision pages verbatim. " + "context ".repeat(300);
     const query = "search text ".repeat(50);
     const titles = Array.from({length: 13}, (_, i) => `Decision ${i}`);
-    const {pages} = f.store.publish(0, titles.map((title, i) => ({kind: "put", title, content: i ? `Change ${i}` : query})));
-    const expected = {outcome: "answered", answer: "Explanation. ".repeat(160), citations: titles};
+    const {pages} = f.store.publish(0, titles.map((title, i) => ({kind: "put", title, content: i ? `Change ${i}` : query.repeat(4)})));
+    const expected = {outcome: "answered", answer: pages.map(page => page.content).join("\n"), citations: titles};
     let turn = 0;
     f.registry.streamSimple = (_model, context) => {
         const last = context.messages.at(-1);
         if (++turn === 1) {
             assert.equal(last?.content, JSON.stringify({purpose, landing: ""}));
             const system = getCurrentSystemPrompt(context.messages);
+            assert.match(system, /Return what was requested of you\. Prefer brief answers or summaries where applicable/);
+            assert.doesNotMatch(system, /not your exploration or raw pages/);
             assert.match(system, /Aim to finish within 120 seconds and 8 model responses/);
             assert.match(system, /8 or fewer tool calls per response/);
             assert.match(system, /2000 characters or fewer and 12 or fewer citations/);

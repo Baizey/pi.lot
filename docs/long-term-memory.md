@@ -35,7 +35,7 @@ Root agents and ordinary subagents have one read-only memory tool:
 memory({ purpose: "Why does pi.lot queue archive work instead of uploading during shutdown?" })
 ~~~
 
-Supply the project and subject in the question. With an empty wiki the tool returns unanswered without a model call. Otherwise a fresh librarian uses the **caller's selected provider and model**. It sees the question and landing page as untrusted input, not the conversation. The worker receives a short answer, outcome (answered, partial or unanswered) and cited titles. A failed or cancelled lookup is not an unanswered question.
+Supply the project and subject in the question. With an empty wiki the tool returns unanswered without a model call. Otherwise a fresh librarian uses the **caller's selected provider and model**. It sees the question and landing page as untrusted input, not the conversation. The librarian prefers brief answers or summaries and can return verbatim pages on request. The worker receives the answer, outcome (answered, partial or unanswered) and cited titles. A failed or cancelled lookup is not an unanswered question.
 
 Each lookup uses one published snapshot. The librarian has three navigation tools:
 
